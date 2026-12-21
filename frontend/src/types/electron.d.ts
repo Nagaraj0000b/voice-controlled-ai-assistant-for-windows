@@ -4,6 +4,8 @@
 
 export interface PillBridgeAPI {
   isElectron: boolean;
+  voiceApproval: (id: string, prompt: string, listen: boolean) => Promise<{ id: string; decision: 'approve' | 'deny' | 'unavailable' }>;
+  cancelVoiceApproval: (id: string) => Promise<void>;
   setExpanded: (expanded: boolean) => Promise<{ expanded: boolean }>;
   setAlertMode: (alert: boolean) => Promise<{ alert: boolean }>;
   setDock: (position: 'top' | 'bottom') => Promise<{ dock: 'top' | 'bottom' }>;

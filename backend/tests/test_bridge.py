@@ -187,19 +187,31 @@ def test_computer_use_multi_step_loop_safety_and_cascade() -> None:
     # Stub mouse/keyboard/capture so test runs deterministically without moving the real cursor
     frame_idx = {"n": 0}
 
+    def fake_rgb(**_kwargs):
+        from PIL import Image
+        return Image.new("RGB", (320, 180), (frame_idx["n"] * 60,) * 3)
+
     def fake_capture(**_kwargs):
-        frame_idx["n"] += 1
-        raw_b64 = "ZmFrZS1mcmFtZS0=" if frame_idx["n"] == 1 else f"ZmFrZS1mcmFtZS0{frame_idx['n']}".encode().hex()
         import base64
+        import io
+        buf = io.BytesIO()
+        fake_rgb().save(buf, format="PNG")
         return MagicMock(
-            base64_jpeg=base64.b64encode(f"frame-{frame_idx['n']}".encode()).decode("ascii"),
-            width=1440,
-            height=810,
+            base64_jpeg=base64.b64encode(buf.getvalue()).decode("ascii"),
+            width=320,
+            height=180,
             capture_ms=10.0,
         )
 
+    def fake_click(*_args, **_kwargs):
+        frame_idx["n"] += 1
+        return {"clicked": True, "pixel_x": 500, "pixel_y": 500}
+
     ctrl.screen.capture_jpeg = MagicMock(side_effect=fake_capture)  # type: ignore[method-assign]
-    ctrl.mouse_click = MagicMock(return_value={"clicked": True, "pixel_x": 500, "pixel_y": 500})  # type: ignore[method-assign]
+    ctrl.screen.capture_rgb_image = MagicMock(side_effect=fake_rgb)  # type: ignore[method-assign]
+    ctrl.independent_pointer_action = MagicMock(return_value=None)  # type: ignore[method-assign]
+    ctrl.uia.element_from_point = MagicMock(return_value=None)  # type: ignore[method-assign]
+    ctrl.mouse_click = MagicMock(side_effect=fake_click)  # type: ignore[method-assign]
     ctrl.keyboard_type = MagicMock(return_value={"typed_chars": 6, "pressed_enter": True})  # type: ignore[method-assign]
     ctrl.release_all_modifiers = MagicMock()  # type: ignore[method-assign]
     ctrl._get_active_hwnd = MagicMock(return_value=0)  # type: ignore[method-assign]
@@ -266,21 +278,27 @@ def test_computer_use_multi_step_loop_safety_and_cascade() -> None:
         )
     ]
 
-    # Simulate confirmed 404 model_unavailable on turn 1 -> cascade to gemini-3.8-flash!
+    # Simulate confirmed 404 model_unavailable on turn 1 native CU -> cascade to vision_tools on gemini-3.5-flash-lite!
+    from app.computer_use_agent import clear_route_health_cache
+
+    clear_route_health_cache()
+
     class NotFound404(RuntimeError):
         code = 404
         status = "NOT_FOUND"
-        message = "Model not found on project"
+        message = "Native CU route not found on project"
 
     call_log: list[str] = []
 
     def fake_generate_content(*, model: str, contents, config):
         call_log.append(model)
-        if model == "gemini-3.5-flash-lite":
+        assert model == "gemini-3.5-flash-lite"
+        has_native_cu = any(getattr(t, "computer_use", None) is not None for t in (config.tools or []))
+        if has_native_cu:
             assert config.thinking_config is not None
-            raise NotFound404("404 model not found")
-        idx = sum(1 for m in call_log if m == model) - 1
-        return [resp1, resp2, resp3][idx]
+            raise NotFound404("404 native CU route not found")
+        vision_idx = len(call_log) - 2
+        return [resp1, resp2, resp3][vision_idx]
 
     fake_client = MagicMock()
     fake_client.__enter__.return_value = fake_client
@@ -294,7 +312,9 @@ def test_computer_use_multi_step_loop_safety_and_cascade() -> None:
         confirm_prompts.append(f"{action}:{explanation}")
         return True
 
-    with patch("app.providers.generate_cu.genai.Client", return_value=fake_client):
+    with patch("app.providers.generate_cu.genai.Client", return_value=fake_client), patch(
+        "app.providers.vision_tools.genai.Client", return_value=fake_client
+    ):
         res = agent.run(
             goal="Send a 10 minute match to my friend on chess.com",
             api_key="AIzaSyTestKeyForUnitTestsOnly123456",
@@ -307,8 +327,8 @@ def test_computer_use_multi_step_loop_safety_and_cascade() -> None:
     # Under Sol Delivery 2, intermediate actions + model text alone without an independent goal oracle
     # must report truthful `partial` (never unearned `succeeded`).
     assert res.state == "partial" and res.ok is False and res.completed is False
-    assert res.model == "gemini-3.8-flash"  # cascaded cleanly from confirmed 404 model_unavailable!
-    assert res.mode == "generate_cu"
+    assert res.model == "gemini-3.5-flash-lite"  # strictly pinned to gemini-3.5-flash-lite!
+    assert res.mode == "vision_tools"  # cascaded cleanly from confirmed 404 native CU!
     assert res.issued_mutations == 2
     assert res.verified_actions == 2
     assert len(confirm_prompts) == 1 and "10-minute match" in confirm_prompts[0]

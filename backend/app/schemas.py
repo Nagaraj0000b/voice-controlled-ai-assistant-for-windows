@@ -397,13 +397,13 @@ class DrawInCanvasArgs(BaseModel):
 
 
 class BrowserTaskArgs(BaseModel):
-    """Run a web task — defaults to the user's real visible browser; Agent Browser when explicitly requested."""
+    """Run a web task in the independent browser, or an explicitly requested visible tab."""
 
     model_config = ConfigDict(extra="forbid")
 
     goal: str = Field(min_length=2, max_length=1000)
     url: str | None = Field(default=None, max_length=2048)
-    use_visible_browser: bool = True
+    use_visible_browser: bool = False
     browser: Literal["default", "edge", "chrome", "brave", "firefox"] = "default"
     same_tab: bool = False
     max_turns: int = Field(default=8, ge=1, le=15)

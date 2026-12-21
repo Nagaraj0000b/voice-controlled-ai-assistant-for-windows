@@ -218,6 +218,7 @@ export interface BridgeListeners {
   onComputerUseAccepted?: (ev: ComputerUseAcceptedEvent) => void;
   onComputerUseProgress?: (progress: ComputerUseProgressEvent) => void;
   onComputerUseConfirm?: (confirm: ComputerUseConfirmEvent) => void;
+  onComputerUseConfirmDone?: (confirmId: string) => void;
   onHeartbeat?: (runId: string, revision: number, seq: number, elapsedMs: number) => void;
   onSurfaceBound?: (ev: SurfaceBoundEvent) => void;
   onCursorUpdate?: (ev: CursorUpdateWireEvent) => void;
@@ -371,6 +372,8 @@ export class WindowsBridgeClient {
             explanation: String(msg.effect_preview ?? msg.explanation ?? 'Confirm sensitive action'),
             args: (msg.args as Record<string, unknown>) ?? {},
           });
+        } else if (type === 'computer_use_confirm_done') {
+          this.listeners.onComputerUseConfirmDone?.(String(msg.confirm_id ?? ''));
         } else if (type === 'surface_bound') {
           this.listeners.onSurfaceBound?.({
             run_id: String(msg.run_id ?? ''),

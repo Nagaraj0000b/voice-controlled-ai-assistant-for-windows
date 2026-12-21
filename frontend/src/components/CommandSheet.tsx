@@ -182,10 +182,7 @@ const LANGUAGE_PRESETS: ReadonlyArray<{
 ];
 
 const COMPUTER_USE_MODELS: ReadonlyArray<{ id: string; label: string }> = [
-  { id: 'gemini-3.5-flash-lite', label: '3.5-flash-lite (Default)' },
-  { id: 'gemini-3.8-flash', label: '3.8-flash (Agentic)' },
-  { id: 'gemini-4-hydrogen', label: '4-hydrogen (Fast)' },
-  { id: 'gemini-4-neon', label: '4-neon (Pro)' },
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Pinned)' },
 ];
 
 const TABS: ReadonlyArray<{ id: SheetTab; label: string }> = [

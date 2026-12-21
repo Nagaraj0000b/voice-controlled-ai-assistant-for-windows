@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import re
 from typing import Literal
 
 from .surfaces.base import SurfaceIsolation, SurfaceKind
@@ -87,8 +88,9 @@ def select_execution_route(
         "webpage",
         "tab",
     )
-    wants_user_open_tab = any(k in low for k in ("tab i already have open", "my open tab", "this browser window", "in my browser"))
-    if any(k in low for k in web_signals) and not wants_user_open_tab:
+    wants_user_open_tab = any(k in low for k in ("tab i already have open", "my open tab", "this browser window", "in my browser", "same tab", "this tab", "current tab", "existing tab", "open tab", "in chrome", "in edge", "in firefox", "in brave"))
+    has_web_signal = any(k in low for k in web_signals if k != "tab") or bool(re.search(r"\b(browser|website|webpage)\b", low))
+    if has_web_signal and not wants_user_open_tab:
         if has_managed_browser:
             return RouteDecision(
                 route="agent_browser",

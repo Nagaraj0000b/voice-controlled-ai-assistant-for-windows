@@ -118,12 +118,15 @@ class AgentBrowserSurface:
         )
 
     async def perform(self, action: BoundAction, lease: LeaseToken) -> Receipt:
-        if time.monotonic() >= lease.deadline_monotonic:
+        if (time.monotonic() >= lease.deadline_monotonic or lease.owner_id != self.binding.owner_id
+                or action.binding.surface_id != self.binding.surface_id
+                or action.binding.instance_epoch != self.binding.instance_epoch
+                or (self._worker._page is not None and action.preconditions.get("url") != self._worker._page.url)):
             return Receipt(
                 binding=self.binding,
                 action_id=action.action_id,
                 status="rejected",
-                detail="Lease deadline exceeded.",
+                detail="Lease expired or target surface changed.",
                 observed_before_frame_id=action.frame_id,
             )
         try:
@@ -139,7 +142,7 @@ class AgentBrowserSurface:
                 x=action.args.get("x"),
                 y=action.args.get("y"),
             )
-            st = "rejected" if res.get("status") == "rejected" else "issued"
+            st = res["status"] if res.get("status") in ("rejected", "uncertain") else "issued"
             return Receipt(
                 binding=self.binding,
                 action_id=action.action_id,
@@ -175,23 +178,37 @@ class AgentBrowserSurface:
             outcome = "verified" if vis else "contradicted"
             summary = f"Selector '{expected.expected_value}' visible={vis}."
         elif expected.kind == "text_visible" and expected.expected_value and page is not None:
-            body_text = await page.locator("body").inner_text()
-            ok = str(expected.expected_value) in body_text
+            locators = page.get_by_text(str(expected.expected_value), exact=True)
+            ok = any([await locators.nth(i).is_visible() for i in range(min(await locators.count(), 20))])
             outcome = "verified" if ok else "contradicted"
             summary = f"Expected text '{expected.expected_value}' visible={ok}."
+        elif expected.kind == "field_value" and expected.target_id and page is not None:
+            try:
+                node = self._worker._resolve_node(receipt.observed_before_frame_id, expected.target_id)
+                locator = await self._worker._locate_unique(node)
+                ok = await locator.input_value(timeout=1000) == str(expected.expected_value)
+                outcome = "verified" if ok else "contradicted"
+                summary = "Field value matched." if ok else "Field value did not match."
+            except Exception:
+                outcome = "unknown"
         elif expected.kind == "no_submission" and page is not None:
             # Verify via DOM fixture state if exposed or absence of submitted marker
             sub = await page.evaluate(
-                "() => { const s = window.__FIXTURE_STATE || window.__fixtureState; return Boolean(s && s.submitted); }"
+                "() => { const s = window.__FIXTURE_STATE || window.__fixtureState; return s && typeof s.submitted === 'boolean' ? s.submitted : null; }"
             )
-            outcome = "contradicted" if sub else "verified"
-            summary = "No submission occurred." if not sub else "Unexpected submission detected!"
-            details["submitted"] = bool(sub)
+            outcome = "unknown" if sub is None else ("contradicted" if sub else "verified")
+            summary = "Submission state unavailable." if sub is None else ("Unexpected submission detected!" if sub else "No submission occurred.")
+            details["submitted"] = sub
         elif expected.kind == "target_selected" and expected.target_id:
-            match = next((c for c in after.candidates if c.get("target_id") == expected.target_id), None)
-            if match is not None and match.get("selected") is True:
+            try:
+                node = self._worker._resolve_node(receipt.observed_before_frame_id, expected.target_id)
+                locator = await self._worker._locate_unique(node)
+                selected = any([(await locator.get_attribute(a)) == "true" for a in ("aria-selected", "aria-checked", "aria-pressed")])
+            except Exception:
+                selected = False
+            if selected:
                 outcome = "verified"
-                summary = f"Target '{match.get('name')}' is selected."
+                summary = "Requested target is selected."
             else:
                 outcome = "contradicted"
                 summary = f"Target '{expected.target_id}' is not selected."

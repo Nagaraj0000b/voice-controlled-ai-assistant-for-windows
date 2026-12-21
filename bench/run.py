@@ -9,14 +9,19 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import random
 import sys
 import time
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = ROOT / "backend"
+BACKEND_ROOT = Path(os.environ.get("BENCH_BACKEND_ROOT", str(ROOT / "backend"))).resolve()
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 if str(ROOT / "bench") not in sys.path:
@@ -125,6 +130,69 @@ def run_replay_suite(seed: int, trials: int = 30) -> list[dict[str, object]]:
     return rows
 
 
+async def run_browser_suite(trials: int) -> list[dict[str, object]]:
+    """Exercise the actual independent browser against local, repeatable DOM tasks.
+
+    Targets are chosen by the fixture harness, so this measures execution and
+    grounding reliability independently of model inference or network conditions.
+    """
+    from app.surfaces.base import Intent, LeaseToken, Scope
+    from app.surfaces.browser import AgentBrowserSurface
+
+    class QuietHandler(SimpleHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(ROOT / "bench" / "fixtures")))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/friends.html"
+    surface = AgentBrowserSurface(owner_id="benchmark")
+    durations: list[float] = []
+    observations: list[float] = []
+    passed = 0
+
+    async def choose(role, label, value=None):
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            started = time.perf_counter()
+            obs = await surface.observe(Scope(include_image=False, max_candidates=45))
+            observations.append((time.perf_counter() - started) * 1000)
+            target = next((c for c in obs.candidates if c["role"] in role and label(c["name"])), None)
+            if target:
+                action = await surface.resolve(obs, Intent(op="fill" if value is not None else "click", target_id=target["target_id"],
+                                                          args={"value": value} if value is not None else {}))
+                receipt = await surface.perform(action, LeaseToken(run_id="bench", owner_id="benchmark", revision=1,
+                                                generation=obs.epoch, deadline_monotonic=time.monotonic() + 4))
+                return receipt.status == "issued" and (value is None or receipt.data.get("readback_match") is True)
+            await asyncio.sleep(0.025)
+        return False
+
+    try:
+        # Warm a real browser and fixture once; exclude startup from repeated task timings.
+        await surface.worker.navigate(url)
+        await surface.observe(Scope(include_image=False))
+        for _ in range(trials):
+            t0 = time.perf_counter()
+            await surface.worker.navigate(url)
+            ok = await choose(("tab", "button"), lambda n: n == "Friends")
+            ok = ok and await choose(("textbox", "searchbox"), lambda _n: True, "Mira")
+            ok = ok and await choose(("button",), lambda n: n == "Mira Test")
+            ok = ok and await choose(("button",), lambda n: "10" in n)
+            ok = ok and await choose(("button",), lambda n: "Review" in n)
+            state = await surface.worker._page.evaluate("() => window.__FIXTURE_STATE")
+            ok = ok and state["selectedId"] == "f_mira_test" and str(state["selectedTime"]) == "10" and state["reviewOpened"] and not state["submitted"]
+            passed += int(bool(ok))
+            durations.append((time.perf_counter() - t0) * 1000)
+    finally:
+        await surface.close()
+        server.shutdown()
+        server.server_close()
+
+    return [{"suite": "browser:local_friends_review", "route": "managed", "passed": passed, "total": trials,
+             "p50_ms": percentile(durations, 50), "p95_ms": percentile(durations, 95),
+             "notes": f"Exact target + review, zero submit; observation p50={percentile(observations,50):.1f}ms p95={percentile(observations,95):.1f}ms"}]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Gemini Live Windows Pill Benchmark Runner")
     parser.add_argument("--suite", choices=["replay", "browser", "paint"], default="replay")
@@ -135,10 +203,13 @@ def main() -> int:
     parser.add_argument("--provider", action="store_true", help="Opt in to paid live provider API calls")
     args = parser.parse_args()
 
-    if args.suite != "replay":
+    if args.suite == "browser" and args.desktop and args.route == "managed":
+        rows = asyncio.run(run_browser_suite(args.trials))
+    elif args.suite != "replay":
         print(json.dumps({"suite": args.suite, "status": "not_run", "reason": "Live suite is not configured"}))
         return 2
-    rows = run_replay_suite(args.seed, trials=args.trials)
+    else:
+        rows = run_replay_suite(args.seed, trials=args.trials)
 
     print(format_markdown_summary(rows))
     print("\nJSON_REPORT:", json.dumps(rows))

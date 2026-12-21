@@ -47,6 +47,7 @@ from .app_inspector import AppIntrospector
 from .bridge_auth import BridgeAuthorizer, CredentialVault
 from .browser_agent import AgentBrowserController
 from .browser_worker import probe_playwright_available
+from .router import select_execution_route
 from .canvas import CanvasRegistration, score_drawn_ink
 from .canvas_registry import CanvasRegistry
 from .computer_use_agent import (
@@ -123,7 +124,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.0.1"
+BRIDGE_VERSION = "1.0.2"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -144,6 +145,8 @@ class BridgeRuntime:
             on_preempt=self._handle_user_preempt,
             on_resume=self._handle_user_resume,
             on_double_esc=self._handle_double_esc,
+            mouse_cooldown_ms=750,
+            auto_resume_keyboard=True,
         )
         self.controller = Win32Controller(
             screen_service=self.screen,
@@ -208,7 +211,7 @@ class BridgeRuntime:
                 "v": 2,
                 "type": "user_preempted",
                 "trigger": trigger,
-                "requires_explicit_resume": trigger == "physical_keyboard",
+                "requires_explicit_resume": self.arbiter.get_state().requires_explicit_resume,
             }
         )
 
@@ -471,13 +474,39 @@ class BridgeRuntime:
             stamped = self.events.append(lease.run_id, ev_payload, state="awaiting_approval", pending_approval=ev_payload)
             _send_ws(stamped)
             approved, _reason = self.run_manager.wait_for_confirmation(conf, lease.cancel_event)
-            self.events.append(lease.run_id, {"type": "computer_use_confirm_done", "confirm_id": conf.confirm_id, "approved": approved}, clear_approval=True)
+            done_ev = self.events.append(lease.run_id, {"type": "computer_use_confirm_done", "confirm_id": conf.confirm_id, "approved": approved}, clear_approval=True)
+            _send_ws(done_ev)
             return approved
 
         try:
+            self.controller.set_active_generation(lease.generation)
             active_proc = self._get_active_process_name()
             prefs = self.memory.get_preferences()
             memory_ctx = self.memory.recall_for_prompt(parsed.goal, app_process=active_proc or None)
+            route_decision = select_execution_route(parsed.goal, has_managed_browser=probe_playwright_available()[0], allow_host_assisted=False)
+            if route_decision.route == "surface_unavailable" and route_decision.surface_kind == "browser":
+                data = {"state": "needs_user", "ok": False, "completed": False, "run_id": lease.run_id,
+                        "task_id": checkpoint.task_id, "summary": "Independent browser unavailable. Install its runtime or request the visible browser."}
+                result = ToolExecutionResult(request_id=req.request_id, tool_name="computer_use", ok=False,
+                                             execution_ms=round((time.perf_counter() - started) * 1000.0, 2), data=data, error=data["summary"])
+                self.events.append(lease.run_id, result.model_dump(), state="needs_user", clear_approval=True, terminal_result=result.model_dump())
+                self.run_manager.finalize_lease(lease.run_id, status="needs_user", terminal_result=result.model_dump())
+                return result
+            if route_decision.route == "agent_browser" and "canvas" not in route_decision.reason.lower() and not parsed.resume and not parsed.task_id:
+                _on_step({"phase": "thinking", "intent": "Starting the independent Agent Browser", "step": 1})
+                browser_data = self.browser_agent.run_task_sync(
+                    goal=parsed.goal, owner_id=owner_id, run_id=lease.run_id, api_key=api_key,
+                    max_turns=min(15, parsed.max_steps), cancel_event=lease.cancel_event,
+                    safety_mode=req.safety_mode, on_confirm=_on_confirm,
+                )
+                browser_data.update({"run_id": lease.run_id, "task_id": checkpoint.task_id, "mode": "agent_browser"})
+                state = str(browser_data.get("state", "failed"))
+                result = ToolExecutionResult(request_id=req.request_id, tool_name="computer_use", ok=state == "succeeded",
+                                             execution_ms=round((time.perf_counter() - started) * 1000.0, 2), data=browser_data,
+                                             error=None if state == "succeeded" else str(browser_data.get("summary", "Browser task incomplete")))
+                self.events.append(lease.run_id, result.model_dump(), state=state, clear_approval=True, terminal_result=result.model_dump())
+                self.run_manager.finalize_lease(lease.run_id, status=state, terminal_result=result.model_dump())
+                return result
             cu_res = self.computer_use.run(
                 goal=parsed.goal,
                 api_key=api_key,
@@ -564,6 +593,7 @@ class BridgeRuntime:
             self.run_manager.finalize_lease(lease.run_id, status="failed", terminal_result=result.model_dump())
             return result
         finally:
+            self.controller.set_active_generation(None)
             hb_stop.set()
             with self._steer_lock:
                 self._steer_queue.pop(lease.run_id, None)
@@ -629,6 +659,8 @@ class BridgeRuntime:
                 )
 
         try:
+            if lease:
+                self.controller.set_active_generation(lease.generation)
             if name == "agent_status":
                 AgentStatusArgs.model_validate(raw_args)
                 act = self.run_manager.get_active()
@@ -823,7 +855,7 @@ class BridgeRuntime:
                     data = {**res_batch, "mode": "strokes", "subject": plan.subject, "shape_count": len(plan.shapes), "telemetry": plan_tele}
             elif name == "browser_task":
                 parsed_bt = BrowserTaskArgs.model_validate(raw_args)
-                if parsed_bt.use_visible_browser:
+                if parsed_bt.use_visible_browser or parsed_bt.same_tab or parsed_bt.browser != "default":
                     prefs = self.memory.get_preferences()
                     chosen_browser = parsed_bt.browser
                     if chosen_browser == "default":
@@ -910,6 +942,7 @@ class BridgeRuntime:
                                 }
                             )
                             approved, _ = self.run_manager.wait_for_confirmation(conf, lease.cancel_event)
+                            _bt_send_ws({"v": 2, "type": "computer_use_confirm_done", "confirm_id": conf.confirm_id, "approved": approved})
                             return approved
 
                         cu_res = self.computer_use.run(
@@ -946,6 +979,24 @@ class BridgeRuntime:
                             "summary": "Independent Agent Browser runtime is not installed. Retry with use_visible_browser=true.",
                         }
                     else:
+                        def _managed_confirm(explanation: str, action: str, args: dict[str, Any]) -> bool:
+                            if not websocket or not self.loop or self.loop.is_closed() or lease is None:
+                                return False
+                            conf = self.run_manager.create_confirmation(
+                                owner_id=owner_id, run_id=lease.run_id, revision=lease.revision,
+                                action_digest=compute_digest({"action": action, "args": args}), ttl_seconds=45.0,
+                            )
+                            asyncio.run_coroutine_threadsafe(websocket.send_json({
+                                "v": 2, "type": "computer_use_confirm", "request_id": req.request_id,
+                                "run_id": lease.run_id, "revision": lease.revision, "confirm_id": conf.confirm_id,
+                                "action": action, "explanation": explanation, "args": args,
+                            }), self.loop)
+                            approved, _ = self.run_manager.wait_for_confirmation(conf, lease.cancel_event)
+                            asyncio.run_coroutine_threadsafe(websocket.send_json({
+                                "v": 2, "type": "computer_use_confirm_done", "confirm_id": conf.confirm_id, "approved": approved,
+                            }), self.loop)
+                            return approved
+
                         data = self.browser_agent.run_task_sync(
                             goal=parsed_bt.goal,
                             owner_id=owner_id,
@@ -954,6 +1005,8 @@ class BridgeRuntime:
                             url=parsed_bt.url,
                             max_turns=parsed_bt.max_turns,
                             cancel_event=lease.cancel_event if lease else None,
+                            safety_mode=req.safety_mode,
+                            on_confirm=_managed_confirm,
                         )
             elif name == "memory_manage":
                 parsed_mm = MemoryManageArgs.model_validate(raw_args)
@@ -1192,6 +1245,9 @@ class BridgeRuntime:
             if lease:
                 self.run_manager.finalize_lease(lease.run_id, status="failed", terminal_result={"ok": False, "error": safe_msg})
             return ToolExecutionResult(request_id=req.request_id, tool_name=name, ok=False, execution_ms=elapsed, error=safe_msg)
+        finally:
+            if lease:
+                self.controller.set_active_generation(None)
 
 
 runtime = BridgeRuntime()

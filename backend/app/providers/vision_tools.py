@@ -9,11 +9,13 @@ Contract guarantees:
 
 from __future__ import annotations
 
+import io
 import time
 from typing import Any
 
 from google import genai
 from google.genai import types
+from PIL import Image
 
 from .base import (
     ComputerUseProvider,
@@ -22,6 +24,49 @@ from .base import (
     ProviderTurn,
 )
 from .generate_cu import _THINKING_MAP, parse_gc_response
+
+
+def _to_fast_vision_jpeg(raw_bytes: bytes, mime_type: str, *, quality: int = 72, max_width: int = 1024) -> tuple[bytes, str]:
+    """Transcode heavy PNG frames to compact JPEG for `VisionToolsProvider` (~8x smaller upload).
+
+    Note: Native `GenerateContentComputerUseProvider` (`generate_cu.py`) strictly requires
+    `image/png` and never calls this helper. Standard `generate_content` with function
+    declarations accepts `image/jpeg` cleanly for dramatically lower multi-turn latency.
+    """
+    if not raw_bytes:
+        return raw_bytes, mime_type
+    try:
+        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        if img.width > max_width:
+            h = max(1, int(round(img.height * (max_width / float(img.width)))))
+            img = img.resize((max_width, h), resample=Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, subsampling=2, optimize=False)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return raw_bytes, mime_type
+
+
+def _prune_old_history_images(history: list[types.Content], *, keep_last_user_images: int = 1) -> list[types.Content]:
+    """Strip inline image blobs from older user turns so multi-turn vision token cost stays flat."""
+    user_img_indices = [
+        idx
+        for idx, content in enumerate(history)
+        if content.role == "user" and any(getattr(p, "inline_data", None) is not None for p in (content.parts or []))
+    ]
+    if len(user_img_indices) <= keep_last_user_images:
+        return history
+    drop_set = set(user_img_indices[:-keep_last_user_images])
+    pruned: list[types.Content] = []
+    for idx, content in enumerate(history):
+        if idx not in drop_set:
+            pruned.append(content)
+            continue
+        kept_parts = [p for p in (content.parts or []) if getattr(p, "inline_data", None) is None]
+        if not kept_parts:
+            kept_parts = [types.Part.from_text(text="[Earlier screenshot omitted for speed]")]
+        pruned.append(types.Content(role=content.role, parts=kept_parts))
+    return pruned
 
 VISION_TOOL = types.Tool(
     function_declarations=[
@@ -176,12 +221,13 @@ class VisionToolsProvider(ComputerUseProvider):
             temperature=profile.temperature,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
+        fast_bytes, fast_mime = _to_fast_vision_jpeg(jpeg_bytes, image_mime_type)
         self._history = [
             types.Content(
                 role="user",
                 parts=[
                     types.Part.from_text(text=goal),
-                    types.Part.from_bytes(data=jpeg_bytes, mime_type=image_mime_type),
+                    types.Part.from_bytes(data=fast_bytes, mime_type=fast_mime),
                 ],
             )
         ]
@@ -224,12 +270,14 @@ class VisionToolsProvider(ComputerUseProvider):
 
         if ordered_results:
             last = ordered_results[-1]
+            fast_bytes, fast_mime = _to_fast_vision_jpeg(last.post_jpeg, last.image_mime_type or "image/png")
             parts.append(types.Part.from_text(text="Latest post-action screenshot:"))
             parts.append(
-                types.Part.from_bytes(data=last.post_jpeg, mime_type=last.image_mime_type or "image/png")
+                types.Part.from_bytes(data=fast_bytes, mime_type=fast_mime)
             )
 
-        candidate_history = [*self._history, types.Content(role="user", parts=parts)]
+        trimmed_history = _prune_old_history_images(self._history, keep_last_user_images=1)
+        candidate_history = [*trimmed_history, types.Content(role="user", parts=parts)]
         t0 = time.perf_counter()
         reply = self._client.models.generate_content(
             model=self._model,

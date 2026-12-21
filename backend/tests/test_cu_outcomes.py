@@ -22,13 +22,25 @@ def _make_stub_controller(changing_frames: bool = True) -> Win32Controller:
     ctrl = Win32Controller()
     counter = {"n": 0}
 
+    def fake_rgb(**_kwargs):
+        from PIL import Image
+        return Image.new("RGB", (320, 180), ((counter["n"] * 60 if changing_frames else 0),) * 3)
+
     def fake_capture(**_kwargs):
+        import io
+        buf = io.BytesIO()
+        fake_rgb().save(buf, format="PNG")
+        return MagicMock(base64_jpeg=base64.b64encode(buf.getvalue()).decode("ascii"), width=320, height=180, capture_ms=12.0)
+
+    def fake_click(*_args, **_kwargs):
         counter["n"] += 1
-        raw = f"frame-{counter['n'] if changing_frames else 1}".encode("utf-8")
-        return MagicMock(base64_jpeg=base64.b64encode(raw).decode("ascii"), width=1440, height=810, capture_ms=12.0)
+        return {"clicked": True, "pixel_x": 720, "pixel_y": 405}
 
     ctrl.screen.capture_jpeg = MagicMock(side_effect=fake_capture)  # type: ignore[method-assign]
-    ctrl.mouse_click = MagicMock(return_value={"clicked": True, "pixel_x": 720, "pixel_y": 405})  # type: ignore[method-assign]
+    ctrl.screen.capture_rgb_image = MagicMock(side_effect=fake_rgb)  # type: ignore[method-assign]
+    ctrl.independent_pointer_action = MagicMock(return_value=None)  # type: ignore[method-assign]
+    ctrl.uia.element_from_point = MagicMock(return_value=None)  # type: ignore[method-assign]
+    ctrl.mouse_click = MagicMock(side_effect=fake_click)  # type: ignore[method-assign]
     ctrl.release_all_modifiers = MagicMock()  # type: ignore[method-assign]
     ctrl._get_active_hwnd = MagicMock(return_value=0)  # type: ignore[method-assign]
     ctrl._get_window_title = MagicMock(return_value="Fixture Window")  # type: ignore[method-assign]

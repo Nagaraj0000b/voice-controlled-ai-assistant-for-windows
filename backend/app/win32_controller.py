@@ -763,7 +763,7 @@ class Win32Controller:
         self.overlay = overlay_service or ScreenOverlayService()
         self.input_guard = input_guard or InputGuard()
         self.input_arbiter = input_arbiter
-        self._active_generation: int | None = None
+        self._lease_local = threading.local()
         self._action_speed: str = "balanced"  # deliberate | balanced | fast
         self._show_ghost_cursor: bool = True
         self._abort_event = threading.Event()
@@ -782,6 +782,24 @@ class Win32Controller:
         if not self._show_ghost_cursor:
             self.overlay.clear_agent_cursor()
 
+    def independent_pointer_action(
+        self, monitor: MonitorInfo, px: int, py: int, *, operation: str,
+        text: str = "", replace: bool = False, direction: str = "", amount: int = 1,
+    ) -> dict[str, Any] | None:
+        """Move the virtual agent pointer or operate a UIA control without host input."""
+        self._assert_input_fence()
+        if operation == "move":
+            result = {"method": "virtual_cursor", "pixel_x": px, "pixel_y": py,
+                      "independent": True, "verified": True}
+        else:
+            result = self.uia.act_at_point(
+                px, py, operation=operation, text=text, replace=replace,
+                direction=direction, amount=amount, before_effect=self._assert_input_fence,
+            )
+        if result is not None and self._show_ghost_cursor:
+            self.overlay.set_agent_cursor(monitor, px, py, operation)
+        return result
+
     def _pacing_timings(self) -> tuple[float, float, int]:
         """Return `(move_duration_s, click_delay_s, move_steps)` for the active `action_speed`."""
         if self._action_speed == "deliberate":
@@ -794,6 +812,8 @@ class Win32Controller:
         """Move cursor to `(px, py)` honoring `action_speed`, `input_arbiter` preemption, and Ghost Cursor."""
         move_dur, _click_delay, steps = self._pacing_timings()
         if steps <= 1 or move_dur <= 0.0:
+            if self.input_arbiter is not None and self.input_arbiter.is_preempted:
+                raise RuntimeError("Paused before physical pointer input.")
             self._move_cursor_exact(px, py)
             if self._show_ghost_cursor and monitor is not None:
                 self.overlay.set_agent_cursor(monitor, px, py, label)
@@ -806,7 +826,7 @@ class Win32Controller:
         for idx in range(1, steps + 1):
             self._assert_input_fence()
             if self.input_arbiter is not None and self.input_arbiter.is_preempted:
-                raise RuntimeError("Paused: physical human input took over cursor.")
+                raise RuntimeError("Paused before physical pointer input.")
             t = idx / float(steps)
             cx = int(round(sx + (px - sx) * t))
             cy = int(round(sy + (py - sy) * t))
@@ -843,14 +863,15 @@ class Win32Controller:
 
     def set_active_generation(self, generation: int | None) -> None:
         """Bind or clear the active lease generation enforced before every host OS input."""
-        self._active_generation = generation
+        self._lease_local.generation = generation
 
     def _assert_input_fence(self) -> None:
         """Verify abort latch and active InputGuard generation before emitting any host input."""
         if self._abort_event.is_set():
             raise RuntimeError("Execution halted by Emergency Stop.")
-        if self._active_generation is not None:
-            self.input_guard.assert_valid(self._active_generation)
+        generation = getattr(self._lease_local, "generation", None)
+        if generation is not None:
+            self.input_guard.assert_valid(generation)
 
     # ------------------------------------------------------------------
     # Emergency Stop & Cleanup
@@ -1030,6 +1051,7 @@ class Win32Controller:
         raise ValueError("No active foreground window found.")
 
     def _move_cursor_exact(self, px: int, py: int) -> None:
+        self._assert_input_fence()
         attach_thread_to_input_desktop()
         if not user32.SetCursorPos(px, py):
             vleft = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
@@ -1825,13 +1847,18 @@ class Win32Controller:
     # Mouse & Keyboard Input
     # ------------------------------------------------------------------
 
-    def mouse_click(self, args: MouseClickArgs, *, show_ripple: bool = True) -> dict[str, Any]:
+    def mouse_click(self, args: MouseClickArgs, *, show_ripple: bool = True, pixel_target: tuple[int, int] | None = None) -> dict[str, Any]:
         """Click at normalized `(x, y)` OR directly at the live hovered cursor."""
         self._assert_input_fence()
         attach_thread_to_input_desktop()
 
-        use_current = args.at_cursor or args.x is None or args.y is None
-        if use_current:
+        use_current = pixel_target is None and (args.at_cursor or args.x is None or args.y is None)
+        if pixel_target is not None:
+            px, py = pixel_target
+            monitor = self.screen.get_monitor(args.monitor_index)
+            if not (monitor.left <= px < monitor.left + monitor.width and monitor.top <= py < monitor.top + monitor.height):
+                raise ValueError("Exact click target is outside the selected monitor.")
+        elif use_current:
             pt = POINT(0, 0)
             user32.GetCursorPos(ctypes.byref(pt))
             px, py = int(pt.x), int(pt.y)
@@ -1850,20 +1877,33 @@ class Win32Controller:
             self.overlay.pulse_click_ripple(monitor, px, py)
 
         _move_dur, click_delay, _steps = self._pacing_timings()
+        previous = POINT(0, 0)
+        restore_pointer = pixel_target is not None and bool(user32.GetCursorPos(ctypes.byref(previous)))
         with self._input_lock:
-            if not use_current:
-                self._move_cursor_paced(px, py, monitor, label=f"{args.button} click")
-                time.sleep(click_delay)
-            for idx in range(args.clicks):
-                if self._abort_event.is_set():
-                    raise RuntimeError("Execution halted by Emergency Stop.")
-                events = (INPUT * 2)(
-                    INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down_up[0])),
-                    INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down_up[1])),
-                )
-                user32.SendInput(2, events, ctypes.sizeof(INPUT))
-                if idx + 1 < args.clicks:
-                    time.sleep(max(0.04, click_delay))
+            try:
+                if not use_current:
+                    self._move_cursor_paced(px, py, monitor, label=f"{args.button} click")
+                    time.sleep(click_delay)
+                for idx in range(args.clicks):
+                    self._assert_input_fence()
+                    if self.input_arbiter is not None and self.input_arbiter.is_preempted:
+                        raise RuntimeError("Paused before physical pointer input." if idx == 0 else "Interrupted after a physical click.")
+                    events = (INPUT * 2)(
+                        INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down_up[0])),
+                        INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down_up[1])),
+                    )
+                    if int(user32.SendInput(2, events, ctypes.sizeof(INPUT))) != 2:
+                        raise RuntimeError("Windows did not accept the complete click.")
+                    if idx + 1 < args.clicks:
+                        time.sleep(max(0.04, click_delay))
+            finally:
+                now = POINT(0, 0)
+                if (restore_pointer and user32.GetCursorPos(ctypes.byref(now)) and (now.x, now.y) == (px, py)
+                        and not (self.input_arbiter is not None and self.input_arbiter.is_preempted)):
+                    try:
+                        self._move_cursor_exact(previous.x, previous.y)
+                    except Exception:
+                        pass
 
         return {
             "clicked": True,
@@ -1922,8 +1962,7 @@ class Win32Controller:
         return {"dragged": args.drag, "from": [p1x, p1y], "to": [p2x, p2y]}
 
     def mouse_scroll(self, args: MouseScrollArgs) -> dict[str, Any]:
-        if self._abort_event.is_set():
-            raise RuntimeError("Execution halted by Emergency Stop.")
+        self._assert_input_fence()
         with self._input_lock:
             if args.x is not None and args.y is not None:
                 monitor = self.screen.get_monitor(args.monitor_index)
@@ -1931,18 +1970,19 @@ class Win32Controller:
                 self._move_cursor_exact(px, py)
                 time.sleep(0.01)
             if args.delta_y != 0:
+                self._assert_input_fence()
                 val = ctypes.c_uint32(args.delta_y * WHEEL_DELTA).value
                 inp = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(mouseData=val, dwFlags=MOUSEEVENTF_WHEEL))
                 user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
             if args.delta_x != 0:
+                self._assert_input_fence()
                 val = ctypes.c_uint32(args.delta_x * WHEEL_DELTA).value
                 inp = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(mouseData=val, dwFlags=MOUSEEVENTF_HWHEEL))
                 user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
         return {"scrolled": True, "delta_y": args.delta_y, "delta_x": args.delta_x}
 
     def keyboard_type(self, args: KeyboardTypeArgs) -> dict[str, Any]:
-        if self._abort_event.is_set():
-            raise RuntimeError("Execution halted by Emergency Stop.")
+        self._assert_input_fence()
         if args.clear_first:
             self.keyboard_hotkey(KeyboardHotkeyArgs(keys=["ctrl", "a"]))
             self.keyboard_hotkey(KeyboardHotkeyArgs(keys=["backspace"]))
@@ -1985,6 +2025,17 @@ class Win32Controller:
                 # Fall through cleanly to direct UTF-16 SendInput
                 pass
 
+        generation = getattr(self._lease_local, "generation", None)
+        if generation is not None:
+            if self.input_arbiter is not None and self.input_arbiter.is_preempted:
+                raise RuntimeError("Physical keyboard is busy.")
+            with self._input_lock:
+                sent = self.input_guard.send_fenced_text_chunked(generation, args.text, press_enter=args.press_enter)
+            if not sent.complete:
+                raise RuntimeError("Windows did not accept the complete text input.")
+            return {"typed_chars": len(args.text), "method": "fenced_send_input", "pressed_enter": args.press_enter,
+                    "target_window": self._get_window_title(active_hwnd)}
+
         events: list[INPUT] = []
         for ch in args.text:
             if ch == "\n":
@@ -2013,8 +2064,7 @@ class Win32Controller:
         }
 
     def keyboard_hotkey(self, args: KeyboardHotkeyArgs) -> dict[str, Any]:
-        if self._abort_event.is_set():
-            raise RuntimeError("Execution halted by Emergency Stop.")
+        self._assert_input_fence()
         vks: list[int] = []
         for token in args.keys:
             vk = VK_MAP.get(token)
@@ -2026,6 +2076,7 @@ class Win32Controller:
             pressed: list[int] = []
             try:
                 for vk in vks:
+                    self._assert_input_fence()
                     flags = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0
                     inp = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, dwFlags=flags))
                     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))

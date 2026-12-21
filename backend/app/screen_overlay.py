@@ -324,6 +324,8 @@ user32.CreateWindowExW.argtypes = [
     wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
 ]
 user32.CreateWindowExW.restype = wintypes.HWND
+user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
 user32.DestroyWindow.argtypes = [wintypes.HWND]
 user32.DestroyWindow.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -919,6 +921,8 @@ class ScreenOverlayService:
         )
         self._hwnd = int(hwnd) if hwnd else None
         if self._hwnd:
+            # The agent must observe application pixels, not its own cursor or annotations.
+            user32.SetWindowDisplayAffinity(self._hwnd, 0x00000011)  # WDA_EXCLUDEFROMCAPTURE
             user32.SetTimer(self._hwnd, TIMER_PRUNE_ID, 250, None)
             user32.SetTimer(self._hwnd, TIMER_HOVER_ID, 50, None)
         self._ready.set()

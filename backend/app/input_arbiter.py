@@ -120,6 +120,7 @@ class InputArbiter:
         mouse_cooldown_ms: int = 2000,
         double_esc_window_ms: int = 1000,
         auto_resume_mouse: bool = True,
+        auto_resume_keyboard: bool = False,
     ) -> None:
         self._on_preempt = on_preempt
         self._on_resume = on_resume
@@ -128,6 +129,8 @@ class InputArbiter:
         self._mouse_cooldown_s = max(0.3, mouse_cooldown_ms / 1000.0)
         self._double_esc_window_s = max(0.25, double_esc_window_ms / 1000.0)
         self._auto_resume_mouse = auto_resume_mouse
+        self._auto_resume_keyboard = auto_resume_keyboard
+        self._independent_mode = False
 
         self._lock = threading.Lock()
         self._resume_event = threading.Event()
@@ -160,10 +163,16 @@ class InputArbiter:
             self._agent_active = bool(active)
             self._anchor_mouse = None
             if not active:
+                self._independent_mode = False
                 self._preempted = False
                 self._trigger = None
                 self._requires_explicit_resume = False
                 self._resume_event.set()
+
+    def set_independent_mode(self, independent: bool) -> None:
+        """Track hardware activity without interrupting a background-capable action."""
+        with self._lock:
+            self._independent_mode = independent
 
     def set_pill_text_focused(self, focused: bool) -> None:
         """Track whether the user is actively typing in the Pill draft text box."""
@@ -209,6 +218,7 @@ class InputArbiter:
     @property
     def is_preempted(self) -> bool:
         """Return True if the human user currently owns physical input."""
+        cb = None
         with self._lock:
             if not self._preempted:
                 return False
@@ -218,8 +228,18 @@ class InputArbiter:
                     self._trigger = None
                     self._anchor_mouse = None
                     self._resume_event.set()
-                    return False
-            return True
+                    if not self._independent_mode:
+                        cb = self._on_resume
+                else:
+                    return True
+            else:
+                return True
+        if cb:
+            try:
+                cb("physical_input_idle")
+            except Exception:
+                pass
+        return False
 
     def wait_if_preempted(
         self,
@@ -289,7 +309,7 @@ class InputArbiter:
                     fire_preempt = True
 
         if fire_preempt:
-            if self._on_preempt:
+            if self._on_preempt and not self._independent_mode:
                 try:
                     self._on_preempt("physical_mouse")
                 except Exception:
@@ -348,12 +368,12 @@ class InputArbiter:
             if not self._preempted or self._trigger != "physical_keyboard":
                 self._preempted = True
                 self._trigger = "physical_keyboard"
-                self._requires_explicit_resume = True
+                self._requires_explicit_resume = not self._auto_resume_keyboard
                 self._resume_event.clear()
                 fire_preempt = True
 
         if fire_preempt:
-            if self._on_preempt:
+            if self._on_preempt and not self._independent_mode:
                 try:
                     self._on_preempt("physical_keyboard")
                 except Exception:

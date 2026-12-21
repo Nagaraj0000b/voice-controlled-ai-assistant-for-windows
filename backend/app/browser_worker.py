@@ -51,6 +51,7 @@ class IndexedDomNode:
     enabled: bool
     selected: bool | None
     nth: int = 0
+    handle: Any = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -226,54 +227,73 @@ class AgentBrowserWorker:
                 break
             loc = self._page.get_by_role(role)
             try:
-                cnt = min(await loc.count(), 25)
+                handles = await loc.element_handles()
             except Exception:
                 continue
-            for idx in range(cnt):
+            # One DOM read per element, concurrently, instead of seven sequential
+            # Playwright RPCs (visibility, bounds, labels, text, enabled, and selection).
+            sample = handles[:25]
+            details = await asyncio.gather(*[
+                handle.evaluate("""el => {
+                    const r = el.getBoundingClientRect(), style = getComputedStyle(el);
+                    const label = el.getAttribute('aria-label') ||
+                        Array.from(el.labels || []).map(x => x.innerText).join(' ') ||
+                        el.innerText || el.getAttribute('placeholder') || '';
+                    const selected = el.getAttribute('aria-selected') ?? el.getAttribute('aria-pressed') ??
+                        el.getAttribute('aria-checked') ?? (typeof el.checked === 'boolean' ? String(el.checked) : null);
+                    return {visible: el.isConnected && r.width >= 2 && r.height >= 2 &&
+                        style.visibility !== 'hidden' && style.visibility !== 'collapse' && el.getClientRects().length > 0,
+                        x: r.x, y: r.y, width: r.width, height: r.height, label,
+                        enabled: !el.matches(':disabled') && !el.closest('[aria-disabled="true"]'), selected};
+                }""") for handle in sample
+            ], return_exceptions=True)
+            retained_handles = set()
+            for idx, (handle, info) in enumerate(zip(sample, details)):
                 if counter >= max_candidates:
                     break
-                item = loc.nth(idx)
                 try:
-                    if not await item.is_visible(timeout=250):
+                    if not isinstance(info, dict) or not info.get("visible"):
                         continue
-                    box = await item.bounding_box(timeout=250)
-                    if not box or box["width"] < 2 or box["height"] < 2:
-                        continue
-                    aria_label = await item.get_attribute("aria-label")
-                    text_val = (await item.inner_text(timeout=250) or "").strip()
-                    name = (aria_label or text_val or role)[:80]
-                    enabled = await item.is_enabled(timeout=250)
-                    aria_sel = await item.get_attribute("aria-selected")
-                    aria_pressed = await item.get_attribute("aria-pressed")
-                    selected: bool | None = None
-                    if aria_sel is not None:
-                        selected = aria_sel.lower() == "true"
-                    elif aria_pressed is not None:
-                        selected = aria_pressed.lower() == "true"
+                    name = (str(info.get("label") or "").strip() or role)[:80]
+                    selected = None if info.get("selected") is None else info["selected"] == "true"
                     counter += 1
                     tid = f"el_{counter}"
                     node = IndexedDomNode(
                         target_id=tid,
                         role=role,
                         name=name,
-                        x=int(round(box["x"])),
-                        y=int(round(box["y"])),
-                        width=int(round(box["width"])),
-                        height=int(round(box["height"])),
-                        enabled=bool(enabled),
+                        x=int(round(info["x"])),
+                        y=int(round(info["y"])),
+                        width=int(round(info["width"])),
+                        height=int(round(info["height"])),
+                        enabled=bool(info["enabled"]),
                         selected=selected,
                         nth=idx,
+                        handle=handle,
                     )
                     nodes.append(node)
                     node_map[tid] = node
+                    retained_handles.add(handle)
                 except Exception:
                     continue
+            for handle in handles:
+                if handle not in retained_handles:
+                    try:
+                        await handle.dispose()
+                    except Exception:
+                        pass
 
         self._nodes_by_frame[frame_id] = node_map
         self._frame_order.append(frame_id)
         while len(self._frame_order) > 8:
             old = self._frame_order.pop(0)
-            self._nodes_by_frame.pop(old, None)
+            old_nodes = self._nodes_by_frame.pop(old, {})
+            for old_node in old_nodes.values():
+                if old_node.handle is not None:
+                    try:
+                        await old_node.handle.dispose()
+                    except Exception:
+                        pass
 
         png_bytes: bytes | None = None
         if include_image:
@@ -309,14 +329,22 @@ class AgentBrowserWorker:
         loc = self._page.get_by_role(node.role, name=node.name, exact=True)
         cnt = await loc.count()
         if cnt == 1:
-            return loc.first
+            candidate = loc.first
+            if node.handle is None or await candidate.evaluate("(el, original) => el === original && el.isConnected", node.handle):
+                return node.handle or candidate
+            raise ValueError("Browser target identity changed; re-observe before acting.")
         if cnt > 1:
             raise ValueError(f"Ambiguous browser target '{node.name}' ({cnt} matching {node.role} nodes).")
-        # Fall back to nth role locator if accessible name shifted slightly
+        # Some textboxes expose a placeholder instead of an accessible name.
+        # An ordinal is only usable if the exact observed DOM node survived.
         fallback = self._page.get_by_role(node.role).nth(node.nth)
-        if await fallback.count() == 0:
+        if await fallback.count() == 0 or node.handle is None or not await fallback.evaluate("(el, original) => el === original && el.isConnected", node.handle):
             raise ValueError(f"Target '{node.name}' ({node.role}) is no longer present.")
-        return fallback
+        current_name = await node.handle.evaluate("""el => el.getAttribute('aria-label') ||
+            Array.from(el.labels || []).map(x => x.innerText).join(' ') || el.innerText || el.getAttribute('placeholder') || ''""")
+        if (str(current_name or "").strip() or node.role)[:80] != node.name:
+            raise ValueError("Observed browser target label changed; re-observe.")
+        return node.handle
 
     async def execute_action(
         self,
@@ -386,7 +414,10 @@ class AgentBrowserWorker:
         if op == "click":
             self._emit_cursor(run_id=run_id, revision=revision, action_id=action_id, x=cx, y=cy, phase="targeting")
             self._emit_cursor(run_id=run_id, revision=revision, action_id=action_id, x=cx, y=cy, phase="pressed", buttons=("left",))
-            await loc.click(timeout=timeout_ms)
+            try:
+                await loc.click(timeout=timeout_ms)
+            except Exception as exc:
+                return {"status": "uncertain", "op": "click", "error": str(exc), "target_id": target_id}
             self._emit_cursor(run_id=run_id, revision=revision, action_id=action_id, x=cx, y=cy, phase="released")
             return {"status": "issued", "op": "click", "target_id": target_id, "x": cx, "y": cy}
 
@@ -403,8 +434,11 @@ class AgentBrowserWorker:
             self._emit_cursor(
                 run_id=run_id, revision=revision, action_id=action_id, x=cx, y=cy, phase="targeting", semantic_label="Selected by control"
             )
-            await loc.fill(value, timeout=timeout_ms)
-            readback = await loc.input_value(timeout=timeout_ms)
+            try:
+                await loc.fill(value, timeout=timeout_ms)
+                readback = await loc.input_value(timeout=timeout_ms)
+            except Exception as exc:
+                return {"status": "uncertain", "op": "fill", "error": str(exc), "target_id": target_id}
             return {
                 "status": "verified" if readback == value else "issued",
                 "op": "fill",
@@ -418,16 +452,19 @@ class AgentBrowserWorker:
             self._emit_cursor(
                 run_id=run_id, revision=revision, action_id=action_id, x=cx, y=cy, phase="targeting", semantic_label="Selected by control"
             )
-            await loc.click(timeout=timeout_ms)
+            try:
+                await loc.click(timeout=timeout_ms)
+            except Exception as exc:
+                return {"status": "uncertain", "op": "select", "error": str(exc), "target_id": target_id}
             return {"status": "issued", "op": "select", "target_id": target_id, "x": cx, "y": cy}
 
         if op == "wait_for":
             desired = (state or "visible").lower()
             if desired == "visible":
-                await loc.wait_for(state="visible", timeout=timeout_ms)
+                await loc.wait_for_element_state("visible", timeout=timeout_ms)
                 return {"status": "verified", "op": "wait_for", "state": "visible"}
             if desired == "hidden":
-                await loc.wait_for(state="hidden", timeout=timeout_ms)
+                await loc.wait_for_element_state("hidden", timeout=timeout_ms)
                 return {"status": "verified", "op": "wait_for", "state": "hidden"}
             if desired == "selected":
                 deadline = time.monotonic() + (timeout_ms / 1000.0)

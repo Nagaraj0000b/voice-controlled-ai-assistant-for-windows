@@ -223,6 +223,15 @@ class ScreenCaptureService:
         UI frames in ~25-45 ms with zero JPEG text artifacts.
         """
         started = time.perf_counter()
+        img = self.capture_rgb_image(monitor_index=monitor_index, max_width=max_width)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", compress_level=compress_level)
+        png_bytes = buf.getvalue()
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return png_bytes, img, img.width, img.height, elapsed_ms
+
+    def capture_rgb_image(self, *, monitor_index: int = 1, max_width: int = 1280) -> Image.Image:
+        """Grab a fresh screen image without encoding, for fast change detection."""
         try:
             sct = self._get_sct()
             available_count = len(sct.monitors) - 1
@@ -249,8 +258,4 @@ class ScreenCaptureService:
             target_h = max(1, int(round(orig_h * scale)))
             img = img.resize((max_width, target_h), resample=Image.Resampling.BILINEAR)
 
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", compress_level=compress_level)
-        png_bytes = buf.getvalue()
-        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        return png_bytes, img, img.width, img.height, elapsed_ms
+        return img

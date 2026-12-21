@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 
-from app.browser_agent import AgentBrowserController, BrowserActionPlanItem, BrowserTurnPlan
+from app.browser_agent import AgentBrowserController, BrowserActionPlanItem, BrowserCompletionCheck, BrowserTurnPlan
 from app.surfaces.base import Receipt, SurfaceBinding
 
 
@@ -73,6 +73,9 @@ class _FakeSurface:
             observed_before_frame_id=action.frame_id,
         )
 
+    async def verify(self, _receipt, predicate):
+        return SimpleNamespace(outcome="verified" if predicate.kind == "text_visible" and predicate.expected_value == "Mira" else "contradicted")
+
 
 def test_browser_agent_batches_dom_actions_and_emits_surface_events() -> None:
     events: list[dict] = []
@@ -91,13 +94,13 @@ def test_browser_agent_batches_dom_actions_and_emits_surface_events() -> None:
                     summary="Search and submit",
                     actions=[
                         BrowserActionPlanItem(op="fill", target_id="el_1", value="Mira"),
-                        BrowserActionPlanItem(op="click", target_id="el_2", reason="Submit search"),
+                        BrowserActionPlanItem(op="click", target_id="el_2", reason="Run search"),
                     ],
                 ),
                 {"model": "gemini-3.5-flash-lite", "inference_ms": 120.0, "input_tokens": 500, "cached_tokens": 0},
             )
         return (
-            BrowserTurnPlan(status="done", summary="Found Mira on Friends page."),
+            BrowserTurnPlan(status="done", summary="Found Mira on Friends page.", completion=[BrowserCompletionCheck(kind="text_visible", value="Mira")]),
             {"model": "gemini-3.5-flash-lite", "inference_ms": 95.0, "input_tokens": 420, "cached_tokens": 200},
         )
 
@@ -148,3 +151,15 @@ def test_browser_agent_honors_cancel_event() -> None:
     assert res["state"] == "cancelled"
     assert res["ok"] is False
     assert fake_surface.performed == []
+
+
+def test_browser_agent_does_not_claim_unverified_completion() -> None:
+    ctrl = AgentBrowserController()
+    try:
+        result = ctrl.run_task_sync(goal="Find Mira", owner_id="owner1", run_id="r_no_proof", api_key="test-key-1234",
+                                   max_turns=2, surface_override=_FakeSurface(),
+                                   planner_fn=lambda **_kwargs: (BrowserTurnPlan(status="done", summary="Finished"), {}))
+    finally:
+        ctrl.close()
+    assert not result["completed"]
+    assert result["state"] == "partial"

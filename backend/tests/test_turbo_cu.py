@@ -155,8 +155,8 @@ def test_turbo_cu_escalates_thinking_on_unverified_and_recovers(monkeypatch) -> 
     )
 
     # First click had zero visual delta (white -> white) => escalated to MEDIUM!
-    # Second click changed screen (white -> blue) => recovered back to LOW!
+    # Second click changed screen (white -> blue) => recovered back to turbo base (MINIMAL)!
     assert thinking_changes[0] == "medium"
-    assert "low" in thinking_changes[1:]
+    assert "minimal" in thinking_changes[1:]
     assert len(telemetry_events) >= 2
     assert telemetry_events[0]["cached_tokens"] == 400

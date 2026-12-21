@@ -69,17 +69,40 @@ from .verify import StuckLoopDetector, compute_roi_fingerprint, verify_roi_chang
 from .win32_controller import VK_MAP, Win32Controller
 
 DEFAULT_COMPUTER_USE_MODEL = "gemini-3.5-flash-lite"
+# Strictly pinned to gemini-3.5-flash-lite per user requirement (never switch to other models).
 COMPUTER_USE_MODEL_CASCADE: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-4-hydrogen",
-    "gemini-4-neon",
 )
 VISION_FALLBACK_MODELS: tuple[str, ...] = (
-    "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
 )
+
+# Per-(route, model) TTL circuit breaker: prevents re-paying 3-8s 5xx/503/429 timeouts
+# on every command when a specific Gemini endpoint route is temporarily degraded.
+_ROUTE_HEALTH_LOCK = threading.Lock()
+_ROUTE_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
+
+
+def clear_route_health_cache() -> None:
+    """Reset the in-memory Computer Use route cooldown cache (useful for tests/manual retry)."""
+    with _ROUTE_HEALTH_LOCK:
+        _ROUTE_COOLDOWN_UNTIL.clear()
+
+
+def _mark_route_unhealthy(route: str, model: str, error_code: str) -> None:
+    ttl_s = 600.0 if error_code == "model_unavailable" else 180.0
+    with _ROUTE_HEALTH_LOCK:
+        _ROUTE_COOLDOWN_UNTIL[(route, model)] = time.monotonic() + ttl_s
+
+
+def _is_route_cooled_down(route: str, model: str) -> bool:
+    now = time.monotonic()
+    with _ROUTE_HEALTH_LOCK:
+        until = _ROUTE_COOLDOWN_UNTIL.get((route, model), 0.0)
+        if until <= now:
+            _ROUTE_COOLDOWN_UNTIL.pop((route, model), None)
+            return False
+        return True
 
 
 def _scrub_secret(text: str, extra: tuple[str, ...] = ()) -> str:
@@ -191,28 +214,58 @@ class ComputerUseAgent:
 
         return self.controller.screen.capture_png_bytes(
             monitor_index=monitor_index,
-            max_width=1024,
-            compress_level=3,
+            max_width=1280,
+            compress_level=1,
         )
 
     def _gather_ui_context_hint(self) -> tuple[str, float]:
         t0 = time.perf_counter()
-        active = self.controller._get_window_title(self.controller._get_active_hwnd()) or "Desktop"
+        hwnd = self.controller._get_active_hwnd()
+        active = self.controller._get_window_title(hwnd) or "Desktop"
         hints: list[str] = [f"Active window: {active}"]
-        try:
-            uia = self.controller.inspect_ui(InspectUiArgs(scope="active_window", max_elements=20))
-            elems = uia.get("elements") or []
-            if elems:
-                compact = ", ".join(
-                    f"{e.get('name', '')} [{e.get('type', '')}]@({e.get('x')},{e.get('y')})"
-                    for e in elems[:16]
-                    if e.get("name")
-                )
-                if compact:
-                    hints.append(f"Visible UIA controls: {compact}")
-        except Exception:
-            pass
+        # Skip expensive ~250-310ms full UIA tree walk on browser windows (webpage DOM is not in UIA)
+        is_browser = False
+        if hwnd and isinstance(self.controller, Win32Controller):
+            try:
+                import ctypes
+                pid_v = ctypes.c_ulong(0)
+                ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_v))
+                proc = self.controller._get_process_name(int(pid_v.value)).lower()
+                is_browser = proc in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe")
+            except Exception:
+                is_browser = False
+        if not is_browser:
+            try:
+                uia = self.controller.inspect_ui(InspectUiArgs(scope="active_window", max_elements=16))
+                elems = uia.get("elements") or []
+                if elems:
+                    compact = ", ".join(
+                        f"{e.get('name', '')} [{e.get('type', '')}]@({e.get('x')},{e.get('y')})"
+                        for e in elems[:14]
+                        if e.get("name")
+                    )
+                    if compact:
+                        hints.append(f"Visible UIA controls: {compact}")
+            except Exception:
+                pass
         return "\n".join(hints), round((time.perf_counter() - t0) * 1000.0, 2)
+
+    @staticmethod
+    def _action_roi(name: str, args: dict[str, Any], monitor: MonitorInfo, image: Image.Image) -> RectPx | None:
+        try:
+            action = validate_desktop_action(name, args, RectPx(monitor.left, monitor.top, monitor.width, monitor.height))
+        except ValueError:
+            return None
+        if action.pixel_x is None or action.pixel_y is None:
+            return None
+        x = int((action.pixel_x - monitor.left) * image.width / monitor.width)
+        y = int((action.pixel_y - monitor.top) * image.height / monitor.height)
+        radius = 64 if action.kind in ("scroll", "drag") else 36
+        x2 = int((action.pixel_x2 - monitor.left) * image.width / monitor.width) if action.pixel_x2 is not None else x
+        y2 = int((action.pixel_y2 - monitor.top) * image.height / monitor.height) if action.pixel_y2 is not None else y
+        left, top = max(0, min(x, x2) - radius), max(0, min(y, y2) - radius)
+        right, bottom = min(image.width, max(x, x2) + radius + 1), min(image.height, max(y, y2) + radius + 1)
+        return RectPx(left, top, right - left, bottom - top)
 
     def _execute_action(
         self,
@@ -220,6 +273,8 @@ class ComputerUseAgent:
         args: dict[str, Any],
         monitor: MonitorInfo,
         cancel_event: threading.Event | None,
+        *,
+        arbiter: InputArbiter | None = None,
     ) -> tuple[ActionStatus, EffectStatus, dict[str, Any], float]:
         """Validate schema strictly (Phase 3) and execute one desktop action."""
         fn = name.strip().lower()
@@ -231,6 +286,10 @@ class ComputerUseAgent:
             return "ignored", "none", {"status": "error", "error": "Use a complete drag or hotkey; standalone held input is disabled."}, 0.0
 
         # Browser-environment aliases still supported cleanly when requested
+        if fn in ("navigate", "open_web_browser", "search", "go_back", "go_forward") and arbiter is not None:
+            arbiter.set_independent_mode(False)
+            if arbiter.is_preempted:
+                return "skipped_stale", "none", {"status": "physical_input_busy"}, 0.0
         if fn == "navigate":
             url = str(args.get("url", "")).strip()
             if not url:
@@ -266,12 +325,46 @@ class ComputerUseAgent:
             ny = max(0, min(1000, int(round(((py - monitor.top) / max(1, monitor.height - 1)) * 1000))))
             return nx, ny
 
+        # UI Automation and the virtual cursor do not require the system pointer.
+        # An unsupported pattern falls back only before any independent effect was attempted.
+        if validated.pixel_x is not None and validated.pixel_y is not None:
+            independent_op = None
+            options: dict[str, Any] = {}
+            if validated.kind == "click" and validated.button == "left" and validated.clicks == 1:
+                independent_op = "click"
+            elif validated.kind == "move" and fn != "hover_at":
+                independent_op = "move"
+            elif validated.kind == "type" and not validated.press_enter:
+                independent_op = "type"
+                options = {"text": validated.text, "replace": validated.clear_first}
+            elif validated.kind == "scroll":
+                independent_op = "scroll"
+                options = {"direction": validated.direction, "amount": max(1, round(validated.magnitude_px / 120))}
+            if independent_op and callable(getattr(self.controller, "independent_pointer_action", None)):
+                if arbiter is not None:
+                    arbiter.set_independent_mode(True)
+                result = self.controller.independent_pointer_action(
+                    monitor, validated.pixel_x, validated.pixel_y, operation=independent_op, **options,
+                )
+                if isinstance(result, dict) and result.get("independent") is True:
+                    if result.get("effect_unknown"):
+                        return "unverified", "unknown", {"status": "uncertain_independent_effect", **result}, 0.05
+                    if result.get("verified"):
+                        return "verified", "verified", {"status": f"{independent_op}_verified", **result}, 0.05
+                    return "issued", "issued", {"status": f"{independent_op}_issued", **result}, 0.25
+
+        if validated.kind not in ("wait", "take_screenshot") and arbiter is not None:
+            arbiter.set_independent_mode(False)
+            if arbiter.is_preempted:
+                return "skipped_stale", "none", {"status": "physical_input_busy"}, 0.0
+
         if validated.kind == "click":
             assert validated.pixel_x is not None and validated.pixel_y is not None
             nx, ny = to_norm(validated.pixel_x, validated.pixel_y)
             res = self.controller.mouse_click(
                 MouseClickArgs(x=nx, y=ny, button=validated.button, clicks=validated.clicks, monitor_index=monitor.index),  # type: ignore[arg-type]
                 show_ripple=False,
+                pixel_target=(validated.pixel_x, validated.pixel_y),
             )
             return "issued", "issued", {"status": "clicked", "x": nx, "y": ny, "pixel": [res["pixel_x"], res["pixel_y"]]}, 0.35
 
@@ -305,11 +398,12 @@ class ComputerUseAgent:
                 self.controller.mouse_click(
                     MouseClickArgs(x=nx, y=ny, button="left", clicks=1, monitor_index=monitor.index),
                     show_ripple=False,
+                    pixel_target=(validated.pixel_x, validated.pixel_y),
                 )
                 if not self._interruptible_sleep(0.10, cancel_event):
                     return "error", "unknown", {"status": "cancelled"}, 0.0
             res = self.controller.keyboard_type(
-                KeyboardTypeArgs(text=validated.text, press_enter=validated.press_enter, clear_first=validated.clear_first)
+                KeyboardTypeArgs(text=validated.text, press_enter=validated.press_enter, clear_first=validated.clear_first, use_clipboard_paste=False)
             )
             return "issued", "issued", {"status": "typed", **res}, (0.55 if validated.press_enter else 0.25)
 
@@ -351,6 +445,36 @@ class ComputerUseAgent:
         """Event-driven fast settle: polls every 45ms and returns early once pixels change & stabilize."""
         t0 = time.perf_counter()
         if max_wait_s <= 0.05:
+            return self._capture_frame(monitor_index)
+
+        if isinstance(self.controller, Win32Controller):
+            # Poll inexpensive RGB frames; encode only the final observation sent to the model.
+            # Large PNG compression on every 45ms poll used to dominate fast settling.
+            def thumbnail(image: Image.Image) -> bytes:
+                small = image.resize((160, 90), resample=Image.Resampling.BILINEAR).convert("L")
+                # Progress pill and taskbar animations are unrelated to the effect.
+                small.paste(0, (0, 0, 160, 6))
+                return small.tobytes()
+
+            previous = thumbnail(before_rgb) if before_rgb is not None else None
+            baseline = previous
+            changed = False
+            last_rgb = before_rgb
+            deadline = t0 + max_wait_s
+            while time.perf_counter() < deadline:
+                if not self._interruptible_sleep(0.035, cancel_event):
+                    break
+                last_rgb = self.controller.screen.capture_rgb_image(monitor_index=monitor_index, max_width=1280)
+                current = thumbnail(last_rgb)
+                if baseline is not None:
+                    changed = changed or any(abs(a - b) >= 12 for a, b in zip(baseline, current))
+                if changed and previous is not None and sum(abs(a - b) for a, b in zip(previous, current)) / len(current) < 0.25:
+                    break
+                previous = current
+            if last_rgb is not None:
+                buf = io.BytesIO()
+                last_rgb.save(buf, format="PNG", compress_level=1)
+                return buf.getvalue(), last_rgb, last_rgb.width, last_rgb.height, round((time.perf_counter() - t0) * 1000, 2)
             return self._capture_frame(monitor_index)
 
         # Wait initial 45ms slice so immediate click/key animations begin
@@ -490,14 +614,16 @@ class ComputerUseAgent:
                 pass
         if arbiter is not None:
             arbiter.set_agent_active(True)
+            if isinstance(self.controller, Win32Controller):
+                arbiter.set_independent_mode(True)
         goal_spec = infer_goal_spec(goal)
         initial_hwnd = int(self.controller._get_active_hwnd() or 0)
         initial_title = (self.controller._get_window_title(initial_hwnd) or "") if initial_hwnd else ""
 
         base_thinking = (
             "medium"
-            if (speed_mode == "precise" or (speed_mode == "balanced" and "3.5-flash-lite" in model))
-            else "low"
+            if speed_mode == "precise"
+            else ("low" if speed_mode == "balanced" else "minimal")
         )
         active_thinking = base_thinking
         profile = ProviderProfile(
@@ -522,6 +648,7 @@ class ComputerUseAgent:
             ui_hint, ins_ms = uia_fut.result()
         trace.emit("capture", turn=0, duration_ms=cap_ms, image_width=img_w, image_height=img_h, jpeg_bytes=len(raw_img))
         trace.emit("inspect", turn=0, duration_ms=ins_ms)
+        observed_hwnd = initial_hwnd
 
         checkpoint_note = ""
         if checkpoint and checkpoint.verified_facts:
@@ -608,6 +735,7 @@ class ComputerUseAgent:
 
             t = threading.Thread(target=_worker, name="cu-http-predict", daemon=True)
             t.start()
+            next_sample = time.monotonic()
             while not done.wait(timeout=0.04):
                 if self.controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()):
                     try:
@@ -622,10 +750,22 @@ class ComputerUseAgent:
                         ),
                         attempts=1,
                     )
+                # Maintain a fresh local observation while waiting for model output.
+                # Only the selected monitor is sampled; no extra screen images are
+                # sent to the provider or persisted during inference.
+                if isinstance(self.controller, Win32Controller) and time.monotonic() >= next_sample:
+                    try:
+                        samples["image"] = self.controller.screen.capture_rgb_image(monitor_index=monitor.index, max_width=1280)
+                        samples["hwnd"] = self.controller._get_active_hwnd()
+                        samples["time"] = time.monotonic()
+                    except Exception:
+                        samples.clear()
+                    next_sample = time.monotonic() + 0.12
             if "error" in box:
                 raise box["error"]
             return box["value"]
 
+        samples: dict[str, Any] = {}
         try:
             current_turn = None
             pending_results: list[ProviderResult] = []
@@ -820,7 +960,7 @@ class ComputerUseAgent:
                     return _finish("partial", f"Reached mutation budget ({max_steps} actions); goal not confirmed complete.", stopped_reason="max_steps_reached", pending=calls[0].name)
 
                 pending_results = []
-                batch_start_hwnd = self.controller._get_active_hwnd()
+                batch_start_hwnd = observed_hwnd
                 batch_aborted_stale = False
                 for c_idx, call in enumerate(calls):
                     if issued_mutations >= max_steps:
@@ -836,7 +976,7 @@ class ComputerUseAgent:
                         return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled", pending=pending_action)
 
                     # v1.0.0 Skydive Human-Input Priority: yield immediately when the physical user moves mouse or types!
-                    if arbiter is not None and arbiter.is_preempted:
+                    if arbiter is not None and arbiter.is_preempted and not isinstance(self.controller, Win32Controller):
                         if hasattr(self.controller, "input_guard") and self.controller.input_guard is not None:
                             self.controller.input_guard.release_all_owned()
                         if on_step:
@@ -873,6 +1013,7 @@ class ComputerUseAgent:
                             )
                         # User yielded control back — re-capture fresh screen and skip remaining pre-preempt batch actions!
                         raw_img, prev_rgb, img_w, img_h, last_cap_ms = self._capture_frame(monitor.index)
+                        observed_hwnd = self.controller._get_active_hwnd()
                         batch_aborted_stale = True
                         pending_results.append(
                             ProviderResult(
@@ -897,7 +1038,6 @@ class ComputerUseAgent:
                             batch_start_hwnd
                             and cur_hwnd_check
                             and cur_hwnd_check != batch_start_hwnd
-                            and fn_name.lower() not in ("type", "type_text", "type_text_at", "hotkey", "key_combination", "press_key")
                         ):
                             batch_aborted_stale = True
                             pending_results.append(
@@ -920,6 +1060,7 @@ class ComputerUseAgent:
                     if steer_note:
                         return _finish("partial", "Goal changed; resume from a fresh observation.", stopped_reason="steered")
                     active_hwnd = self.controller._get_active_hwnd()
+                    active_title_before = self.controller._get_window_title(active_hwnd) if active_hwnd else ""
                     active_proc = ""
                     if active_hwnd:
                         import ctypes
@@ -927,12 +1068,23 @@ class ComputerUseAgent:
                         ctypes.windll.user32.GetWindowThreadProcessId(active_hwnd, ctypes.byref(pid_v))
                         active_proc = self.controller._get_process_name(int(pid_v.value))
 
+                    policy_intent = intent
+                    if isinstance(self.controller, Win32Controller):
+                        try:
+                            candidate = validate_desktop_action(fn_name, fn_args, RectPx(monitor.left, monitor.top, monitor.width, monitor.height))
+                            if candidate.pixel_x is not None and candidate.pixel_y is not None and candidate.kind in ("click", "type"):
+                                target = self.controller.uia.element_from_point(candidate.pixel_x, candidate.pixel_y, monitor)
+                                if target and target.get("name"):
+                                    policy_intent = f"{intent} · target: {target['name']}"
+                        except Exception:
+                            pass
+
                     pol = evaluate_policy(
                         fn_name,
                         fn_args,
                         safety_mode=safety_mode,
                         active_process=active_proc,
-                        intent=intent,
+                        intent=policy_intent,
                         provider_safety_decision=call.safety_decision,
                     )
                     if pol.action == "block":
@@ -959,6 +1111,42 @@ class ComputerUseAgent:
                         if not approved:
                             return _finish("denied", f"Stopped: confirmation declined ({pol.explanation}).", stopped_reason="user_denied", pending=pending_action)
                         approved_for_call = True
+
+                    # A confirmation or intervening physical input may have changed the UI while the
+                    # action was pending. Refresh before effect and require the original target to persist.
+                    if isinstance(self.controller, Win32Controller):
+                        capture_started = time.perf_counter()
+                        sample_time = float(samples.get("time", 0))
+                        can_reuse = (not approved_for_call and c_idx == 0 and time.monotonic() - sample_time <= 0.08
+                                     and samples.get("hwnd") == self.controller._get_active_hwnd()
+                                     and not (arbiter is not None and arbiter.is_preempted))
+                        fresh_rgb = samples["image"] if can_reuse else self.controller.screen.capture_rgb_image(monitor_index=monitor.index, max_width=1280)
+                        samples.clear()
+                        roi = self._action_roi(fn_name, fn_args, monitor, prev_rgb) if prev_rgb is not None else None
+                        target_changed = bool(roi is None and self.controller._get_active_hwnd() != batch_start_hwnd)
+                        if prev_rgb is None or fresh_rgb is None or prev_rgb.size != fresh_rgb.size:
+                            target_changed = True
+                        else:
+                            check_rect = roi or RectPx(0, 0, prev_rgb.width, prev_rgb.height)
+                            target_changed = target_changed or verify_roi_change(
+                                prev_rgb, fresh_rgb, check_rect, min_changed_ratio=0.02,
+                                mask_rects=(RectPx(0, 0, prev_rgb.width, min(68, prev_rgb.height)),),
+                            ).changed
+                        if target_changed:
+                            buf = io.BytesIO()
+                            fresh_rgb.save(buf, format="PNG", compress_level=1)
+                            raw_img, prev_rgb, img_w, img_h = buf.getvalue(), fresh_rgb, fresh_rgb.width, fresh_rgb.height
+                            observed_hwnd = self.controller._get_active_hwnd()
+                            last_cap_ms = round((time.perf_counter() - capture_started) * 1000, 2)
+                            batch_aborted_stale = True
+                            pending_results.append(ProviderResult(
+                                ordinal=c_idx, provider_id=call.provider_id, name=fn_name,
+                                status="skipped_stale", effect="none", observed={"status": "skipped_stale", "reason": "target_changed_while_pending"},
+                                post_jpeg=raw_img, approved_for_this_call=False, evidence_id=None,
+                            ))
+                            continue
+                        # Use the fresh pixel observation as the independent before-state without encoding twice.
+                        prev_rgb = fresh_rgb
 
                     # Persist action in SQLite ledger BEFORE injection!
                     if self.ledger:
@@ -993,18 +1181,39 @@ class ComputerUseAgent:
                     before_rgb = prev_rgb
                     try:
                         act_status, act_effect, action_res, settle_sec = self._execute_action(
-                            fn_name, fn_args, monitor, cancel_event
+                            fn_name, fn_args, monitor, cancel_event, arbiter=arbiter,
                         )
                     except Exception as exc:
                         diag = extract_provider_diagnostic(exc, stage="execute", extra_secrets=extra_secrets)
-                        act_status = "error"
-                        act_effect = "unknown"
-                        action_res = {"status": "error", "error": diag.safe_message}
-                        settle_sec = 0.10
+                        if str(exc) == "Paused before physical pointer input.":
+                            act_status, act_effect = "skipped_stale", "none"
+                            action_res = {"status": "physical_input_busy"}
+                            settle_sec = 0.0
+                        else:
+                            act_status = "error"
+                            act_effect = "unknown"
+                            action_res = {"status": "error", "error": diag.safe_message}
+                            settle_sec = 0.10
+                    if action_res.get("status") == "physical_input_busy" and arbiter is not None:
+                        if on_step:
+                            on_step({"run_id": trace.run_id, "step": issued_mutations + 1,
+                                     "turn": turn_num, "max_steps": max_steps, "phase": "preempted",
+                                     "intent": "Waiting briefly for your physical input to become idle.", "model": model})
+                        wait_status = arbiter.wait_if_preempted(
+                            cancel_event=cancel_event, max_wait_s=min(60.0, max(0.1, deadline_monotonic - time.monotonic())),
+                        )
+                        if wait_status == "cancelled" or self.controller._abort_event.is_set():
+                            return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled")
+                        if wait_status == "timed_out":
+                            return _finish("partial", "Physical input still busy; resume when ready.", stopped_reason="user_preempted")
+                        # Re-observe rather than executing a stale click after handoff.
+                        arbiter.set_independent_mode(True)
+                        batch_aborted_stale = True
+                        action_res["reason"] = "human_input_yielded_reobserve"
                     inj_ms = round((time.perf_counter() - inj_t0) * 1000.0, 2)
                     last_inj_ms = inj_ms
 
-                    is_mut = act_status in ("issued", "verified") and fn_name.lower() not in ("wait", "pause", "wait_5_seconds", "take_screenshot", "move", "hover_at", "mouse_move")
+                    is_mut = (act_status in ("issued", "verified") or act_effect == "unknown") and fn_name.lower() not in ("wait", "pause", "wait_5_seconds", "take_screenshot", "move", "hover_at", "mouse_move")
                     if is_mut:
                         issued_mutations += 1
                     if self.ledger:
@@ -1014,7 +1223,7 @@ class ComputerUseAgent:
                             revision=revision,
                             turn=turn_num,
                             ordinal=c_idx,
-                            status="possibly_issued" if act_status == "issued" else ("verified" if act_status == "verified" else "failed"),
+                            status="possibly_issued" if act_status == "issued" or act_effect == "unknown" else ("verified" if act_status == "verified" else "failed"),
                         )
 
                     trace.emit("inject", turn=turn_num, call_index=c_idx, action_id=action_id, action=fn_name, action_status=act_status, effect=act_effect, duration_ms=inj_ms)
@@ -1032,17 +1241,21 @@ class ComputerUseAgent:
                         raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(monitor.index)
                     last_cap_ms = cap_ms
                     trace.emit("capture", turn=turn_num, call_index=c_idx, action_id=action_id, duration_ms=cap_ms, image_width=img_w, image_height=img_h, jpeg_bytes=len(raw_img))
-                    active_title = self.controller._get_window_title(self.controller._get_active_hwnd()) or "Desktop"
+                    after_hwnd = self.controller._get_active_hwnd()
+                    observed_hwnd = after_hwnd
+                    active_title = self.controller._get_window_title(after_hwnd) or "Desktop"
                     action_res["active_window"] = active_title
 
                     roi_fp = "raw"
                     made_progress = False
                     evidence: str | None = None
+                    target_roi = None
                     if before_rgb is not None and prev_rgb is not None and before_rgb.size == prev_rgb.size:
-                        full_roi = RectPx(0, 0, prev_rgb.width, prev_rgb.height)
+                        target_roi = self._action_roi(fn_name, fn_args, monitor, prev_rgb)
+                        full_roi = target_roi or RectPx(0, 0, prev_rgb.width, prev_rgb.height)
                         # Mask top floating pill band (0..64px) so Pill progress text never counts as screen progress!
                         pill_mask = (RectPx(0, 0, prev_rgb.width, min(68, prev_rgb.height)),)
-                        diff = verify_roi_change(before_rgb, prev_rgb, full_roi, mask_rects=pill_mask, min_changed_ratio=0.002)
+                        diff = verify_roi_change(before_rgb, prev_rgb, full_roi, mask_rects=pill_mask, min_changed_ratio=0.01 if target_roi else 0.002)
                         roi_fp = diff.roi_fingerprint
                         made_progress = diff.changed
                     else:
@@ -1050,10 +1263,12 @@ class ComputerUseAgent:
                         roi_fp = compute_roi_fingerprint(prev_rgb, RectPx(0, 0, prev_rgb.width, prev_rgb.height)) if prev_rgb else str(len(raw_img))
 
                     if act_status == "issued":
-                        if made_progress:
+                        window_transition = bool(active_hwnd and after_hwnd and (after_hwnd != active_hwnd or active_title != active_title_before))
+                        if (made_progress and target_roi is not None) or window_transition:
                             act_status = "verified"
                             act_effect = "verified"
-                            evidence = "roi_changed"
+                            evidence = "window_transition" if window_transition else "target_roi_changed"
+                            made_progress = True
                         else:
                             act_status = "unverified"
                             act_effect = "issued"
@@ -1097,6 +1312,9 @@ class ComputerUseAgent:
                             duration_ms=inj_ms,
                         )
                     )
+                    if act_effect == "unknown" and is_mut:
+                        return _finish("partial", "An action may have taken effect. Verify its result before retrying.",
+                                       stopped_reason="uncertain_effect", pending=pending_action)
 
                     # Check mid-run steering instruction if delivered
                     steer_note = get_steer_instruction() if get_steer_instruction else None
@@ -1180,9 +1398,11 @@ class ComputerUseAgent:
 
         monitor = self.controller.screen.get_monitor(monitor_index)
         route: RouteKind = provider_route or default_provider_route()
+        # Strictly pin to gemini-3.5-flash-lite only (never switch to other models).
+        pinned_model = DEFAULT_COMPUTER_USE_MODEL
         trace = RunTrace(
             run_id=run_id,
-            model=preferred_model,
+            model=pinned_model,
             mode=route,
             sdk=getattr(genai, "__version__", "unknown"),
             api_version="v1",
@@ -1191,19 +1411,19 @@ class ComputerUseAgent:
         trace.emit("accepted", turn=0)
         deadline_mono = time.monotonic() + max(15.0, deadline_seconds)
 
-        # Build deduplicated pure-Gemini cascade:
-        # 1. Primary Computer Use route across preferred_model + COMPUTER_USE_MODEL_CASCADE
-        # 2. If all native CU models fail BEFORE any mutation (e.g. Google-side 500/503 outage),
-        #    automatically fail over to pure-Gemini VisionToolsProvider (`route="vision"`).
-        candidates: list[tuple[RouteKind, str]] = []
-        seen_models: set[str] = set()
-        for m in (preferred_model, *COMPUTER_USE_MODEL_CASCADE):
-            if m and m not in seen_models:
-                seen_models.add(m)
-                candidates.append((route, m))
+        # Build pure gemini-3.5-flash-lite route list:
+        # 1. Primary Computer Use route (`generate` / `generate_cu`, strictly image/png)
+        # 2. Automatic pre-mutation fallback to `vision` (`vision_tools`) on the SAME model
+        #    (`gemini-3.5-flash-lite`) if native CU hits 500/503/429/timeout.
+        raw_candidates: list[tuple[RouteKind, str]] = [(route, pinned_model)]
         if route != "vision":
-            for vm in VISION_FALLBACK_MODELS:
-                candidates.append(("vision", vm))
+            raw_candidates.append(("vision", pinned_model))
+
+        # Apply TTL circuit breaker: move cooled-down routes behind healthy ones so repeat commands
+        # jump straight to the working route in 0ms instead of re-waiting on 500/503 every run.
+        healthy = [c for c in raw_candidates if not _is_route_cooled_down(c[0], c[1])]
+        cooled = [c for c in raw_candidates if _is_route_cooled_down(c[0], c[1])]
+        candidates = healthy + cooled if healthy else raw_candidates
 
         errors: list[str] = []
         last_diag: ProviderDiagnostic | None = None
@@ -1220,7 +1440,7 @@ class ComputerUseAgent:
                         "phase": "thinking",
                         "model": cand_model,
                         "mode": "vision_tools",
-                        "intent": f"Native CU unavailable — using Gemini Vision ({cand_model})…",
+                        "intent": f"Using fast Gemini Vision ({cand_model})…",
                     }
                 )
             has_more_fallbacks = idx + 1 < len(candidates)
@@ -1255,9 +1475,10 @@ class ComputerUseAgent:
                 errors.append(f"{cand_model} ({cand_route}): {exc}")
                 if exc.diagnostic is not None:
                     last_diag = exc.diagnostic
+                    _mark_route_unhealthy(cand_route, cand_model, exc.diagnostic.error_code)
                 continue
 
-        summary = "No configured Computer Use model is available on this project: " + " | ".join(errors[:2])
+        summary = "No configured Computer Use route is available for gemini-3.5-flash-lite: " + " | ".join(errors[:2])
         final_reason = (
             last_diag.error_code
             if (last_diag is not None and last_diag.error_code != "model_unavailable")
@@ -1269,7 +1490,7 @@ class ComputerUseAgent:
             task_id=checkpoint.task_id if checkpoint else None,
             state="failed",
             summary=summary,
-            model=preferred_model,
+            model=pinned_model,
             mode=route,
             turns=0,
             proposed_calls=0,

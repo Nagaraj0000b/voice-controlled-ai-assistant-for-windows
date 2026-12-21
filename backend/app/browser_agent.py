@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import threading
 import time
 from typing import Any, Callable, Literal
@@ -24,8 +25,10 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field
 
-from .surfaces.base import Intent, LeaseToken, Scope
+from .surfaces.base import Intent, LeaseToken, Predicate, Receipt, Scope
 from .surfaces.browser import AgentBrowserSurface
+from .policy import SafetyMode, evaluate_policy
+from .goal_verifier import infer_goal_spec
 
 BROWSER_PLANNER_MODEL = "gemini-3.5-flash-lite"
 
@@ -50,6 +53,14 @@ class BrowserTurnPlan(BaseModel):
     summary: str = Field(default="", max_length=280)
     need_screenshot: bool = False
     actions: list[BrowserActionPlanItem] = Field(default_factory=list, max_length=4)
+    completion: list["BrowserCompletionCheck"] = Field(default_factory=list, max_length=4)
+
+
+class BrowserCompletionCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["text_visible", "url_contains", "target_selected", "field_value"]
+    value: str = Field(default="", max_length=500)
+    target_id: str | None = Field(default=None, max_length=32)
 
 
 _BROWSER_SYSTEM_PROMPT = """You are an ultra-fast independent web browser agent.
@@ -59,7 +70,7 @@ Rules:
 - Use exact `target_id` values (e.g. "el_3") from the current observation for click/fill/select.
 - Prefer batching dependent steps like fill searchbox + press Enter in ONE turn.
 - If login, CAPTCHA, or a missing user choice blocks progress, return `status="needs_user"` with a clear summary.
-- When the goal is visibly achieved in the DOM/URL/state, return `status="done"` with a concise factual summary.
+- When the goal is achieved, return `status="done"` with a factual summary and concrete `completion` predicates proving the requested result. Use visible result text, a relevant destination URL, an exact field value, or a selected target. Do not use generic page chrome as proof.
 - If controls look empty or canvas-based, set `need_screenshot=true` to inspect visually on the next turn."""
 
 
@@ -249,9 +260,12 @@ class AgentBrowserController:
         cancel_event: threading.Event | None = None,
         planner_fn: Callable[..., tuple[BrowserTurnPlan, dict[str, Any]]] | None = None,
         surface_override: AgentBrowserSurface | None = None,
+        safety_mode: SafetyMode = "tiered",
+        on_confirm: Callable[[str, str, dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         """Run a fast semantic DOM browser task synchronously from a worker thread."""
         loop = self._ensure_loop()
+        cancel_event = cancel_event or threading.Event()
         fut = asyncio.run_coroutine_threadsafe(
             self._run_task_async(
                 goal=goal,
@@ -264,10 +278,17 @@ class AgentBrowserController:
                 cancel_event=cancel_event,
                 planner_fn=planner_fn,
                 surface_override=surface_override,
+                safety_mode=safety_mode,
+                on_confirm=on_confirm,
             ),
             loop,
         )
-        return fut.result(timeout=120.0)
+        try:
+            return fut.result(timeout=120.0)
+        except TimeoutError:
+            cancel_event.set()
+            fut.cancel()
+            return {"state": "timed_out", "ok": False, "completed": False, "summary": "Agent Browser reached its deadline."}
 
     async def _run_task_async(
         self,
@@ -282,12 +303,15 @@ class AgentBrowserController:
         cancel_event: threading.Event | None = None,
         planner_fn: Callable[..., tuple[BrowserTurnPlan, dict[str, Any]]] | None = None,
         surface_override: AgentBrowserSurface | None = None,
+        safety_mode: SafetyMode = "tiered",
+        on_confirm: Callable[[str, str, dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         started = time.perf_counter()
         surface = surface_override or self._get_or_create_surface(owner_id)
         self._active_run_id = run_id
         self._active_revision = 1
         plan_fn = planner_fn or _plan_next_browser_turn
+        goal_spec = infer_goal_spec(goal)
 
         b = surface.binding
         self._emit(
@@ -307,10 +331,18 @@ class AgentBrowserController:
             }
         )
 
+        if cancel_event and cancel_event.is_set():
+            return {"state": "cancelled", "ok": False, "completed": False, "summary": "Cancelled before browser startup."}
+
         if url:
             clean_url = url.strip()
             if not clean_url.startswith(("http://", "https://", "file://")):
                 clean_url = f"https://{clean_url}"
+            decision = evaluate_policy("navigate", {"url": clean_url}, safety_mode=safety_mode)
+            if decision.action != "allow" and (decision.action == "block" or not on_confirm or not await asyncio.to_thread(on_confirm, decision.explanation, "navigate", {"url": clean_url})):
+                return {"state": "blocked" if decision.action == "block" else "denied", "ok": False, "completed": False, "summary": decision.explanation}
+            if cancel_event and cancel_event.is_set():
+                return {"state": "cancelled", "ok": False, "completed": False, "summary": "Cancelled before navigation."}
             await surface.worker.navigate(clean_url)
 
         history: list[str] = []
@@ -357,7 +389,7 @@ class AgentBrowserController:
             send_png = obs.image_png if (need_image or len(obs.candidates) == 0) else None
             need_image = False
 
-            plan, tele = await asyncio.to_thread(
+            planning = asyncio.create_task(asyncio.to_thread(
                 plan_fn,
                 goal=goal,
                 url=cur_url,
@@ -366,7 +398,17 @@ class AgentBrowserController:
                 history=history,
                 api_key=api_key,
                 screenshot_png=send_png,
-            )
+            ))
+            while not planning.done():
+                if cancel_event and cancel_event.is_set():
+                    planning.cancel()
+                    break
+                await asyncio.wait({planning}, timeout=0.04)
+            if cancel_event and cancel_event.is_set():
+                final_state = "cancelled"
+                last_summary = "Agent Browser task cancelled while planning."
+                break
+            plan, tele = await planning
             last_telemetry = tele
             self._emit(
                 {
@@ -379,16 +421,35 @@ class AgentBrowserController:
                 }
             )
 
-            if plan.status == "done":
-                final_state = "succeeded"
-                last_summary = plan.summary or f"Completed on {cur_title or cur_url}."
+            if cancel_event and cancel_event.is_set():
+                final_state = "cancelled"
+                last_summary = "Agent Browser task cancelled."
                 break
+
+            if plan.status == "done":
+                checks = plan.completion
+                receipt = Receipt(binding=surface.binding, action_id="observation", status="issued", observed_before_frame_id=obs.frame_id)
+                verified = bool(checks)
+                for check in checks:
+                    evidence = await surface.verify(receipt, Predicate(kind=check.kind, target_id=check.target_id, expected_value=check.value))
+                    verified = verified and evidence.outcome == "verified"
+                if verified:
+                    final_state = "succeeded"
+                    last_summary = plan.summary or f"Verified completion on {cur_title or cur_url}."
+                    break
+                history.append("Completion not independently verified; provide specific evidence of the requested result.")
+                need_image = True
+                last_summary = "The claimed result could not be independently verified."
+                continue
             if plan.status == "needs_user":
                 final_state = "needs_user"
                 last_summary = plan.summary or "User input or login required in Agent Browser."
                 break
             if plan.need_screenshot:
                 need_image = True
+            if surface.worker.is_paused:
+                history.append("User paused; re-observe after resume.")
+                continue
 
             lease = LeaseToken(
                 run_id=run_id,
@@ -404,9 +465,7 @@ class AgentBrowserController:
                     stop_batch = True
                     break
                 if item.op == "done":
-                    final_state = "succeeded"
-                    last_summary = item.reason or plan.summary or "Completed."
-                    stop_batch = True
+                    history.append("Use status=done and concrete completion predicates after re-observing.")
                     break
                 if item.op == "needs_user":
                     final_state = "needs_user"
@@ -418,7 +477,29 @@ class AgentBrowserController:
                     history.append("wait")
                     continue
 
+                candidate = next((c for c in obs.candidates if c.get("target_id") == item.target_id), {})
+                policy_args = {"url": item.value} if item.op == "navigate" else {"target": candidate.get("name", ""), "value": item.value}
+                intent = f"{item.reason} {candidate.get('name', '')}"
+                if goal_spec.forbid_submission and re.search(r"\b(send|submit|publish|purchase|pay|checkout|confirm order)\b", str(candidate.get("name", "")), re.I):
+                    final_state = "blocked"
+                    last_summary = "The user requested review without submitting. Stopped before submission."
+                    stop_batch = True
+                    break
+                policy_name = {"press": "press_key", "select": "click", "fill": "type"}.get(item.op, item.op)
+                pol = evaluate_policy(policy_name, policy_args, safety_mode=safety_mode, intent=intent)
+                if pol.action == "block" or (pol.action == "confirm" and (not on_confirm or not await asyncio.to_thread(on_confirm, pol.explanation, item.op, policy_args))):
+                    final_state = "blocked" if pol.action == "block" else "denied"
+                    last_summary = pol.explanation
+                    stop_batch = True
+                    break
+                if cancel_event and cancel_event.is_set():
+                    final_state = "cancelled"
+                    stop_batch = True
+                    break
+
                 if item.op == "navigate" and item.value:
+                    if surface.worker.is_paused:
+                        break
                     nav_url = item.value.strip()
                     if not nav_url.startswith(("http://", "https://", "file://")):
                         nav_url = f"https://{nav_url}"
@@ -457,15 +538,20 @@ class AgentBrowserController:
                         "action_id": receipt.action_id,
                         "frame_id": obs.frame_id,
                         "predicate": item.op,
-                        "result": "verified" if receipt.status == "issued" else "rejected",
+                        "result": "verified" if receipt.data.get("verified") is True or receipt.data.get("readback_match") is True else ("rejected" if receipt.status == "rejected" else "unknown"),
                         "evidence_id": f"ev_{uuid.uuid4().hex[:8]}",
                         "detail": item.reason or receipt.detail,
                     }
                 )
+                if receipt.status == "uncertain":
+                    final_state = "partial"
+                    last_summary = "An action might have been issued. Verify its result before continuing."
+                    stop_batch = True
+                    break
                 if receipt.status == "rejected":
                     break
 
-            if stop_batch and final_state in ("succeeded", "needs_user", "cancelled"):
+            if stop_batch and final_state in ("succeeded", "needs_user", "cancelled", "blocked", "denied", "partial"):
                 break
 
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)

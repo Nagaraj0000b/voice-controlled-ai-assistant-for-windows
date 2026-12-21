@@ -454,7 +454,56 @@ function isTrustedIpcSender(event) {
   }
 }
 
+let voiceApproval = null;
+
+function cancelVoiceApproval(id) {
+  if (!voiceApproval || (id && voiceApproval.id !== id)) return;
+  const current = voiceApproval;
+  voiceApproval = null;
+  current.child.kill();
+  current.finish('unavailable');
+}
+
+function listenForApproval(id, prompt, listen) {
+  cancelVoiceApproval();
+  return new Promise((resolve) => {
+    const script = fs.readFileSync(path.join(__dirname, 'voice-approval-phrases.ps1'), 'utf8') + '\n' +
+      fs.readFileSync(path.join(__dirname, 'voice-approval.ps1'), 'utf8');
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const child = spawn('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded,
+    ], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    let output = '';
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (voiceApproval?.child === child) voiceApproval = null;
+      resolve({ id, decision: value });
+    };
+    const timer = setTimeout(() => { child.kill(); finish('unavailable'); }, 28000);
+    voiceApproval = { id, child, finish };
+    child.stdout.on('data', (chunk) => { if (output.length < 200) output += chunk.toString(); });
+    child.on('error', () => finish('unavailable'));
+    child.on('close', (code) => {
+      const decision = output.trim();
+      finish(code === 0 && (decision === 'approve' || decision === 'deny') ? decision : 'unavailable');
+    });
+    child.stdin.on('error', () => finish('unavailable'));
+    child.stdin.end(JSON.stringify({ prompt, listen, seconds: 22 }));
+  });
+}
+
 function registerIpc() {
+  ipcMain.handle('pill:voice-approval', (event, id, prompt, listen) => {
+    if (!isTrustedIpcSender(event) || typeof id !== 'string' || id.length > 100 ||
+        typeof prompt !== 'string' || prompt.length > 500) return { id, decision: 'unavailable' };
+    return listenForApproval(id, prompt, Boolean(listen));
+  });
+  ipcMain.handle('pill:cancel-voice-approval', (event, id) => {
+    if (isTrustedIpcSender(event) && typeof id === 'string') cancelVoiceApproval(id);
+  });
   ipcMain.handle('pill:set-expanded', (event, expanded) => {
     if (!isTrustedIpcSender(event)) return { expanded: isExpanded };
     isExpanded = Boolean(expanded);
@@ -522,6 +571,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('will-quit', () => {
+  cancelVoiceApproval();
   globalShortcut.unregisterAll();
   stopBackend();
 });

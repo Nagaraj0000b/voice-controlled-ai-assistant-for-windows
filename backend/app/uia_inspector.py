@@ -185,7 +185,8 @@ class UIAutomationEngine:
             name = (el.CurrentName or "").strip()
             ct_id = int(el.CurrentControlType)
             ct_name = INTERACTIVE_CONTROL_TYPES.get(ct_id, f"type_{ct_id}")
-            norm = self._normalize_rect(el.CurrentBoundingRectangle, monitor)
+            rect = el.CurrentBoundingRectangle
+            norm = self._normalize_rect(rect, monitor)
             return {
                 "name": name or "(unnamed)",
                 "type": ct_name,
@@ -193,9 +194,114 @@ class UIAutomationEngine:
                 "y": norm[1] if norm else None,
                 "w": norm[2] if norm else None,
                 "h": norm[3] if norm else None,
+                "pixel_bounds": [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)],
             }
         except Exception:
             return None
+
+    def act_at_point(
+        self, px: int, py: int, *, operation: str, text: str = "", replace: bool = False,
+        direction: str = "", amount: int = 1, before_effect: Any = None,
+    ) -> dict[str, Any] | None:
+        """Operate the accessible control at a screen point without moving or focusing the mouse.
+
+        None means no suitable pattern was available before any effect. Once an effect
+        is attempted, return a receipt even on failure so callers never duplicate it
+        through physical input fallback.
+        """
+        mod, uia = self._get_uia()
+        try:
+            el = uia.ElementFromPoint(wintypes.POINT(px, py))
+            if not el or not el.CurrentIsEnabled or el.CurrentIsOffscreen:
+                return None
+            # ElementFromPoint often returns the nested Text element inside a button,
+            # or a list item inside a scrollable pane. Find the nearest applicable
+            # control rather than guessing a nearby clickable coordinate.
+            if operation == "click" and int(el.CurrentControlType) not in INTERACTIVE_CONTROL_TYPES:
+                walker = uia.ControlViewWalker
+                for _ in range(4):
+                    parent = walker.GetParentElement(el)
+                    if not parent:
+                        break
+                    el = parent
+                    if int(el.CurrentControlType) in INTERACTIVE_CONTROL_TYPES:
+                        break
+            elif operation == "scroll":
+                walker = uia.ControlViewWalker
+                for _ in range(4):
+                    if el.GetCurrentPattern(UIA_SCROLL_PATTERN_ID):
+                        break
+                    parent = walker.GetParentElement(el)
+                    if not parent:
+                        break
+                    el = parent
+            if not el.CurrentIsEnabled or el.CurrentIsOffscreen:
+                return None
+            name = str(el.CurrentName or "")
+            rect = el.CurrentBoundingRectangle
+            if not (rect.left <= px < rect.right and rect.top <= py < rect.bottom):
+                return None
+            patterns = {
+                "click": ((UIA_TOGGLE_PATTERN_ID, "IUIAutomationTogglePattern", "Toggle"),
+                          (UIA_SELECTION_ITEM_PATTERN_ID, "IUIAutomationSelectionItemPattern", "Select"),
+                          (UIA_INVOKE_PATTERN_ID, "IUIAutomationInvokePattern", "Invoke")),
+                "type": ((UIA_VALUE_PATTERN_ID, "IUIAutomationValuePattern", "SetValue"),),
+                "scroll": ((UIA_SCROLL_PATTERN_ID, "IUIAutomationScrollPattern", "Scroll"),),
+            }.get(operation, ())
+        except Exception:
+            return None
+
+        for pattern_id, iface_name, method_name in patterns:
+            try:
+                raw = el.GetCurrentPattern(pattern_id)
+                iface = getattr(mod, iface_name, None)
+                if not raw or iface is None:
+                    continue
+                pattern = raw.QueryInterface(iface)
+                if method_name == "SetValue":
+                    if pattern.CurrentIsReadOnly:
+                        continue
+                    # Appending is only safe when the current field is empty. An
+                    # arbitrary caret or selection needs foreground input.
+                    if not replace and str(pattern.CurrentValue or ""):
+                        continue
+                elif method_name == "Scroll":
+                    axis = "Horizontally" if direction in ("left", "right") else "Vertically"
+                    if not getattr(pattern, f"Current{axis}Scrollable"):
+                        continue
+                before = (pattern.CurrentToggleState if method_name == "Toggle" else
+                          pattern.CurrentHorizontalScrollPercent if method_name == "Scroll" and direction in ("left", "right") else
+                          pattern.CurrentVerticalScrollPercent if method_name == "Scroll" else None)
+            except Exception:
+                continue
+
+            if before_effect:
+                before_effect()
+            receipt = {"method": f"uia_{method_name.lower()}", "name": name,
+                       "pixel_x": px, "pixel_y": py, "independent": True, "verified": False}
+            try:
+                if method_name == "SetValue":
+                    pattern.SetValue(text)
+                    receipt["verified"] = str(pattern.CurrentValue or "") == text
+                elif method_name == "Scroll":
+                    # UI Automation ScrollAmount: large decrement/increment = 0/3,
+                    # small decrement/increment = 1/4, no amount = 2.
+                    value = (0 if amount > 2 else 1) if direction in ("left", "up") else (3 if amount > 2 else 4)
+                    horizontal = direction in ("left", "right")
+                    pattern.Scroll(value if horizontal else 2, 2 if horizontal else value)
+                    after = pattern.CurrentHorizontalScrollPercent if horizontal else pattern.CurrentVerticalScrollPercent
+                    receipt["verified"] = after != before
+                else:
+                    getattr(pattern, method_name)()
+                    if method_name == "Toggle":
+                        receipt["verified"] = pattern.CurrentToggleState != before
+                    elif method_name == "Select":
+                        receipt["verified"] = bool(pattern.CurrentIsSelected)
+                return receipt
+            except Exception:
+                receipt["effect_unknown"] = True
+                return receipt
+        return None
 
     def inspect_hwnds(
         self,

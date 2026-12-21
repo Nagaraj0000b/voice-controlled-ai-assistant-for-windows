@@ -648,13 +648,13 @@ const BASE_TOOL_DECLARATIONS = [
   {
     name: 'browser_task',
     description:
-      'Dual-mode web task executor. Defaults to the user\'s real visible browser (use_visible_browser=true). Omit `url` (or pass same_tab=true) to stay inside the ALREADY-OPEN visible browser tab without opening a new tab! Set use_visible_browser=false ONLY when the user explicitly requests background / hands-free execution in the Independent Agent Browser.',
+      'Web task executor with an independent Agent Browser by default, using its own cursor and keyboard. For the user\'s existing visible tab, pass use_visible_browser=true and same_tab=true. Honor explicit browser/app requirements.',
     parameters: {
       type: 'OBJECT',
       properties: {
         goal: { type: 'STRING', description: 'Web task or goal to accomplish.' },
         url: { type: 'STRING', description: 'Optional starting URL or domain. Omit when continuing on the currently open tab.' },
-        use_visible_browser: { type: 'BOOLEAN', description: 'Default true (real visible browser). Set false for background Agent Browser.' },
+        use_visible_browser: { type: 'BOOLEAN', description: 'Default false (independent Agent Browser). Set true when the user explicitly wants the visible browser.' },
         browser: { type: 'STRING', enum: ['default', 'edge', 'chrome', 'brave', 'firefox'] },
         same_tab: { type: 'BOOLEAN', description: 'True to navigate in the currently open tab instead of opening a new tab.' },
         max_turns: { type: 'INTEGER' },
@@ -1207,7 +1207,7 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     '   - Clicking inside a WEBSITE (YouTube video/playlist, web button, web link, form) -> ALWAYS use computer_use(goal="...") or browser_task (NEVER click_ui_element, which cannot see Chromium webpage DOM). If a UIA lookup ever fails, immediately fall back to computer_use(goal="...") instead of retrying UIA.',
     '   - Reading/summarizing active window, screen, clipboard, or local file -> quick_read_screen.',
     '   - Unfamiliar desktop app -> call inspect_app_capabilities once to map its UIA controls and keyboard shortcuts into persistent memory.',
-    '   - Web tasks -> call browser_task (defaults to the user\'s visible browser; pass use_visible_browser=false only when the user asks for background / Agent Browser mode).',
+    '   - Web tasks -> call browser_task in the independent Agent Browser by default. Set use_visible_browser=true and same_tab=true when the user asks to continue in their existing visible browser tab.',
     '   - Drawing in Paint or an active canvas -> draw_in_canvas(subject="...").',
     '   - Multi-step GUI workflows across any app -> computer_use(goal="...").',
     '   - User preferences, recurring facts, or "remember this" -> memory_manage (never store passwords, API keys, or card numbers).',

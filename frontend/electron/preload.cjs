@@ -6,6 +6,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('pillBridge', {
   isElectron: true,
+  voiceApproval: (id, prompt, listen) => ipcRenderer.invoke('pill:voice-approval', id, prompt, Boolean(listen)),
+  cancelVoiceApproval: (id) => ipcRenderer.invoke('pill:cancel-voice-approval', id),
   setExpanded: (expanded) => ipcRenderer.invoke('pill:set-expanded', Boolean(expanded)),
   setAlertMode: (alert) => ipcRenderer.invoke('pill:set-alert-mode', Boolean(alert)),
   setDock: (position) => ipcRenderer.invoke('pill:set-dock', position === 'bottom' ? 'bottom' : 'top'),

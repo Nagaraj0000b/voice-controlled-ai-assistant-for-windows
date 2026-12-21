@@ -184,9 +184,9 @@ def test_honest_drawing_planner_error_and_wcag_aa_overlay() -> None:
     assert box.dismiss_rect_rel is not None
 
 
-def test_browser_task_defaults_visible_and_v100_rest_routes() -> None:
+def test_browser_task_defaults_independent_and_v100_rest_routes() -> None:
     bt = BrowserTaskArgs(goal="Open GitHub issues", url="github.com")
-    assert bt.use_visible_browser is True
+    assert bt.use_visible_browser is False
     assert bt.browser == "default"
 
     ctrl = Win32Controller()
@@ -196,7 +196,7 @@ def test_browser_task_defaults_visible_and_v100_rest_routes() -> None:
         h = client.get("/api/health")
         assert h.status_code == 200
         h_json = h.json()
-        assert h_json["version"] == BRIDGE_VERSION == "1.0.1"
+        assert h_json["version"] == BRIDGE_VERSION == "1.0.2"
         assert "preferences" in h_json
         assert "memory_stats" in h_json
         assert "rea_tools" in h_json
@@ -273,7 +273,9 @@ def test_same_tab_navigation_and_youtube_search_do_not_spawn_new_tab() -> None:
 def test_pre_mutation_5xx_cascades_to_gemini_vision_while_post_mutation_5xx_stops_truthfully(monkeypatch) -> None:
     """Turn-1 500 INTERNAL on native CU cascades cleanly to pure-Gemini Vision; post-mutation 500 does NOT cascade."""
     from google.genai import errors as genai_errors
+    from app.computer_use_agent import clear_route_health_cache
 
+    clear_route_health_cache()
     seen_routes: list[tuple[str, str]] = []
 
     class _FailingNativeProvider:
@@ -324,13 +326,27 @@ def test_pre_mutation_5xx_cascades_to_gemini_vision_while_post_mutation_5xx_stop
     ctrl.inspect_ui.return_value = {"elements": []}
 
     agent = ComputerUseAgent(ctrl)
-    outcome = agent.run(goal="Describe what is on screen", api_key="AIzaSyTestKey1234567890", provider_route="generate")
+    outcome = agent.run(
+        goal="Describe what is on screen",
+        api_key="AIzaSyTestKey1234567890",
+        preferred_model="gemini-4-neon",  # Must be ignored — strictly pinned to gemini-3.5-flash-lite!
+        provider_route="generate",
+    )
     assert outcome.state == "succeeded"
     assert outcome.ok is True
     assert outcome.mode == "vision_tools"
+    assert outcome.model == "gemini-3.5-flash-lite"
+    assert all(m == "gemini-3.5-flash-lite" for _, m in seen_routes)
     assert any(r == "vision_tools" for r, _ in seen_routes)
 
-    # Now verify POST-mutation 500 does NOT cascade (no duplicate mutations!)
+    # Circuit breaker: immediate next run must skip cooled-down generate_cu in 0ms and hit vision_tools directly!
+    seen_routes.clear()
+    outcome_fast = agent.run(goal="Describe what is on screen", api_key="AIzaSyTestKey1234567890", provider_route="generate")
+    assert outcome_fast.state == "succeeded"
+    assert seen_routes == [("vision_tools", "gemini-3.5-flash-lite")]
+
+    # Reset cache before verifying POST-mutation 500 does NOT cascade (no duplicate mutations!)
+    clear_route_health_cache()
     post_mut_routes: list[tuple[str, str]] = []
 
     class _PostMutation500Provider:
@@ -419,4 +435,31 @@ def test_resolve_window_fuzzy_token_overlap_and_browser_search_fallback() -> Non
         assert res["invoked"] is True
         assert res["method"] == "browser_slash_search_fallback"
         mock_hk.assert_called_once()
+
+
+def test_vision_tools_jpeg_compression_and_history_image_pruning() -> None:
+    """Verify VisionToolsProvider converts PNG->compact JPEG and prunes older turn screenshots."""
+    from google.genai import types
+    from app.providers.vision_tools import _prune_old_history_images, _to_fast_vision_jpeg
+
+    png = _png_bytes((40, 80, 120))
+    jpg, mime = _to_fast_vision_jpeg(png, "image/png")
+    assert mime == "image/jpeg"
+    assert jpg.startswith(b"\xff\xd8")
+
+    # Build 3 user turns with inline images; pruning keep_last_user_images=1 must keep only the newest image
+    h = [
+        types.Content(role="user", parts=[types.Part.from_text(text="t1"), types.Part.from_bytes(data=jpg, mime_type="image/jpeg")]),
+        types.Content(role="model", parts=[types.Part.from_text(text="m1")]),
+        types.Content(role="user", parts=[types.Part.from_text(text="t2"), types.Part.from_bytes(data=jpg, mime_type="image/jpeg")]),
+        types.Content(role="model", parts=[types.Part.from_text(text="m2")]),
+        types.Content(role="user", parts=[types.Part.from_text(text="t3"), types.Part.from_bytes(data=jpg, mime_type="image/jpeg")]),
+    ]
+    pruned = _prune_old_history_images(h, keep_last_user_images=1)
+    img_counts = [
+        sum(1 for p in (c.parts or []) if getattr(p, "inline_data", None) is not None)
+        for c in pruned
+        if c.role == "user"
+    ]
+    assert img_counts == [0, 0, 1]
 

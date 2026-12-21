@@ -151,13 +151,7 @@ export function App() {
       return 'gemini-live-1';
     }
   });
-  const [computerUseModel, setComputerUseModel] = useState<string>(() => {
-    try {
-      return localStorage.getItem(STORAGE_KEY_CU_MODEL) || 'gemini-3.5-flash-lite';
-    } catch {
-      return 'gemini-3.5-flash-lite';
-    }
-  });
+  const [computerUseModel, setComputerUseModel] = useState<string>('gemini-3.5-flash-lite');
   const [cuProvider, setCuProvider] = useState<'generate' | 'generate_ref' | 'interactions' | 'vision'>('generate');
   const [cuSpeedMode, setCuSpeedMode] = useState<'turbo' | 'balanced' | 'precise'>('turbo');
   const [allowServerStorage, setAllowServerStorage] = useState(false);
@@ -225,6 +219,7 @@ export function App() {
   const [budgetToast, setBudgetToast] = useState<{ pct: number; costUsd: number; needsConfirm: boolean } | null>(null);
   const lastBudgetMilestoneRef = useRef(0);
   const activeCuRunRef = useRef<{ runId: string; revision: number } | null>(null);
+  const activeAutomationRequestRef = useRef<string | null>(null);
   const preferencesRef = useRef(preferences);
   preferencesRef.current = preferences;
   const memoryItemsRef = useRef(memoryItems);
@@ -267,6 +262,7 @@ export function App() {
   const runStoreRef = useRef<RunStore>(new RunStore());
   const cursorStoreRef = useRef<CursorStore>(new CursorStore());
   const approvalResolversRef = useRef<Map<string, (approved: boolean) => void>>(new Map());
+  const activeVoiceApprovalRef = useRef<string | null>(null);
   const cancelledCallsRef = useRef<Set<string>>(new Set());
 
   const bridgeRef = useRef<WindowsBridgeClient | null>(null);
@@ -352,6 +348,7 @@ export function App() {
   }, []);
 
   const handleEmergencyStop = useCallback(() => {
+    activeAutomationRequestRef.current = null;
     setEmergencyStopped(true);
     setActiveToolVerb(null);
     setComputerUseActive(false);
@@ -592,11 +589,13 @@ export function App() {
       setActiveToolVerb(formatToolVerb(call.name, safeArgs));
 
       const isComputerUse = call.name === 'computer_use';
+      const isInteractiveAutomation = isComputerUse || call.name === 'browser_task';
       const requestId = `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       runStoreRef.current.registerCall(requestId, call.id);
 
       let wasExpandedBeforeCU = false;
-      if (isComputerUse) {
+      if (isInteractiveAutomation && !activeAutomationRequestRef.current) {
+        activeAutomationRequestRef.current = requestId;
         setComputerUseActive(true);
         if (isElectron && expandedRef.current) {
           wasExpandedBeforeCU = true;
@@ -632,7 +631,8 @@ export function App() {
           apiKey: credentialIdRef.current ? undefined : apiKeyRef.current,
           safetyMode: safetyModeRef.current,
         });
-        if (isComputerUse) {
+        if (isInteractiveAutomation && activeAutomationRequestRef.current === requestId) {
+          activeAutomationRequestRef.current = null;
           setComputerUseActive(false);
           activeCuRunRef.current = null;
           setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
@@ -732,7 +732,8 @@ export function App() {
           window.setTimeout(() => bridgeRef.current?.requestWindowsSnapshot(), 200);
         }
       } catch (err) {
-        if (isComputerUse) {
+        if (isInteractiveAutomation && activeAutomationRequestRef.current === requestId) {
+          activeAutomationRequestRef.current = null;
           setComputerUseActive(false);
           activeCuRunRef.current = null;
           setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
@@ -805,6 +806,7 @@ export function App() {
         setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
       },
       onDoubleEscStop: () => {
+        activeAutomationRequestRef.current = null;
         setComputerUseActive(false);
         activeCuRunRef.current = null;
         setActiveToolVerb(null);
@@ -885,6 +887,7 @@ export function App() {
       },
       onComputerUseConfirm: (confirm) => {
         const cid = confirm.confirm_id;
+        if (approvalResolversRef.current.has(cid)) return;
         setActiveToolVerb(`Confirm: ${confirm.action}`);
         setPendingApprovals((prev) => [
           ...prev,
@@ -901,6 +904,10 @@ export function App() {
           bridgeRef.current?.replyComputerUseConfirm(cid, approved, confirm.run_id, confirm.revision);
         });
       },
+      onComputerUseConfirmDone: (id) => {
+        approvalResolversRef.current.delete(id);
+        setPendingApprovals((prev) => prev.filter((p) => p.callId !== id));
+      },
       onError: (msg) => appendSystemNotice(msg),
     });
     bridgeRef.current = bridge;
@@ -910,6 +917,9 @@ export function App() {
       onMicChunk: (b64, rms) => {
         micRmsRef.current = rms;
         if (micMutedRef.current) return;
+        // Approval speech has its own local recognizer. Sending it to Live would
+        // interrupt the in-flight tool call and cancel the action being reviewed.
+        if (activeVoiceApprovalRef.current) return;
         // While Computer Use is actively operating the desktop, gate quiet room noise/clicks
         // so accidental 1-word transcripts ("Vale.") don't trigger Live toolCallCancellation,
         // while intentional spoken interruptions (rms >= 0.028) still pass through cleanly.
@@ -952,10 +962,17 @@ export function App() {
         for (const call of calls) void dispatchSingleToolCall(call);
       },
       onToolCallsCancelled: (ids) => {
-        bridgeRef.current?.cancelComputerUse({ reason: 'live_cancelled' });
-        setComputerUseActive(false);
+        let cancelledActiveAutomation = false;
         for (const id of ids) {
-          runStoreRef.current.markCancelledByLive(id);
+          const run = runStoreRef.current.markCancelledByLive(id);
+          if (run && !run.terminal) {
+            bridgeRef.current?.cancelComputerUse({ requestId: run.requestId, runId: run.runId ?? undefined, revision: run.revision, reason: 'live_cancelled' });
+            if (activeAutomationRequestRef.current === run.requestId) {
+              activeAutomationRequestRef.current = null;
+              activeCuRunRef.current = null;
+              cancelledActiveAutomation = true;
+            }
+          }
           cancelledCallsRef.current.add(id);
           const resolver = approvalResolversRef.current.get(id);
           if (resolver) {
@@ -964,7 +981,10 @@ export function App() {
           }
           updateToolCard(id, { status: 'cancelled', summary: 'Cancelled' });
         }
-        setActiveToolVerb(null);
+        if (cancelledActiveAutomation) {
+          setComputerUseActive(false);
+          setActiveToolVerb(null);
+        }
         setPendingApprovals((prev) => prev.filter((p) => !ids.includes(p.callId)));
       },
       onLatencyUpdate: (patch) => {
@@ -1164,6 +1184,43 @@ export function App() {
   };
 
   const activeApproval = pendingApprovals[0] ?? null;
+  const approvalVoiceId = activeApproval?.callId ?? null;
+  const approvalVoiceDescription = activeApproval
+    ? (typeof activeApproval.args.reason === 'string'
+        ? activeApproval.args.reason
+        : activeApproval.toolName.replace(/[_:]/g, ' '))
+    : '';
+
+  useEffect(() => {
+    const voice = window.pillBridge;
+    if (!approvalVoiceId || !voice?.voiceApproval) return;
+    const id = approvalVoiceId;
+    const prompt = `Approval needed. ${approvalVoiceDescription.slice(0, 300)}. ` +
+      (micMuted ? 'Use the approval buttons.' : 'Say approve this action, or deny this action.');
+    let current = true;
+    activeVoiceApprovalRef.current = id;
+    audioRef.current?.flushPlayback();
+    void voice.voiceApproval(id, prompt, !micMuted).then((result) => {
+      if (!current || result.id !== id || activeVoiceApprovalRef.current !== id) return;
+      if (result.decision !== 'approve' && result.decision !== 'deny') {
+        if (!micMuted) appendSystemNotice('Voice approval was not recognized. Use the approval buttons or cancel.');
+        return;
+      }
+      activeVoiceApprovalRef.current = null;
+      const resolver = approvalResolversRef.current.get(id);
+      if (resolver) {
+        approvalResolversRef.current.delete(id);
+        resolver(result.decision === 'approve');
+      }
+    }).catch(() => {
+      if (current && activeVoiceApprovalRef.current === id) activeVoiceApprovalRef.current = null;
+    });
+    return () => {
+      current = false;
+      if (activeVoiceApprovalRef.current === id) activeVoiceApprovalRef.current = null;
+      void voice.cancelVoiceApproval(id).catch(() => {});
+    };
+  }, [approvalVoiceId, approvalVoiceDescription, micMuted, appendSystemNotice]);
   const alignClass = dockPosition === 'bottom' ? 'flex-col-reverse justify-start' : 'flex-col justify-start';
 
   return (
@@ -1198,7 +1255,8 @@ export function App() {
           setActiveTab('setup');
         }}
         onCancelComputerUse={() => {
-          bridgeRef.current?.cancelComputerUse();
+          bridgeRef.current?.cancelComputerUse({ requestId: activeAutomationRequestRef.current ?? undefined });
+          activeAutomationRequestRef.current = null;
           setComputerUseActive(false);
           activeCuRunRef.current = null;
           setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
