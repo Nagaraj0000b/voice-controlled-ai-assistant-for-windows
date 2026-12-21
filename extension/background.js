@@ -138,7 +138,7 @@ async function handleRpc(msg) {
     }
     await chrome.tabs.update(target.id, { active: true });
     if (typeof target.windowId === 'number') {
-      await chrome.windows.update(target.windowId, { focused: true });
+      await chrome.windows.update(target.windowId, { focused: true, state: 'maximized' });
     }
     return { ok: true, tab_id: target.id, title: target.title || '', url: target.url || '' };
   }
@@ -179,12 +179,15 @@ async function handleRpc(msg) {
       if (tab && typeof tab.id === 'number' && !tab.incognito) {
         const updated = await chrome.tabs.update(tab.id, { url, active: true });
         if (typeof updated.windowId === 'number') {
-          await chrome.windows.update(updated.windowId, { focused: true });
+          await chrome.windows.update(updated.windowId, { focused: true, state: 'maximized' });
         }
         return { ok: true, tab_id: updated.id, url, same_tab: true };
       }
     }
     const created = await chrome.tabs.create({ url, active: true });
+    if (typeof created.windowId === 'number') {
+      await chrome.windows.update(created.windowId, { focused: true, state: 'maximized' });
+    }
     return { ok: true, tab_id: created.id, url, same_tab: false };
   }
 

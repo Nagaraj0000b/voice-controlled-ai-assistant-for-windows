@@ -481,6 +481,7 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
       press_enter: z.boolean().optional(),
       clear_first: z.boolean().optional(),
       use_clipboard_paste: z.boolean().optional(),
+      target_window: z.string().max(200).optional(),
     })
     .strict(),
 
@@ -489,6 +490,8 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
       keys: z.array(z.string().min(1).max(24)).min(1).max(5),
     })
     .strict(),
+
+  calculator_compute: z.object({ expression: z.string().min(3).max(60) }).strict(),
 
   media_control: z
     .object({
@@ -1207,13 +1210,14 @@ const BASE_TOOL_DECLARATIONS = [
   },
   {
     name: 'keyboard_type',
-    description: 'Type text into the focused control. clear_first=true replaces existing text; press_enter=true submits.',
+    description: 'Type text into the focused control. For a named desktop text editor, set target_window to verify input in that editor. clear_first=true replaces existing text; press_enter=true submits.',
     parameters: {
       type: 'OBJECT',
       properties: {
         text: { type: 'STRING' },
         press_enter: { type: 'BOOLEAN' },
         clear_first: { type: 'BOOLEAN' },
+        target_window: { type: 'STRING', description: 'Named editor window to focus and read back, e.g. Notepad.' },
       },
       required: ['text'],
     },
@@ -1226,6 +1230,11 @@ const BASE_TOOL_DECLARATIONS = [
       properties: { keys: { type: 'ARRAY', items: { type: 'STRING' } } },
       required: ['keys'],
     },
+  },
+  {
+    name: 'calculator_compute',
+    description: 'Open Windows Calculator and enter a simple two-operand expression such as 485 * 37. Verifies the actual Calculator display. Prefer this over visual clicking when applicable.',
+    parameters: { type: 'OBJECT', properties: { expression: { type: 'STRING' } }, required: ['expression'] },
   },
   {
     name: 'media_control',
@@ -1343,13 +1352,15 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     `You are a disciplined, general-purpose Windows 11 desktop assistant on monitor ${activeMonitorIndex} (coords 0..1000; taskbar spans y=955..1000).`,
     languageRule,
     'Operating rules:',
-    '1. Report only confirmed effects. A pending request means work is in progress. If interrupted or failed, state what changed, what remains uncertain, and the next available action. Ask only for the missing choice.',
+    '1. Report only confirmed effects. Complete all parts of the user\'s request before speaking a completion claim. A launch or navigation request is only a start; wait for window_ready and verify the requested content. If a tool reports unverified input, inspect it before retrying to avoid duplicates.',
     '2. Never convert a provider/API/rate-limit error into a claim that you cannot operate Windows — report the actual error returned by the tool.',
     '3. STRICT INSTRUCTION ADHERENCE & SAME-TAB RULE: Follow every user constraint literally ("same tab", "this tab", "here", "in Chrome", "don\'t send") and honor every saved preference in <memory> (e.g. concise/direct style, browser choice, confirmation rules). NEVER assume a browser, app, site, or subject. IMPORTANT: open_url and web_search open a NEW tab by default UNLESS you pass same_tab=true! Whenever the user is continuing on an already-open site (e.g. "open YouTube" -> then "search for XYZ on the same tab"), ALWAYS pass same_tab=true on web_search/open_url (or use uia_set_value(name="Search", value="...", press_enter=true) / browser_task with url omitted) — NEVER open a duplicate new tab!',
     '4. PICK THE RIGHT TOOL FIRST (AND RECOVER CLEANLY):',
     '   - Direct OS / native UIA actions (open_url, web_search, launch_app, focus_window, manage_window, click_ui_element for NATIVE Windows/taskbar controls ONLY, uia_set_value, media_control, file_action, open_windows_setting, organize_windows, get_system_info, draw_on_screen, mouse_click(at_cursor=true)) -> call directly.',
     '   - Real browser tabs & webpages (switch tab, read page, search/click inside YouTube/GitHub/Gmail/Docs) -> FIRST try browser_tabs / browser_read_page / browser_act (instant <100 ms DOM control via Companion Extension, zero screenshots, same tab!). If the extension is not connected, fall back cleanly to open_url/web_search(same_tab=true) or computer_use(goal="..."). NEVER use click_ui_element for webpage DOM.',
     '   - Reading/summarizing active window, screen, clipboard, or local file -> quick_read_screen.',
+    '   - For opening a named text editor and writing content, launch_app with wait_for_window=true, then call keyboard_type with target_window set to that editor after the launch succeeds. For simple arithmetic in Windows Calculator, use calculator_compute directly.',
+    '   - For research, shopping, or comparisons, use browser_task with the entire goal so it can verify the requested count, source pages, and budget. For an explicit already-open tab, use browser_read_page and browser_act to inspect source pages. web_search only opens results; keep working until choices and constraints are checked, then give the comparison with source URLs. Never count a result above a stated budget.',
     '   - Unfamiliar desktop app -> call inspect_app_capabilities once to map its UIA controls and keyboard shortcuts into persistent memory.',
     '   - Web tasks -> call browser_task in the independent Agent Browser by default. Set use_visible_browser=true and same_tab=true when the user asks to continue in their existing visible browser tab.',
     '   - Drawing in Paint or an active canvas -> draw_in_canvas(subject="...").',

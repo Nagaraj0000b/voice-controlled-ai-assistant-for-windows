@@ -44,7 +44,7 @@ from .ai_drawing_engine import (
     render_plan_to_image,
 )
 from .app_inspector import AppIntrospector
-from .bridge_auth import BridgeAuthorizer, CredentialVault
+from .bridge_auth import BridgeAuthorizer, CredentialVault, default_appdata_dir
 from .browser_agent import AgentBrowserController
 from .browser_worker import probe_playwright_available
 from .router import select_execution_route
@@ -150,7 +150,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.3.0"
+BRIDGE_VERSION = "1.3.1"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -189,7 +189,7 @@ class BridgeRuntime:
         self.surfaces = SurfaceRegistry()
         self.canvases = CanvasRegistry()
         self.workflows = WorkflowStore()
-        self.browser_agent = AgentBrowserController()
+        self.browser_agent = AgentBrowserController(url_blocked=lambda url: self.privacy_shield.is_url_blocked(url)[0])
         self.browser_agent.set_emitter(self._emit_async_event)
         self.computer_use = ComputerUseAgent(self.controller, ledger=self.run_manager.ledger)
         self.routine_runner = RoutineRunner(
@@ -783,6 +783,180 @@ class BridgeRuntime:
                 self._steer_queue.pop(lease.run_id, None)
                 self._steer_hints.pop(lease.run_id, None)
 
+    def _open_rendered_paint_document(self, plan: Any, parsed_draw: DrawInCanvasArgs, telemetry: dict[str, Any]) -> dict[str, Any]:
+        """Open persistent rendered artwork as a real new Paint document."""
+        directory = default_appdata_dir() / "drawings"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"gemini-art-{uuid.uuid4().hex[:12]}.png"
+        image = render_plan_to_image(plan, width_px=parsed_draw.width_px, height_px=parsed_draw.height_px)
+        image.save(path, format="PNG")
+        launched = self.controller.launch_app(LaunchAppArgs(target="paint", args=[str(path)], wait_for_window=True))
+        ready = launched.get("window_ready") is True
+        return {"status": "verified" if ready else "unverified", "mode": "render_document", "subject": plan.subject,
+                "shape_count": len(plan.shapes), "artwork_path": str(path), "window": launched.get("window"), "telemetry": telemetry,
+                **({} if ready else {"error": "Artwork was saved, but its Paint window could not be verified."})}
+
+    def _draw_plan_in_existing_canvas(self, plan: Any, parsed_draw: DrawInCanvasArgs, plan_tele: dict[str, Any],
+                                      owner_id: str, active_hwnd: int, lease: Any) -> dict[str, Any]:
+        paint_hwnd = active_hwnd
+        mon = self.screen.get_monitor(parsed_draw.monitor_index)
+        if parsed_draw.target == "paint":
+            paint_wins = self.controller.list_windows(ListWindowsArgs(filter_query="paint", max_results=5))
+            mspaint_wins = [w for w in paint_wins if "mspaint" in w.process_name.lower() or "paint" in w.title.lower()]
+            if not mspaint_wins:
+                launched = self.controller.launch_app(LaunchAppArgs(target="paint", wait_for_window=True))
+                win_obj = launched.get("window") or {}
+                if not launched.get("window_ready") or not win_obj.get("hwnd"):
+                    return {"status": "unverified", "error": "Paint was not ready. No canvas input was sent."}
+                paint_hwnd = int(win_obj["hwnd"])
+            else:
+                paint_hwnd = mspaint_wins[0].hwnd
+                if not self.controller.focus_window(FocusWindowArgs(hwnd=paint_hwnd)).get("focused"):
+                    return {"status": "unverified", "error": "Could not focus Paint. No canvas input was sent."}
+            # Only maximize Paint if its window is cramped (< 700x480)
+            try:
+                cur_p = [w for w in self.controller.list_windows(ListWindowsArgs(max_results=30)) if w.hwnd == paint_hwnd]
+                if cur_p and (cur_p[0].width < 700 or cur_p[0].height < 480):
+                    self.controller.manage_window(ManageWindowArgs(action="maximize", hwnd=paint_hwnd))
+                    time.sleep(0.18)
+            except Exception:
+                pass
+        # Detect real Paint canvas rectangle from live screenshot
+        before_png, before_rgb, _iw, _ih, _cap_ms = self.screen.capture_png_bytes(
+            monitor_index=mon.index, max_width=mon.width, compress_level=1
+        )
+        win_rect = RectPx(mon.left, mon.top, mon.width, mon.height)
+        if paint_hwnd:
+            p_wins = [w for w in self.controller.list_windows(ListWindowsArgs(max_results=30)) if w.hwnd == paint_hwnd]
+            if p_wins:
+                pw = p_wins[0]
+                win_rect = RectPx(pw.left, pw.top, max(100, pw.width), max(100, pw.height))
+        safe_rect = detect_paint_canvas_rect(win_rect, before_rgb, mon.left, mon.top)
+        reg = self.canvases.register(
+            owner_id=owner_id,
+            hwnd=paint_hwnd,
+            safe_rect=safe_rect,
+            pre_ink_bytes=before_png[:4096],
+        )
+        chosen_mode = parsed_draw.mode
+        if chosen_mode == "auto":
+            has_fills = any(s.fill_color is not None for s in plan.shapes)
+            chosen_mode = "render_paste" if (has_fills and len(plan.shapes) >= 6) else "strokes"
+
+        if parsed_draw.dry_run:
+            batch = compile_plan_to_strokes(plan, canvas_id=reg.canvas_id, frame_id=reg.frame_id, speed_px_s=parsed_draw.speed_px_s, dry_run=True)
+            data = {
+                "status": "preview",
+                "mode": chosen_mode,
+                "subject": plan.subject,
+                "shape_count": len(plan.shapes),
+                "stroke_count": len(batch.strokes),
+                "safe_rect": [safe_rect.left, safe_rect.top, safe_rect.width, safe_rect.height],
+                "telemetry": plan_tele,
+            }
+        elif chosen_mode == "render_paste":
+            art_w = max(256, min(parsed_draw.width_px, safe_rect.width - 16))
+            art_h = max(256, min(parsed_draw.height_px, safe_rect.height - 16))
+            art_img = render_plan_to_image(plan, width_px=art_w, height_px=art_h)
+            prev_clip: str | None = None
+            try:
+                prev_clip = str(self.controller.clipboard_action(ClipboardActionArgs(action="read")).get("text", ""))
+            except Exception:
+                pass
+            self.controller.set_clipboard_dib(art_img)
+            cx_norm = max(0, min(1000, int(round(((safe_rect.left + safe_rect.width // 2 - mon.left) / max(1, mon.width - 1)) * 1000))))
+            cy_norm = max(0, min(1000, int(round(((safe_rect.top + safe_rect.height // 2 - mon.top) / max(1, mon.height - 1)) * 1000))))
+            self.controller.mouse_click(MouseClickArgs(x=cx_norm, y=cy_norm, monitor_index=mon.index), show_ripple=False)
+            time.sleep(0.06)
+            self.controller.keyboard_hotkey(KeyboardHotkeyArgs(keys=["ctrl", "v"]))
+            time.sleep(0.22)
+            # Escape cancels pending paste selections in some Windows editors.
+            # Give the app time to consume the bitmap, then commit with Enter.
+            self.controller.keyboard_hotkey(KeyboardHotkeyArgs(keys=["enter"]))
+            time.sleep(0.20)
+            if prev_clip is not None:
+                try:
+                    self.controller.clipboard_action(ClipboardActionArgs(action="write", text=prev_clip))
+                except Exception:
+                    pass
+            _apng, after_rgb, _aw, _ah, _ac = self.screen.capture_png_bytes(
+                monitor_index=mon.index, max_width=mon.width, compress_level=1
+            )
+            from PIL import ImageChops
+
+            crop_box = (
+                max(0, safe_rect.left - mon.left),
+                max(0, safe_rect.top - mon.top),
+                min(before_rgb.width, safe_rect.right - mon.left),
+                min(before_rgb.height, safe_rect.bottom - mon.top),
+            )
+            diff_l = ImageChops.difference(before_rgb.crop(crop_box), after_rgb.crop(crop_box)).convert("L")
+            hist = diff_l.histogram()
+            changed = sum(hist[20:])
+            total_px = max(1, sum(hist))
+            changed_ratio = changed / float(total_px)
+            data = {
+                "status": "verified" if changed_ratio >= 0.01 else "unverified",
+                "mode": "render_paste",
+                "subject": plan.subject,
+                "shape_count": len(plan.shapes),
+                "canvas_id": reg.canvas_id,
+                "changed_ratio": round(changed_ratio, 4),
+                "telemetry": plan_tele,
+            }
+        else:
+            batch = compile_plan_to_strokes(
+                plan,
+                canvas_id=reg.canvas_id,
+                frame_id=reg.frame_id,
+                speed_px_s=parsed_draw.speed_px_s,
+                dry_run=False,
+            )
+            from .strokes import compile_stroke_batch
+
+            compiled_strokes, _pts_count, _est_s = compile_stroke_batch(batch, reg)
+            all_polys = [cs.points_px for cs in compiled_strokes]
+
+            def _verify_ink(st: Any) -> bool:
+                _a_png, a_rgb, _aw, _ah, _ac = self.screen.capture_png_bytes(
+                    monitor_index=mon.index, max_width=mon.width, compress_level=1
+                )
+                ref_pts = getattr(st, "points_px", None) or (all_polys[0] if all_polys else [])
+                score = score_drawn_ink(
+                    before_rgb,
+                    a_rgb,
+                    [ref_pts],
+                    safe_rect=reg.safe_rect,
+                    origin_offset=(mon.left, mon.top),
+                    min_coverage=0.15,
+                    max_stray_ratio=0.98,
+                )
+                return bool(score.new_ink_pixels > 20)
+
+            res_batch = execute_stroke_batch(
+                batch,
+                reg,
+                move_fn=lambda px, py: self.controller._move_cursor_exact(px, py),
+                down_fn=lambda px, py: self.controller.mouse_button_hold(
+                    int(round(((px - mon.left) / max(1, mon.width - 1)) * 1000)),
+                    int(round(((py - mon.top) / max(1, mon.height - 1)) * 1000)),
+                    button="left",
+                    down=True,
+                    monitor_index=mon.index,
+                ),
+                up_fn=lambda px, py: self.controller.mouse_button_hold(
+                    int(round(((px - mon.left) / max(1, mon.width - 1)) * 1000)),
+                    int(round(((py - mon.top) / max(1, mon.height - 1)) * 1000)),
+                    button="left",
+                    down=False,
+                    monitor_index=mon.index,
+                ),
+                verify_stroke_fn=_verify_ink,
+                cancel_event=lease.cancel_event if lease else None,
+            )
+            data = {**res_batch, "mode": "strokes", "subject": plan.subject, "shape_count": len(plan.shapes), "telemetry": plan_tele}
+        return data
+
     def execute_tool_sync(
         self,
         req: ToolExecutionRequest,
@@ -883,161 +1057,12 @@ class BridgeRuntime:
                         **plan_tele,
                     }
                 )
-                # Ensure MS Paint is open and focused when target="paint"; respect user monitor & window size
-                paint_hwnd = active_hwnd
-                mon = self.screen.get_monitor(parsed_draw.monitor_index)
-                if parsed_draw.target == "paint":
-                    paint_wins = self.controller.list_windows(ListWindowsArgs(filter_query="paint", max_results=5))
-                    mspaint_wins = [w for w in paint_wins if "mspaint" in w.process_name.lower() or "paint" in w.title.lower()]
-                    if not mspaint_wins:
-                        launched = self.controller.launch_app(LaunchAppArgs(target="paint", wait_for_window=True))
-                        time.sleep(0.35)
-                        win_obj = launched.get("window") or {}
-                        paint_hwnd = int(win_obj.get("hwnd") or self.controller._get_active_hwnd())
-                    else:
-                        paint_hwnd = mspaint_wins[0].hwnd
-                        self.controller.focus_window(FocusWindowArgs(hwnd=paint_hwnd))
-                        time.sleep(0.15)
-                    # Only maximize Paint if its window is cramped (< 700x480)
-                    try:
-                        cur_p = [w for w in self.controller.list_windows(ListWindowsArgs(max_results=30)) if w.hwnd == paint_hwnd]
-                        if cur_p and (cur_p[0].width < 700 or cur_p[0].height < 480):
-                            self.controller.manage_window(ManageWindowArgs(action="maximize", hwnd=paint_hwnd))
-                            time.sleep(0.18)
-                    except Exception:
-                        pass
-                # Detect real Paint canvas rectangle from live screenshot
-                before_png, before_rgb, _iw, _ih, _cap_ms = self.screen.capture_png_bytes(
-                    monitor_index=mon.index, max_width=mon.width, compress_level=1
-                )
-                win_rect = RectPx(mon.left, mon.top, mon.width, mon.height)
-                if paint_hwnd:
-                    p_wins = [w for w in self.controller.list_windows(ListWindowsArgs(max_results=30)) if w.hwnd == paint_hwnd]
-                    if p_wins:
-                        pw = p_wins[0]
-                        win_rect = RectPx(pw.left, pw.top, max(100, pw.width), max(100, pw.height))
-                safe_rect = detect_paint_canvas_rect(win_rect, before_rgb, mon.left, mon.top)
-                reg = self.canvases.register(
-                    owner_id=owner_id,
-                    hwnd=paint_hwnd,
-                    safe_rect=safe_rect,
-                    pre_ink_bytes=before_png[:4096],
-                )
-                chosen_mode = parsed_draw.mode
-                if chosen_mode == "auto":
-                    has_fills = any(s.fill_color is not None for s in plan.shapes)
-                    chosen_mode = "render_paste" if (has_fills and len(plan.shapes) >= 6) else "strokes"
-
-                if parsed_draw.dry_run:
-                    batch = compile_plan_to_strokes(plan, canvas_id=reg.canvas_id, frame_id=reg.frame_id, speed_px_s=parsed_draw.speed_px_s, dry_run=True)
-                    data = {
-                        "status": "preview",
-                        "mode": chosen_mode,
-                        "subject": plan.subject,
-                        "shape_count": len(plan.shapes),
-                        "stroke_count": len(batch.strokes),
-                        "safe_rect": [safe_rect.left, safe_rect.top, safe_rect.width, safe_rect.height],
-                        "telemetry": plan_tele,
-                    }
-                elif chosen_mode == "render_paste":
-                    art_w = max(256, min(parsed_draw.width_px, safe_rect.width - 16))
-                    art_h = max(256, min(parsed_draw.height_px, safe_rect.height - 16))
-                    art_img = render_plan_to_image(plan, width_px=art_w, height_px=art_h)
-                    prev_clip: str | None = None
-                    try:
-                        prev_clip = str(self.controller.clipboard_action(ClipboardActionArgs(action="read")).get("text", ""))
-                    except Exception:
-                        pass
-                    self.controller.set_clipboard_dib(art_img)
-                    cx_norm = max(0, min(1000, int(round(((safe_rect.left + safe_rect.width // 2 - mon.left) / max(1, mon.width - 1)) * 1000))))
-                    cy_norm = max(0, min(1000, int(round(((safe_rect.top + safe_rect.height // 2 - mon.top) / max(1, mon.height - 1)) * 1000))))
-                    self.controller.mouse_click(MouseClickArgs(x=cx_norm, y=cy_norm, monitor_index=mon.index), show_ripple=False)
-                    time.sleep(0.06)
-                    self.controller.keyboard_hotkey(KeyboardHotkeyArgs(keys=["ctrl", "v"]))
-                    time.sleep(0.22)
-                    # Commit pasted selection cleanly in Windows 11 Paint
-                    self.controller.keyboard_hotkey(KeyboardHotkeyArgs(keys=["escape"]))
-                    if prev_clip is not None:
-                        try:
-                            self.controller.clipboard_action(ClipboardActionArgs(action="write", text=prev_clip))
-                        except Exception:
-                            pass
-                    _apng, after_rgb, _aw, _ah, _ac = self.screen.capture_png_bytes(
-                        monitor_index=mon.index, max_width=mon.width, compress_level=1
-                    )
-                    from PIL import ImageChops
-
-                    crop_box = (
-                        max(0, safe_rect.left - mon.left),
-                        max(0, safe_rect.top - mon.top),
-                        min(before_rgb.width, safe_rect.right - mon.left),
-                        min(before_rgb.height, safe_rect.bottom - mon.top),
-                    )
-                    diff_l = ImageChops.difference(before_rgb.crop(crop_box), after_rgb.crop(crop_box)).convert("L")
-                    hist = diff_l.histogram()
-                    changed = sum(hist[20:])
-                    total_px = max(1, sum(hist))
-                    changed_ratio = changed / float(total_px)
-                    data = {
-                        "status": "verified" if changed_ratio >= 0.01 else "unverified",
-                        "mode": "render_paste",
-                        "subject": plan.subject,
-                        "shape_count": len(plan.shapes),
-                        "canvas_id": reg.canvas_id,
-                        "changed_ratio": round(changed_ratio, 4),
-                        "telemetry": plan_tele,
-                    }
+                # Paint can open a fully rendered PNG directly. This avoids temporary
+                # clipboard selections that Paint may discard when Escape is pressed.
+                if parsed_draw.target == "paint" and parsed_draw.mode in ("auto", "render_paste") and not parsed_draw.dry_run:
+                    data = self._open_rendered_paint_document(plan, parsed_draw, plan_tele)
                 else:
-                    batch = compile_plan_to_strokes(
-                        plan,
-                        canvas_id=reg.canvas_id,
-                        frame_id=reg.frame_id,
-                        speed_px_s=parsed_draw.speed_px_s,
-                        dry_run=False,
-                    )
-                    from .strokes import compile_stroke_batch
-
-                    compiled_strokes, _pts_count, _est_s = compile_stroke_batch(batch, reg)
-                    all_polys = [cs.points_px for cs in compiled_strokes]
-
-                    def _verify_ink(st: Any) -> bool:
-                        _a_png, a_rgb, _aw, _ah, _ac = self.screen.capture_png_bytes(
-                            monitor_index=mon.index, max_width=mon.width, compress_level=1
-                        )
-                        ref_pts = getattr(st, "points_px", None) or (all_polys[0] if all_polys else [])
-                        score = score_drawn_ink(
-                            before_rgb,
-                            a_rgb,
-                            [ref_pts],
-                            safe_rect=reg.safe_rect,
-                            origin_offset=(mon.left, mon.top),
-                            min_coverage=0.15,
-                            max_stray_ratio=0.98,
-                        )
-                        return bool(score.new_ink_pixels > 20)
-
-                    res_batch = execute_stroke_batch(
-                        batch,
-                        reg,
-                        move_fn=lambda px, py: self.controller._move_cursor_exact(px, py),
-                        down_fn=lambda px, py: self.controller.mouse_button_hold(
-                            int(round(((px - mon.left) / max(1, mon.width - 1)) * 1000)),
-                            int(round(((py - mon.top) / max(1, mon.height - 1)) * 1000)),
-                            button="left",
-                            down=True,
-                            monitor_index=mon.index,
-                        ),
-                        up_fn=lambda px, py: self.controller.mouse_button_hold(
-                            int(round(((px - mon.left) / max(1, mon.width - 1)) * 1000)),
-                            int(round(((py - mon.top) / max(1, mon.height - 1)) * 1000)),
-                            button="left",
-                            down=False,
-                            monitor_index=mon.index,
-                        ),
-                        verify_stroke_fn=_verify_ink,
-                        cancel_event=lease.cancel_event if lease else None,
-                    )
-                    data = {**res_batch, "mode": "strokes", "subject": plan.subject, "shape_count": len(plan.shapes), "telemetry": plan_tele}
+                    data = self._draw_plan_in_existing_canvas(plan, parsed_draw, plan_tele, owner_id, active_hwnd, lease)
             elif name == "browser_task":
                 parsed_bt = BrowserTaskArgs.model_validate(raw_args)
                 if parsed_bt.use_visible_browser or parsed_bt.same_tab or parsed_bt.browser != "default":
@@ -1072,6 +1097,9 @@ class BridgeRuntime:
                             "same_tab": True,
                             "focused_window": win.title if win else None,
                         }
+
+                    if data.get("window_ready") is False or not data.get("opened"):
+                        raise RuntimeError("The requested browser window is not ready; no follow-up input was sent.")
 
                     bt_key = self._resolve_api_key(req)
                     if has_followup and bt_key:
@@ -1149,8 +1177,9 @@ class BridgeRuntime:
                             on_confirm=_bt_on_confirm if websocket else None,
                         )
                         data = {**data, **cu_res.to_dict(), "route": "visible_browser_cu", "resolved_browser": detected}
-                    elif not parsed_bt.url and not bt_key:
-                        data["note"] = "Focused the open browser tab (API key needed for multi-step UI interaction)."
+                    elif has_followup and not bt_key:
+                        data.update({"ok": False, "completed": False, "state": "needs_user",
+                                     "summary": "The browser window is open. A configured Gemini connection is needed for the remaining task."})
                 else:
                     bt_key = self._resolve_api_key(req)
                     if not bt_key:
@@ -1477,6 +1506,7 @@ class BridgeRuntime:
                 if (
                     self.browser_ext.is_connected
                     and parsed_url.url.lower().startswith(("http://", "https://"))
+                    and not parsed_url.incognito and not parsed_url.new_window
                     and parsed_url.browser in ("default", self.browser_ext.status().get("browser"))
                 ):
                     try:
@@ -1663,6 +1693,7 @@ class BridgeRuntime:
                 image_base64=image_b64,
             )
             if lease:
+                self.overlay.clear_agent_cursor()
                 self.run_manager.finalize_lease(
                     lease.run_id,
                     status="succeeded" if ok_tool else "failed",
@@ -1676,6 +1707,7 @@ class BridgeRuntime:
             safe_msg = f"Invalid tool arguments{f' at {loc}' if loc else ''}: {first_err.get('msg', 'validation failed')}"
             self.record_tool_error(name, safe_msg, elapsed)
             if lease:
+                self.overlay.clear_agent_cursor()
                 self.run_manager.finalize_lease(lease.run_id, status="failed", terminal_result={"ok": False, "error": safe_msg})
             return ToolExecutionResult(request_id=req.request_id, tool_name=name, ok=False, execution_ms=elapsed, error=safe_msg)
         except Exception as exc:
@@ -1683,6 +1715,7 @@ class BridgeRuntime:
             safe_msg = scrub_sensitive_text(str(exc), max_len=280)
             self.record_tool_error(name, safe_msg, elapsed)
             if lease:
+                self.overlay.clear_agent_cursor()
                 self.run_manager.finalize_lease(lease.run_id, status="failed", terminal_result={"ok": False, "error": safe_msg})
             return ToolExecutionResult(request_id=req.request_id, tool_name=name, ok=False, execution_ms=elapsed, error=safe_msg)
         finally:

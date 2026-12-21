@@ -1247,19 +1247,34 @@ class Win32Controller:
         for w in all_wins:
             pn = w.process_name.lower()
             if w.is_active and pn in browser_procs and (preferred_proc is None or pn == preferred_proc):
-                self._force_foreground(w.hwnd)
-                return w
+                return w if self._present_browser_window(w.hwnd) else None
         # 2. Match requested browser process
         if preferred_proc:
             for w in all_wins:
                 if w.process_name.lower() == preferred_proc:
-                    self._force_foreground(w.hwnd)
-                    return w
+                    return w if self._present_browser_window(w.hwnd) else None
         # 3. Any open browser window
-        for w in all_wins:
-            if w.process_name.lower() in browser_procs:
-                self._force_foreground(w.hwnd)
-                return w
+        if preferred_proc is None:
+            for w in all_wins:
+                if w.process_name.lower() in browser_procs:
+                    return w if self._present_browser_window(w.hwnd) else None
+        return None
+
+    def _present_browser_window(self, hwnd: int) -> bool:
+        """Show the requested browser maximized and confirm foreground ownership."""
+        self._assert_input_fence()
+        if not user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+        return self._force_foreground(hwnd) and self._get_active_hwnd() == hwnd
+
+    def _wait_for_browser_window(self, browser: str, timeout_s: float = 5.0) -> WindowInfo | None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            self._assert_input_fence()
+            win = self._focus_open_browser(browser)
+            if win is not None:
+                return win
+            time.sleep(0.08)
         return None
 
     def open_url(self, args: OpenUrlArgs) -> dict[str, Any]:
@@ -1326,7 +1341,10 @@ class Win32Controller:
                 raise RuntimeError(
                     f"Could not open URL '{url}' in default browser ({_describe_shell_execute_error(code)})."
                 )
-            return {"opened": True, "url": url, "browser": "default", "same_tab": False}
+            win = self._wait_for_browser_window(chosen)
+            return {"opened": True, "url": url, "browser": "default", "same_tab": False,
+                    "window_ready": win is not None, "focused_window": win.title if win else None,
+                    "navigation_state": "requested"}
 
         spec = BROWSER_SPECS[chosen]
         exe_path = resolve_app_executable(spec["exe"])
@@ -1346,15 +1364,7 @@ class Win32Controller:
         subprocess.Popen(cmd, shell=False, close_fds=True)
 
         # Bring that specific browser window to foreground smoothly
-        deadline = time.perf_counter() + 2.0
-        focused_title: str | None = None
-        while time.perf_counter() < deadline:
-            time.sleep(0.08)
-            wins = self.list_windows(ListWindowsArgs(filter_query=spec["proc"], max_results=10))
-            if wins:
-                self._force_foreground(wins[0].hwnd)
-                focused_title = wins[0].title
-                break
+        win = self._wait_for_browser_window(chosen)
 
         return {
             "opened": True,
@@ -1362,7 +1372,9 @@ class Win32Controller:
             "browser": chosen,
             "same_tab": False,
             "executable": exe_path,
-            "focused_window": focused_title,
+            "focused_window": win.title if win else None,
+            "window_ready": win is not None,
+            "navigation_state": "requested",
         }
 
     def web_search(self, args: WebSearchArgs) -> dict[str, Any]:
@@ -1377,32 +1389,57 @@ class Win32Controller:
         before_hwnds: set[int],
         before_fg_hwnd: int,
         started: float,
+        *,
+        target: str,
+        resolved: str,
+        file_name: str | None = None,
     ) -> WindowInfo | None:
         """Wait briefly for a newly created or newly foregrounded app window and focus it.
 
         Handles both multi-instance Win32 apps (new HWND) and single-instance UWP/Store
         apps (which activate an existing HWND instead of spawning a new one).
         """
-        deadline = started + 2.5
+        deadline = time.perf_counter() + 8.0
         while time.perf_counter() < deadline:
-            if self._abort_event.is_set():
-                break
-            time.sleep(0.03)
+            self._assert_input_fence()
             current = self.list_windows(ListWindowsArgs(max_results=50))
-            fresh = [w for w in current if w.hwnd not in before_hwnds]
-            if fresh:
-                win = fresh[0]
-                self._force_foreground(win.hwnd)
-                time.sleep(0.04)
-                return win
-            # Detect single-instance UWP/Store app returning focus to an already-open window
-            if (time.perf_counter() - started) >= 0.15:
-                fg = self._get_active_hwnd()
-                if fg and fg != before_fg_hwnd:
-                    for w in current:
-                        if w.hwnd == fg:
-                            return w
+            matches = [w for w in current if self._launch_window_matches(w, target, resolved)
+                       and (not file_name or file_name.lower() in w.title.lower())]
+            matches.sort(key=lambda w: (not w.is_active, w.hwnd in before_hwnds))
+            for win in matches:
+                active = win.is_active or win.hwnd == self._get_active_hwnd()
+                if (active or self._force_foreground(win.hwnd)) and self._get_active_hwnd() == win.hwnd:
+                    return win
+            time.sleep(0.08)
         return None
+
+    @staticmethod
+    def _launch_window_matches(win: WindowInfo, target: str, resolved: str) -> bool:
+        """Identify a launched app by its own process or recognizable exact title segment."""
+        raw = target.strip().lower()
+        alias = APP_ALIASES.get(raw) or APP_ALIASES.get(_normalize_app_key(raw)) or resolved
+        stem = Path(alias).stem.lower()
+        process = Path(win.process_name).stem.lower()
+        known = {
+            "calc": ({"calc", "calculatorapp", "calculator"}, {"calculator"}),
+            "notepad": ({"notepad"}, {"notepad"}),
+            "mspaint": ({"mspaint", "paint"}, {"paint"}),
+            "ms-settings:": ({"systemsettings"}, {"settings"}),
+            "ms-windows-store:": ({"winstore.app"}, {"microsoft store"}),
+            "chrome": ({"chrome"}, {"google chrome"}),
+            "msedge": ({"msedge"}, {"microsoft edge"}),
+            "firefox": ({"firefox"}, {"mozilla firefox"}),
+            "brave": ({"brave"}, {"brave"}),
+        }
+        processes, titles = known.get(stem, ({stem, Path(raw).stem.lower()}, {raw, Path(raw).stem.lower()}))
+        if process in processes and process not in {"applicationframehost", "explorer"}:
+            return True
+        if stem == "explorer" and process == "explorer" and win.title.lower() not in {"program manager", "desktop"}:
+            return True
+        segments = {part.strip().lower() for part in re.split(r"\s+[-–—|]\s+", win.title)}
+        if stem in known and process != "applicationframehost":
+            return False
+        return bool(segments & (titles - {"", "app", "application"}))
 
     def launch_app(self, args: LaunchAppArgs) -> dict[str, Any]:
         """Launch any Windows Win32, Start Menu, UWP/Store app, or allowlisted protocol URI.
@@ -1439,13 +1476,24 @@ class Win32Controller:
         if raw.lower().startswith(("http://", "https://")):
             return self.open_url(OpenUrlArgs(url=raw, browser="default"))
 
-        before_hwnds = {w.hwnd for w in self.list_windows(ListWindowsArgs(max_results=50))}
+        before_windows = self.list_windows(ListWindowsArgs(max_results=50))
+        before_hwnds = {w.hwnd for w in before_windows}
         before_fg_hwnd = self._get_active_hwnd()
         started = time.perf_counter()
         params = " ".join(args.args) if args.args else None
 
         launched_target: str | None = None
         launch_method = "shell_execute"
+
+        if args.wait_for_window and not args.args and not is_safe_app_uri(raw):
+            existing = next((w for w in before_windows if self._launch_window_matches(w, raw, raw)), None)
+            if existing is not None:
+                browser = existing.process_name.lower() in {spec["proc"].lower() for spec in BROWSER_SPECS.values()}
+                focused = self._present_browser_window(existing.hwnd) if browser else self._force_foreground(existing.hwnd)
+                if focused and self._get_active_hwnd() == existing.hwnd:
+                    return {"launched": True, "target": raw, "resolved": raw, "method": "existing_window",
+                            "window_ready": True, "status": "ready", "waited_ms": round((time.perf_counter() - started) * 1000, 1),
+                            "window": {"hwnd": existing.hwnd, "title": existing.title, "process": existing.process_name}}
 
         # Stage 1: Direct allowlisted Windows app protocol URI (e.g. ms-windows-store:, ms-settings:wifi)
         if is_safe_app_uri(raw):
@@ -1527,7 +1575,10 @@ class Win32Controller:
 
         new_win: WindowInfo | None = None
         if args.wait_for_window:
-            new_win = self._wait_for_launched_window(before_hwnds, before_fg_hwnd, started)
+            file_name = Path(args.args[0]).stem if args.args and Path(args.args[0]).suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp", ".txt") else None
+            new_win = self._wait_for_launched_window(before_hwnds, before_fg_hwnd, started, target=raw, resolved=launched_target, file_name=file_name)
+            if new_win and new_win.process_name.lower() in {spec["proc"].lower() for spec in BROWSER_SPECS.values()}:
+                self._present_browser_window(new_win.hwnd)
 
         payload: dict[str, Any] = {
             "launched": True,
@@ -1535,6 +1586,8 @@ class Win32Controller:
             "resolved": launched_target,
             "method": launch_method,
             "waited_ms": round((time.perf_counter() - started) * 1000.0, 1),
+            "window_ready": new_win is not None if args.wait_for_window else None,
+            "status": "ready" if new_win is not None else ("window_unverified" if args.wait_for_window else "requested"),
         }
         if new_win is not None:
             payload["window"] = {"hwnd": new_win.hwnd, "title": new_win.title, "process": new_win.process_name}
@@ -1983,8 +2036,44 @@ class Win32Controller:
 
     def keyboard_type(self, args: KeyboardTypeArgs) -> dict[str, Any]:
         self._assert_input_fence()
+        target = None
+        if args.target_window:
+            # App-specific targets are matched by identity; a web page whose title
+            # contains "Notepad" is not an acceptable text editor.
+            if args.target_window.lower() in APP_ALIASES:
+                target = next((w for w in self.list_windows(ListWindowsArgs(max_results=50))
+                               if self._launch_window_matches(w, args.target_window, args.target_window)), None)
+                if target is None:
+                    raise RuntimeError("The requested editor window is not open.")
+            else:
+                target = self._resolve_window(None, args.target_window)
+        if target is not None:
+            if self._get_active_hwnd() != target.hwnd and not self._force_foreground(target.hwnd):
+                raise RuntimeError("Could not focus the requested text editor.")
+            if self._get_active_hwnd() != target.hwnd:
+                raise RuntimeError("The requested editor is not foreground; no text was sent.")
+        # A requested target must remain the same through clearing and typing.
+        def check_target() -> None:
+            if target is not None and self._get_active_hwnd() != target.hwnd:
+                raise RuntimeError("Text editor changed while preparing input.")
+
+        def finish(result: dict[str, Any]) -> dict[str, Any]:
+            if target is None or args.press_enter:
+                return result
+            expected = args.text.replace("\r\n", "\n").replace("\r", "\n")
+            for _ in range(5):
+                if self._get_active_hwnd() != target.hwnd:
+                    break
+                actual = self.uia.read_focused_text(target.pid)
+                if actual is not None and expected in actual.replace("\r\n", "\n").replace("\r", "\n"):
+                    return {**result, "verified": True, "status": "verified"}
+                time.sleep(0.07)
+            return {**result, "verified": False, "status": "unverified", "ok": False,
+                    "error": "Text input was issued but could not be read back in the intended editor. Inspect before retrying."}
         if args.clear_first:
+            check_target()
             self.keyboard_hotkey(KeyboardHotkeyArgs(keys=["ctrl", "a"]))
+            check_target()
             self.keyboard_hotkey(KeyboardHotkeyArgs(keys=["backspace"]))
 
         active_hwnd = self._get_active_hwnd()
@@ -1995,7 +2084,7 @@ class Win32Controller:
             active_proc = self._get_process_name(int(pid_v.value)).lower()
 
         # Fast path: atomic clipboard-paste typing for >= 24 chars (~25ms instead of 400-800ms)
-        if args.use_clipboard_paste and self._action_speed != "deliberate" and len(args.text) >= 24 and active_proc not in _CONSOLE_PROCESS_NAMES:
+        if target is None and args.use_clipboard_paste and self._action_speed != "deliberate" and len(args.text) >= 24 and active_proc not in _CONSOLE_PROCESS_NAMES:
             prev_clip: str | None = None
             try:
                 prev_res = self.clipboard_action(ClipboardActionArgs(action="read"))
@@ -2030,11 +2119,12 @@ class Win32Controller:
             if self.input_arbiter is not None and self.input_arbiter.is_preempted:
                 raise RuntimeError("Physical keyboard is busy.")
             with self._input_lock:
+                check_target()
                 sent = self.input_guard.send_fenced_text_chunked(generation, args.text, press_enter=args.press_enter)
             if not sent.complete:
                 raise RuntimeError("Windows did not accept the complete text input.")
-            return {"typed_chars": len(args.text), "method": "fenced_send_input", "pressed_enter": args.press_enter,
-                    "target_window": self._get_window_title(active_hwnd)}
+            return finish({"typed_chars": len(args.text), "method": "fenced_send_input", "pressed_enter": args.press_enter,
+                    "target_window": self._get_window_title(active_hwnd)})
 
         events: list[INPUT] = []
         for ch in args.text:
@@ -2052,16 +2142,17 @@ class Win32Controller:
             events.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0x0D, dwFlags=KEYEVENTF_KEYUP)))
 
         with self._input_lock:
+            check_target()
             if events:
                 arr = (INPUT * len(events))(*events)
                 user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
 
-        return {
+        return finish({
             "typed_chars": len(args.text),
             "method": "send_input",
             "pressed_enter": args.press_enter,
             "target_window": self._get_window_title(active_hwnd),
-        }
+        })
 
     def keyboard_hotkey(self, args: KeyboardHotkeyArgs) -> dict[str, Any]:
         self._assert_input_fence()
@@ -2088,6 +2179,43 @@ class Win32Controller:
                     inp = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, dwFlags=flags))
                     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
         return {"hotkey_pressed": args.keys}
+
+    def calculator_compute(self, expression: str) -> dict[str, Any]:
+        """Enter one arithmetic expression in Windows Calculator and verify its display."""
+        from decimal import Decimal
+        from .schemas import CalculatorComputeArgs
+        expression = CalculatorComputeArgs(expression=expression).expression
+        first, op, second = re.fullmatch(r"([\d.]+)\s*([+*/-])\s*([\d.]+)", expression).groups()
+        a, b = Decimal(first), Decimal(second)
+        if op == "/" and b == 0:
+            raise ValueError("Division by zero is undefined.")
+        expected = {"+": lambda: a+b, "-": lambda: a-b, "*": lambda: a*b, "/": lambda: a/b}[op]()
+        launch = self.launch_app(LaunchAppArgs(target="calculator", wait_for_window=True))
+        if not launch.get("window_ready"):
+            return {"ok": False, "status": "window_unverified", "error": "Calculator is not ready."}
+        hwnd = launch["window"]["hwnd"]
+        keys = [0x1B, *[ord(c) if c.isdigit() else 0x6E for c in first],
+                {"+": 0x6B, "-": 0x6D, "*": 0x6A, "/": 0x6F}[op],
+                *[ord(c) if c.isdigit() else 0x6E for c in second], 0x0D]
+        for vk in keys:
+            self._assert_input_fence()
+            if self._get_active_hwnd() != hwnd:
+                return {"ok": False, "status": "interrupted", "error": "Calculator lost foreground before input completed."}
+            events = (INPUT * 2)(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk)),
+                INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, dwFlags=KEYEVENTF_KEYUP)))
+            if int(user32.SendInput(2, events, ctypes.sizeof(INPUT))) != 2:
+                raise RuntimeError("Calculator key input was not accepted.")
+            time.sleep(0.025)
+        for _ in range(8):
+            label = self.uia.read_named_control(hwnd, "CalculatorResults") or ""
+            match = re.search(r"[-−]?\d[\d,]*(?:\.\d+)?", label)
+            if match:
+                actual = Decimal(match.group().replace(",", "").replace("−", "-"))
+                if abs(actual - expected) <= max(abs(expected), Decimal(1)) * Decimal("1e-12"):
+                    return {"ok": True, "status": "verified", "expression": expression, "result": str(actual)}
+            time.sleep(0.08)
+        return {"ok": False, "status": "unverified", "expression": expression, "expected_result": str(expected),
+                "error": "Calculator input was issued, but its display did not match the expected result."}
 
     # ------------------------------------------------------------------
     # Media, Clipboard, Files, System Info & Power

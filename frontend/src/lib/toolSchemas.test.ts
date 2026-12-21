@@ -9,17 +9,18 @@ import {
 } from './toolSchemas';
 
 describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', () => {
-  it('declares all 40 tools including v1.0 memory, REA app inspector, uia_set_value, overlay theme, v1.1 browser companion, and v1.2 routines', () => {
+  it('declares all 41 tools including verified Calculator and the desktop and browser tools', () => {
     const blocking = buildToolDeclarations('BLOCKING');
     const nonBlocking = buildToolDeclarations('NON_BLOCKING');
     const omitted = buildToolDeclarations('OMIT');
-    expect(blocking.length).toBe(40);
+    expect(blocking.length).toBe(41);
     expect(blocking[0].name).toBe('draw_in_canvas');
     expect(blocking.every((d) => d.behavior === 'BLOCKING')).toBe(true);
     expect(nonBlocking.every((d) => d.behavior === 'NON_BLOCKING')).toBe(true);
     expect(omitted.every((d) => !('behavior' in d))).toBe(true);
     for (const key of [
       'draw_in_canvas',
+      'calculator_compute',
       'browser_task',
       'browser_tabs',
       'browser_read_page',
@@ -48,6 +49,8 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
     }
     expect(validateToolArgs('draw_in_canvas', { subject: 'a diagram', mode: 'render_paste', monitor_index: 2 }).ok).toBe(true);
     expect(validateToolArgs('browser_task', { goal: 'Search docs', use_visible_browser: true, browser: 'default' }).ok).toBe(true);
+    expect(validateToolArgs('calculator_compute', { expression: '485 * 37' }).ok).toBe(true);
+    expect(validateToolArgs('keyboard_type', { text: 'A poem', target_window: 'Notepad' }).ok).toBe(true);
     expect(validateToolArgs('memory_manage', { action: 'save', title: 'Browser', content: 'Prefer Chrome' }).ok).toBe(true);
     expect(validateToolArgs('inspect_app_capabilities', { title_or_process: 'code.exe', deep: true }).ok).toBe(true);
     expect(validateToolArgs('uia_set_value', { name: 'Search', value: 'hello', press_enter: true }).ok).toBe(true);

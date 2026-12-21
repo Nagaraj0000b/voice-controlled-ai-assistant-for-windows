@@ -733,7 +733,6 @@ class ScreenOverlayService:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._shapes: list[OverlayShape] = []
-        self._shapes_by_monitor: dict[int, list[OverlayShape]] = {}
         self._agent_cursor: OverlayShape | None = None
         self._hovered_shape_id: str | None = None
         self._hit_transparent = True
@@ -746,6 +745,7 @@ class ScreenOverlayService:
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._paint_gen = 0
+        self._redraw_pending = False
         self._paint_waiters: dict[int, threading.Event] = {}
         self._paint_results: dict[int, dict[str, Any]] = {}
         self._last_paint_ok: bool = False
@@ -830,7 +830,8 @@ class ScreenOverlayService:
                 new_hover = s.shape_id
                 break
 
-        self._set_click_through(not inside_x)
+        # Never turn the full-monitor overlay into an input target over the taskbar.
+        self._set_click_through(not inside_x or ry >= mon.height - 64)
         if new_hover != prev_hover:
             with self._lock:
                 self._hovered_shape_id = new_hover
@@ -846,6 +847,17 @@ class ScreenOverlayService:
             self._hovered_shape_id = None
         self._set_click_through(True)
         self._paint_now()
+
+    def _queue_redraw(self) -> None:
+        """Coalesce pointer animations into at most one queued redraw."""
+        with self._lock:
+            if not self._hwnd or self._redraw_pending:
+                return
+            self._redraw_pending = True
+            hwnd = self._hwnd
+        if not user32.PostMessageW(hwnd, WM_APP_REDRAW, 0, 0):
+            with self._lock:
+                self._redraw_pending = False
 
     def _ensure_started(self) -> None:
         if self._thread and self._thread.is_alive() and self._hwnd:
@@ -863,16 +875,20 @@ class ScreenOverlayService:
 
         def _proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if msg == WM_APP_REDRAW:
-                gen = int(wparam)
+                with self._lock:
+                    gen = self._paint_gen
+                    self._redraw_pending = False
                 ok = self._paint_now()
                 with self._lock:
-                    self._paint_results[gen] = {
+                    result = {
                         "painted": ok,
                         "paint_ms": self._last_paint_ms,
                         "error": self._last_paint_error,
                     }
-                    ev = self._paint_waiters.pop(gen, None)
-                if ev is not None:
+                    waiters = [(n, self._paint_waiters.pop(n)) for n in list(self._paint_waiters) if n <= gen]
+                    for n, _event in waiters:
+                        self._paint_results[n] = result
+                for _, ev in waiters:
                     ev.set()
                 return 0
             if msg == WM_APP_HIDE:
@@ -947,10 +963,14 @@ class ScreenOverlayService:
         with self._lock:
             before = len(self._shapes)
             self._shapes = [s for s in self._shapes if s.expires_at is None or s.expires_at > now]
-            changed = len(self._shapes) != before
-            empty = len(self._shapes) == 0
+            cursor_expired = self._agent_cursor is not None and self._agent_cursor.expires_at is not None and self._agent_cursor.expires_at <= now
+            if cursor_expired:
+                self._agent_cursor = None
+            changed = len(self._shapes) != before or cursor_expired
+            empty = not self._shapes and self._agent_cursor is None
         if changed:
             if empty and self._hwnd:
+                self._set_click_through(True)
                 user32.ShowWindow(self._hwnd, SW_HIDE)
             else:
                 self._paint_now()
@@ -1049,7 +1069,6 @@ class ScreenOverlayService:
                 self._shape_seq += 1
                 shape.shape_id = f"sh_{self._shape_seq}"
             self._shapes.append(shape)
-            self._shapes_by_monitor.setdefault(monitor.index, []).append(shape)
             count = len(self._shapes)
             self._paint_gen += 1
             gen = self._paint_gen
@@ -1067,7 +1086,7 @@ class ScreenOverlayService:
                 "error": "Overlay window failed to start on this desktop session.",
             }
 
-        user32.PostMessageW(self._hwnd, WM_APP_REDRAW, gen, 0)
+        self._queue_redraw()
         if wait_ev is not None:
             completed = wait_ev.wait(timeout=1.5)
             with self._lock:
@@ -1119,7 +1138,7 @@ class ScreenOverlayService:
             self._agent_cursor = OverlayShape(
                 kind="agent_cursor",
                 color=self._theme_accent,
-                expires_at=None,
+                expires_at=time.monotonic() + 1.25,
                 x=rel_x,
                 y=rel_y,
                 radius=15,
@@ -1127,20 +1146,17 @@ class ScreenOverlayService:
                 shape_id="__agent_cursor__",
             )
             self._paint_gen += 1
-            gen = self._paint_gen
-        if self._hwnd:
-            user32.PostMessageW(self._hwnd, WM_APP_REDRAW, gen, 0)
+        self._queue_redraw()
 
     def clear_agent_cursor(self) -> None:
-        """Hide the Ghost Agent Cursor when a run completes, pauses, or yields to the user."""
+        """Remove the agent pointer and click feedback while retaining explicit annotations."""
         with self._lock:
-            if self._agent_cursor is None:
+            if self._agent_cursor is None and not any(s.kind == "ripple" for s in self._shapes):
                 return
             self._agent_cursor = None
+            self._shapes = [s for s in self._shapes if s.kind != "ripple"]
             self._paint_gen += 1
-            gen = self._paint_gen
-        if self._hwnd:
-            user32.PostMessageW(self._hwnd, WM_APP_REDRAW, gen, 0)
+        self._queue_redraw()
 
     def clear(self) -> int:
         """Clear all active overlay drawings immediately with per-request hide acknowledgment."""
@@ -1148,7 +1164,6 @@ class ScreenOverlayService:
         with self._lock:
             removed = len(self._shapes)
             self._shapes.clear()
-            self._shapes_by_monitor.clear()
             self._agent_cursor = None
             self._hovered_shape_id = None
             self._paint_gen += 1
@@ -1156,10 +1171,11 @@ class ScreenOverlayService:
             if self._hwnd:
                 self._paint_waiters[gen] = wait_ev
         if self._hwnd:
-            user32.PostMessageW(self._hwnd, WM_APP_HIDE, gen, 0)
+            self._queue_redraw()
             wait_ev.wait(timeout=0.6)
             with self._lock:
                 self._paint_waiters.pop(gen, None)
+                self._paint_results.pop(gen, None)
         return removed
 
     def active_count(self) -> int:
