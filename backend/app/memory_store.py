@@ -126,6 +126,44 @@ class UserPreferences(BaseModel):
     overlay_text_color: str = Field(default="#F9FAFB", max_length=24)
     overlay_accent_color: str = Field(default="#22D3EE", max_length=24)
     session_budget_usd: float = Field(default=0.0, ge=0.0, le=500.0)
+    # Screen Privacy Shield (v1.1.0)
+    privacy_shield_enabled: bool = True
+    privacy_mask_passwords: bool = True
+    privacy_mask_incognito: bool = True
+    privacy_redaction_mode: Literal["mask_rects", "pause_frame"] = "mask_rects"
+    privacy_blocked_processes: list[str] = Field(
+        default_factory=lambda: [
+            "1password.exe",
+            "bitwarden.exe",
+            "keepass.exe",
+            "keepassxc.exe",
+            "dashlane.exe",
+            "lastpass.exe",
+            "credentialuibroker.exe",
+            "consent.exe",
+        ],
+        max_length=64,
+    )
+    privacy_blocked_title_keywords: list[str] = Field(
+        default_factory=lambda: [
+            "inprivate",
+            "incognito",
+            "private browsing",
+            "password manager",
+            "authenticator",
+        ],
+        max_length=64,
+    )
+    privacy_blocked_domains: list[str] = Field(
+        default_factory=lambda: [
+            "1password.com",
+            "vault.bitwarden.com",
+            "lastpass.com",
+            "dashlane.com",
+            "keepassxc.org",
+        ],
+        max_length=64,
+    )
 
 
 class MemoryItem(BaseModel):

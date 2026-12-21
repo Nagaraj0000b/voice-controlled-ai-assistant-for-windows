@@ -1,0 +1,128 @@
+"""Tests for v1.1.0 Screen Privacy Shield (UIA IsPassword masking, blocklist, Z-order, REST)."""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.main import app, runtime
+from app.privacy_shield import PrivacyShield, PrivacyShieldConfig
+from app.schemas import MonitorInfo
+from app.screen_capture import ScreenCaptureService
+
+
+def _mon() -> MonitorInfo:
+    return MonitorInfo(index=1, left=0, top=0, width=1000, height=600, is_primary=True)
+
+
+def test_privacy_shield_masks_blocked_process_incognito_and_password_pixels() -> None:
+    """Blocked windows & foreground UIA IsPassword rects must be solidly masked to #09090B."""
+    fake_windows = [
+        # Foreground Chrome window with a password field at (100, 200, 360, 240)
+        (101, "chrome.exe", "Sign in - Google Chrome", (0, 0, 500, 600), True),
+        # Visible Bitwarden window on top-right
+        (202, "bitwarden.exe", "Bitwarden Vault", (520, 20, 960, 340), False),
+        # Visible InPrivate window on bottom-right (non-occluded)
+        (303, "msedge.exe", "Banking Portal - InPrivate", (520, 380, 960, 590), False),
+    ]
+
+    class _FakeUia:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def find_password_field_rects(self, hwnd: int, monitor: MonitorInfo):
+            self.calls += 1
+            return [(100, 200, 360, 240)] if hwnd == 101 else []
+
+    uia = _FakeUia()
+    shield = PrivacyShield(
+        config=PrivacyShieldConfig(enabled=True, mask_password_fields=True, mask_incognito_windows=True),
+        uia_engine=uia,  # type: ignore[arg-type]
+        window_enumerator=lambda: fake_windows,
+        password_cache_ttl_s=1.0,
+    )
+
+    img = Image.new("RGB", (1000, 600), (240, 240, 240))
+    report = shield.redact_image(img, _mon())
+    assert report.redacted_count == 3
+    assert "password_field" in report.reasons
+    assert "blocked_process:bitwarden.exe" in report.reasons
+    assert "blocked_title:inprivate" in report.reasons
+
+    # Verify raw pixels are completely overwritten inside masked regions & preserved outside
+    assert img.getpixel((120, 210)) == (9, 9, 11)   # inside password box
+    assert img.getpixel((700, 180)) == (9, 9, 11)   # inside Bitwarden
+    assert img.getpixel((700, 480)) == (9, 9, 11)   # inside InPrivate window
+    assert img.getpixel((450, 100)) == (240, 240, 240)  # unmasked Chrome region untouched
+
+    # Second pass inside TTL must hit password rect cache (no extra UIA COM call)
+    shield.redact_image(img, _mon())
+    assert uia.calls == 1
+
+
+def test_privacy_shield_respects_z_order_occlusion_and_pause_frame_mode() -> None:
+    """A blocked window fully hidden behind a foreground non-blocked window must not trigger masking."""
+    fake_windows = [
+        # Full-screen foreground VS Code covering everything
+        (1, "code.exe", "main.py - Visual Studio Code", (0, 0, 1000, 600), True),
+        # Bitwarden completely behind VS Code
+        (2, "bitwarden.exe", "Bitwarden Vault", (100, 100, 500, 400), False),
+    ]
+    shield = PrivacyShield(
+        config=PrivacyShieldConfig(enabled=True, mask_password_fields=False),
+        window_enumerator=lambda: fake_windows,
+    )
+    img = Image.new("RGB", (1000, 600), (180, 200, 220))
+    rep = shield.redact_image(img, _mon())
+    assert rep.redacted_count == 0
+    assert img.getpixel((200, 200)) == (180, 200, 220)
+
+    # pause_frame mode blanks entire screenshot when blocked window IS visible
+    shield_pause = PrivacyShield(
+        config=PrivacyShieldConfig(enabled=True, mask_password_fields=False, redaction_mode="pause_frame"),
+        window_enumerator=lambda: [
+            (2, "bitwarden.exe", "Bitwarden Vault", (100, 100, 500, 400), True),
+        ],
+    )
+    img2 = Image.new("RGB", (1000, 600), (200, 200, 200))
+    rep2 = shield_pause.redact_image(img2, _mon())
+    assert rep2.frame_paused is True
+    assert img2.getpixel((900, 50)) == (9, 9, 11)
+
+
+def test_privacy_domain_blocking_and_rest_round_trip() -> None:
+    """Blocked domains and internal browser pages are refused; `/api/privacy` persists settings cleanly."""
+    shield = PrivacyShield()
+    assert shield.is_url_blocked("https://vault.bitwarden.com/#/vault")[0] is True
+    assert shield.is_url_blocked("chrome://settings")[0] is True
+    assert shield.is_url_blocked("https://www.youtube.com/watch?v=abc")[0] is False
+
+    # ScreenCaptureService accepts attached PrivacyShield without breaking init
+    svc = ScreenCaptureService(privacy_shield=shield)
+    assert svc._privacy_shield is shield
+
+    with TestClient(app) as client:
+        orig_prefs = runtime.memory.get_preferences().model_dump()
+        try:
+            r_get = client.get("/api/privacy")
+            assert r_get.status_code == 200
+            assert r_get.json()["config"]["enabled"] is True
+
+            r_post = client.post(
+                "/api/privacy",
+                json={
+                    "enabled": True,
+                    "mask_password_fields": True,
+                    "mask_incognito_windows": True,
+                    "redaction_mode": "mask_rects",
+                    "blocked_processes": ["1password.exe", "keepassxc.exe"],
+                    "blocked_title_keywords": ["incognito", "netbanking"],
+                    "blocked_domains": ["mybank.example"],
+                },
+            )
+            assert r_post.status_code == 200
+            assert "mybank.example" in r_post.json()["config"]["blocked_domains"]
+            assert runtime.privacy_shield.is_url_blocked("https://login.mybank.example/home")[0] is True
+        finally:
+            runtime.memory.update_preferences(orig_prefs)
+            runtime.apply_preferences(runtime.memory.get_preferences())

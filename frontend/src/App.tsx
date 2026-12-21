@@ -33,6 +33,7 @@ import {
 import { RunStore } from './lib/runStore';
 import { CursorStore, type SurfaceBindingState, type VirtualCursorState } from './lib/cursorStore';
 import type {
+  BrowserExtStatus,
   CanonicalRunTrace,
   FeedItem,
   LatencyMetrics,
@@ -209,6 +210,7 @@ export function App() {
   const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([]);
   const [memoryStats, setMemoryStats] = useState<MemoryStats>({ total: 0 });
   const [reaTools, setReaTools] = useState<ReaToolStatus | null>(null);
+  const [browserExtStatus, setBrowserExtStatus] = useState<BrowserExtStatus | null>(null);
   const [preemptState, setPreemptState] = useState<UserPreemptState>({
     preempted: false,
     trigger: null,
@@ -798,6 +800,15 @@ export function App() {
           setMemoryItems(res.items);
           setMemoryStats(res.stats);
         });
+        void bridge.getBrowserExtStatus().then((st) => {
+          if (st) setBrowserExtStatus(st);
+        });
+      },
+      onBrowserExtStatus: (st) => {
+        setBrowserExtStatus((prev) => ({
+          ...st,
+          pairing_token: prev?.pairing_token,
+        }));
       },
       onUserPreempted: (trigger, requiresExplicitResume) => {
         setPreemptState({ preempted: true, trigger, requiresExplicitResume });
@@ -1509,6 +1520,21 @@ export function App() {
                   appendSystemNotice(
                     `Saved App Card for ${String(res.report.process_name ?? 'active app')} (${String(res.report.ui_stack ?? 'unknown')})`
                   );
+                })
+                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            browserExtStatus={browserExtStatus}
+            onRefreshBrowserExt={() => {
+              void bridgeRef.current?.getBrowserExtStatus().then((st) => {
+                if (st) setBrowserExtStatus(st);
+              });
+            }}
+            onRotateBrowserExtToken={() => {
+              void bridgeRef.current
+                ?.rotateBrowserExtToken()
+                .then((st) => {
+                  setBrowserExtStatus(st);
+                  appendSystemNotice('Rotated Browser Companion pairing token.');
                 })
                 .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
             }}

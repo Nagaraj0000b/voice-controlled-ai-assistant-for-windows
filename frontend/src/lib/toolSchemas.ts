@@ -135,6 +135,34 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
     })
     .strict(),
 
+  browser_tabs: z
+    .object({
+      action: z.enum(['list', 'switch', 'close']).optional(),
+      tab_id: z.number().int().min(1).optional(),
+      query: z.string().max(200).optional(),
+    })
+    .strict(),
+
+  browser_read_page: z
+    .object({
+      tab_id: z.number().int().min(1).optional(),
+      max_elements: z.number().int().min(5).max(120).optional(),
+    })
+    .strict(),
+
+  browser_act: z
+    .object({
+      action: z.enum(['click', 'type', 'search']),
+      tab_id: z.number().int().min(1).optional(),
+      ref: z.string().max(32).optional(),
+      target: z.string().max(200).optional(),
+      selector: z.string().max(200).optional(),
+      text: z.string().max(2000).optional(),
+      press_enter: z.boolean().optional(),
+      clear_first: z.boolean().optional(),
+    })
+    .strict(),
+
   memory_manage: z
     .object({
       action: z.enum(['save', 'search', 'forget', 'list']),
@@ -551,6 +579,7 @@ export function requiresUserConfirmation(
       'agent_stop',
       'memory_manage',
       'set_overlay_theme',
+      'browser_read_page',
     ].includes(toolName);
   }
   return classifyToolRisk(toolName, args) === 'destructive';
@@ -569,6 +598,16 @@ export function formatToolVerb(toolName: string, args: Record<string, unknown>):
       return `Drawing ${String(args.subject ?? 'artwork').slice(0, 22)}…`;
     case 'browser_task':
       return args.use_visible_browser === false ? 'Agent Browser…' : 'Browser task…';
+    case 'browser_tabs':
+      return args.action === 'switch' ? 'Switching tab…' : args.action === 'close' ? 'Closing tab…' : 'Listing tabs…';
+    case 'browser_read_page':
+      return 'Reading webpage…';
+    case 'browser_act':
+      return args.action === 'search'
+        ? `Searching ${String(args.text ?? '').slice(0, 18)}…`
+        : args.action === 'click'
+          ? `Clicking ${String(args.target ?? args.ref ?? 'element').slice(0, 18)}…`
+          : 'Typing in page…';
     case 'memory_manage':
       return `Memory: ${String(args.action ?? 'update')}…`;
     case 'inspect_app_capabilities':
@@ -660,6 +699,50 @@ const BASE_TOOL_DECLARATIONS = [
         max_turns: { type: 'INTEGER' },
       },
       required: ['goal'],
+    },
+  },
+  {
+    name: 'browser_tabs',
+    description:
+      'INSTANT (<100 ms) tab control via the connected MV3 Browser Companion Extension: list open Chrome/Edge/Brave tabs, switch to an exact tab by title/URL/tab_id, or close a tab. Prefer this over focus_window for browser tabs!',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['list', 'switch', 'close'] },
+        tab_id: { type: 'INTEGER', description: 'Exact tab_id returned by action="list".' },
+        query: { type: 'STRING', description: 'Fuzzy title or URL keywords to match a tab.' },
+      },
+    },
+  },
+  {
+    name: 'browser_read_page',
+    description:
+      'INSTANT (<100 ms) read of visible interactive elements (with ref IDs like e1, e2) and text preview from the active/specified real browser tab via the MV3 Companion Extension. Never exposes password values.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        tab_id: { type: 'INTEGER' },
+        max_elements: { type: 'INTEGER' },
+      },
+    },
+  },
+  {
+    name: 'browser_act',
+    description:
+      'INSTANT (<100 ms) DOM interaction on the active/specified real browser tab via the MV3 Companion Extension: click links/videos/buttons, type into inputs, or search in-place on the SAME tab with zero screenshots!',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['click', 'type', 'search'] },
+        tab_id: { type: 'INTEGER' },
+        ref: { type: 'STRING', description: 'Optional element ref from browser_read_page (e.g. "e5").' },
+        target: { type: 'STRING', description: 'Visible label/text of the link, video, button, or input.' },
+        selector: { type: 'STRING', description: 'Optional CSS selector.' },
+        text: { type: 'STRING', description: 'Text to type or search query.' },
+        press_enter: { type: 'BOOLEAN' },
+        clear_first: { type: 'BOOLEAN' },
+      },
+      required: ['action'],
     },
   },
   {
@@ -1204,7 +1287,7 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     '3. STRICT INSTRUCTION ADHERENCE & SAME-TAB RULE: Follow every user constraint literally ("same tab", "this tab", "here", "in Chrome", "don\'t send") and honor every saved preference in <memory> (e.g. concise/direct style, browser choice, confirmation rules). NEVER assume a browser, app, site, or subject. IMPORTANT: open_url and web_search open a NEW tab by default UNLESS you pass same_tab=true! Whenever the user is continuing on an already-open site (e.g. "open YouTube" -> then "search for XYZ on the same tab"), ALWAYS pass same_tab=true on web_search/open_url (or use uia_set_value(name="Search", value="...", press_enter=true) / browser_task with url omitted) — NEVER open a duplicate new tab!',
     '4. PICK THE RIGHT TOOL FIRST (AND RECOVER CLEANLY):',
     '   - Direct OS / native UIA actions (open_url, web_search, launch_app, focus_window, manage_window, click_ui_element for NATIVE Windows/taskbar controls ONLY, uia_set_value, media_control, file_action, open_windows_setting, organize_windows, get_system_info, draw_on_screen, mouse_click(at_cursor=true)) -> call directly.',
-    '   - Clicking inside a WEBSITE (YouTube video/playlist, web button, web link, form) -> ALWAYS use computer_use(goal="...") or browser_task (NEVER click_ui_element, which cannot see Chromium webpage DOM). If a UIA lookup ever fails, immediately fall back to computer_use(goal="...") instead of retrying UIA.',
+    '   - Real browser tabs & webpages (switch tab, read page, search/click inside YouTube/GitHub/Gmail/Docs) -> FIRST try browser_tabs / browser_read_page / browser_act (instant <100 ms DOM control via Companion Extension, zero screenshots, same tab!). If the extension is not connected, fall back cleanly to open_url/web_search(same_tab=true) or computer_use(goal="..."). NEVER use click_ui_element for webpage DOM.',
     '   - Reading/summarizing active window, screen, clipboard, or local file -> quick_read_screen.',
     '   - Unfamiliar desktop app -> call inspect_app_capabilities once to map its UIA controls and keyboard shortcuts into persistent memory.',
     '   - Web tasks -> call browser_task in the independent Agent Browser by default. Set use_visible_browser=true and same_tab=true when the user asks to continue in their existing visible browser tab.',

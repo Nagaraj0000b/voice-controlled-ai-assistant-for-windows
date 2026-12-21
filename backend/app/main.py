@@ -57,6 +57,7 @@ from .computer_use_agent import (
 )
 from .effect_broker import authorize_effect, reduce_direct_tool_result
 from .events import RunEventHub
+from .browser_ext_bridge import BrowserExtensionBridge
 from .geometry import RectPx
 from .input_arbiter import InputArbiter, PreemptTrigger
 from .memory_store import (
@@ -67,6 +68,7 @@ from .memory_store import (
 )
 from .outcomes import extract_provider_diagnostic, scrub_sensitive_text
 from .policy import evaluate_policy
+from .privacy_shield import PrivacyShield, PrivacyShieldConfig
 from .quick_reader import quick_read
 from .rea_bridge import ReaBridge, probe_re_tools
 from .run_manager import MUTATING_TOOLS, RunManager, compute_digest
@@ -75,6 +77,9 @@ from .schemas import (
     AgentStatusArgs,
     AgentSteerArgs,
     AgentStopArgs,
+    BrowserActArgs,
+    BrowserReadPageArgs,
+    BrowserTabsArgs,
     BrowserTaskArgs,
     CaptureScreenArgs,
     ClickUiElementArgs,
@@ -124,7 +129,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.0.2"
+BRIDGE_VERSION = "1.1.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -138,7 +143,9 @@ class BridgeRuntime:
         self.vault = CredentialVault()
         self.memory = MemoryStore()
         self.rea_bridge = ReaBridge()
-        self.screen = ScreenCaptureService()
+        self.privacy_shield = PrivacyShield()
+        self.screen = ScreenCaptureService(privacy_shield=self.privacy_shield)
+        self.browser_ext = BrowserExtensionBridge(privacy_shield=self.privacy_shield)
         self.overlay = ScreenOverlayService()
         self.run_manager = RunManager()
         self.arbiter = InputArbiter(
@@ -154,6 +161,7 @@ class BridgeRuntime:
             input_guard=self.run_manager.input_guard,
             input_arbiter=self.arbiter,
         )
+        self.privacy_shield.set_uia_engine(self.controller.uia)
         self.app_inspector = AppIntrospector(self.controller, self.memory, rea_bridge=self.rea_bridge)
         self.events = RunEventHub()
         self.tasks = TaskCheckpointStore()
@@ -203,6 +211,17 @@ class BridgeRuntime:
             bg_color=prefs.overlay_bg_color,
             text_color=prefs.overlay_text_color,
             accent_color=prefs.overlay_accent_color,
+        )
+        self.privacy_shield.update_config(
+            PrivacyShieldConfig(
+                enabled=prefs.privacy_shield_enabled,
+                mask_password_fields=prefs.privacy_mask_passwords,
+                mask_incognito_windows=prefs.privacy_mask_incognito,
+                redaction_mode=prefs.privacy_redaction_mode,
+                blocked_processes=list(prefs.privacy_blocked_processes),
+                blocked_title_keywords=list(prefs.privacy_blocked_title_keywords),
+                blocked_domains=list(prefs.privacy_blocked_domains),
+            )
         )
 
     def _handle_user_preempt(self, trigger: PreemptTrigger) -> None:
@@ -1148,9 +1167,108 @@ class BridgeRuntime:
             elif name == "close_window":
                 data = self.controller.close_window(CloseWindowArgs.model_validate(raw_args))
             elif name == "open_url":
-                data = self.controller.open_url(OpenUrlArgs.model_validate(raw_args))
+                parsed_url = OpenUrlArgs.model_validate(raw_args)
+                if (
+                    self.browser_ext.is_connected
+                    and parsed_url.url.lower().startswith(("http://", "https://"))
+                    and parsed_url.browser in ("default", self.browser_ext.status().get("browser"))
+                ):
+                    try:
+                        ext_nav = self.browser_ext.navigate_tab_sync(parsed_url.url, same_tab=parsed_url.same_tab)
+                        if ext_nav.get("ok"):
+                            data = {
+                                "opened": True,
+                                "url": parsed_url.url,
+                                "same_tab": parsed_url.same_tab,
+                                "tab_id": ext_nav.get("tab_id"),
+                                "via": "extension",
+                            }
+                        else:
+                            data = self.controller.open_url(parsed_url)
+                    except ValueError:
+                        raise
+                    except Exception:
+                        data = self.controller.open_url(parsed_url)
+                else:
+                    data = self.controller.open_url(parsed_url)
             elif name == "web_search":
-                data = self.controller.web_search(WebSearchArgs.model_validate(raw_args))
+                parsed_ws = WebSearchArgs.model_validate(raw_args)
+                if self.browser_ext.is_connected and parsed_ws.same_tab:
+                    from urllib.parse import quote_plus
+                    q_enc = quote_plus(parsed_ws.query)
+                    search_urls = {
+                        "google": f"https://www.google.com/search?q={q_enc}",
+                        "youtube": f"https://www.youtube.com/results?search_query={q_enc}",
+                        "bing": f"https://www.bing.com/search?q={q_enc}",
+                        "duckduckgo": f"https://duckduckgo.com/?q={q_enc}",
+                        "github": f"https://github.com/search?q={q_enc}",
+                    }
+                    target_url = search_urls.get(parsed_ws.engine, search_urls["google"])
+                    try:
+                        ext_nav = self.browser_ext.navigate_tab_sync(target_url, same_tab=True)
+                        if ext_nav.get("ok"):
+                            data = {
+                                "opened": True,
+                                "engine": parsed_ws.engine,
+                                "query": parsed_ws.query,
+                                "url": target_url,
+                                "same_tab": True,
+                                "tab_id": ext_nav.get("tab_id"),
+                                "via": "extension",
+                            }
+                        else:
+                            data = self.controller.web_search(parsed_ws)
+                    except ValueError:
+                        raise
+                    except Exception:
+                        data = self.controller.web_search(parsed_ws)
+                else:
+                    data = self.controller.web_search(parsed_ws)
+            elif name == "browser_tabs":
+                parsed_btabs = BrowserTabsArgs.model_validate(raw_args)
+                if parsed_btabs.action == "list":
+                    data = self.browser_ext.list_tabs_sync()
+                elif parsed_btabs.action == "switch":
+                    data = self.browser_ext.switch_tab_sync(tab_id=parsed_btabs.tab_id, query=parsed_btabs.query)
+                else:
+                    data = self.browser_ext.close_tab_sync(tab_id=parsed_btabs.tab_id, query=parsed_btabs.query)
+            elif name == "browser_read_page":
+                parsed_brp = BrowserReadPageArgs.model_validate(raw_args)
+                data = self.browser_ext.read_dom_sync(
+                    tab_id=parsed_brp.tab_id, max_elements=parsed_brp.max_elements
+                )
+            elif name == "browser_act":
+                parsed_ba = BrowserActArgs.model_validate(raw_args)
+                if parsed_ba.action == "click":
+                    data = self.browser_ext.dom_act_sync(
+                        "dom_click",
+                        tab_id=parsed_ba.tab_id,
+                        ref=parsed_ba.ref,
+                        target=parsed_ba.target,
+                        selector=parsed_ba.selector,
+                    )
+                elif parsed_ba.action == "search":
+                    data = self.browser_ext.dom_act_sync(
+                        "dom_type",
+                        tab_id=parsed_ba.tab_id,
+                        ref=parsed_ba.ref,
+                        target=parsed_ba.target or "search",
+                        selector=parsed_ba.selector,
+                        text=parsed_ba.text or "",
+                        press_enter=True,
+                        clear_first=True,
+                    )
+                else:
+                    data = self.browser_ext.dom_act_sync(
+                        "dom_type",
+                        tab_id=parsed_ba.tab_id,
+                        ref=parsed_ba.ref,
+                        target=parsed_ba.target,
+                        selector=parsed_ba.selector,
+                        text=parsed_ba.text or "",
+                        press_enter=parsed_ba.press_enter,
+                        clear_first=parsed_ba.clear_first,
+                    )
             elif name == "launch_app":
                 data = self.controller.launch_app(LaunchAppArgs.model_validate(raw_args))
             elif name == "inspect_ui":
@@ -1180,6 +1298,7 @@ class BridgeRuntime:
                     "image_width": frame.width,
                     "image_height": frame.height,
                     "capture_ms": frame.capture_ms,
+                    "redacted_regions": frame.redacted_regions,
                     "active_window": active_title or None,
                     "cursor": cursor,
                 }
@@ -1312,6 +1431,8 @@ async def health(request: Request) -> dict[str, Any]:
             "hooks_installed": runtime.arbiter.get_state().hooks_installed,
             "preempted": runtime.arbiter.is_preempted,
         },
+        "privacy_shield": runtime.privacy_shield.status(),
+        "browser_ext": runtime.browser_ext.status(),
         "rea_tools": probe_re_tools().model_dump(),
     }
 
@@ -1383,6 +1504,90 @@ async def reset_memory(request: Request) -> dict[str, Any]:
         pass
     deleted = runtime.memory.reset(scope)
     return {"reset": True, "scope": scope, "deleted_count": deleted, "stats": runtime.memory.stats()}
+
+
+@app.get("/api/privacy")
+async def get_privacy_shield(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    return {
+        "config": runtime.privacy_shield.get_config().model_dump(),
+        "status": runtime.privacy_shield.status(),
+    }
+
+
+@app.post("/api/privacy")
+async def update_privacy_shield(payload: PrivacyShieldConfig, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    updated_cfg = runtime.privacy_shield.update_config(payload)
+    runtime.memory.update_preferences(
+        {
+            "privacy_shield_enabled": updated_cfg.enabled,
+            "privacy_mask_passwords": updated_cfg.mask_password_fields,
+            "privacy_mask_incognito": updated_cfg.mask_incognito_windows,
+            "privacy_redaction_mode": updated_cfg.redaction_mode,
+            "privacy_blocked_processes": list(updated_cfg.blocked_processes),
+            "privacy_blocked_title_keywords": list(updated_cfg.blocked_title_keywords),
+            "privacy_blocked_domains": list(updated_cfg.blocked_domains),
+        }
+    )
+    return {"config": updated_cfg.model_dump(), "status": runtime.privacy_shield.status()}
+
+
+@app.get("/api/browser-ext/status")
+async def browser_ext_status(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    return runtime.browser_ext.status(include_token=True)
+
+
+@app.post("/api/browser-ext/rotate-token")
+async def browser_ext_rotate_token(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    new_tok = runtime.browser_ext.rotate_token()
+    return {**runtime.browser_ext.status(include_token=False), "pairing_token": new_tok}
+
+
+@app.websocket("/ws/browser-ext")
+async def ws_browser_ext(websocket: WebSocket) -> None:
+    """Authenticated loopback WebSocket for the MV3 Browser Companion Extension."""
+    if not runtime.authorizer.check_host(websocket.headers.get("host")):
+        await websocket.close(code=4403)
+        return
+    await websocket.accept()
+    authed = False
+    try:
+        raw_hello = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+        if not isinstance(raw_hello, dict) or raw_hello.get("type") != "hello":
+            await websocket.send_json({"type": "hello_ack", "ok": False, "error": "Expected hello."})
+            await websocket.close(code=4401)
+            return
+        if not runtime.browser_ext.verify_token(str(raw_hello.get("token") or "")):
+            await websocket.send_json({"type": "hello_ack", "ok": False, "error": "Invalid pairing token."})
+            await websocket.close(code=4401)
+            return
+        authed = True
+        runtime.browser_ext.attach(
+            websocket,
+            asyncio.get_running_loop(),
+            browser=str(raw_hello.get("browser") or "chromium"),
+            tab_count=int(raw_hello.get("tab_count") or 0),
+        )
+        await websocket.send_json({"type": "hello_ack", "ok": True, "version": BRIDGE_VERSION})
+        await runtime.broadcast({"v": 2, "type": "browser_ext_status", **runtime.browser_ext.status()})
+        while True:
+            msg = await websocket.receive_json()
+            if not isinstance(msg, dict):
+                continue
+            mtype = msg.get("type")
+            if mtype == "ping":
+                await websocket.send_json({"type": "pong", "ts": msg.get("ts")})
+            elif mtype == "rpc_result":
+                runtime.browser_ext.resolve_rpc(msg)
+    except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
+        pass
+    finally:
+        if authed:
+            runtime.browser_ext.detach(websocket)
+            await runtime.broadcast({"v": 2, "type": "browser_ext_status", **runtime.browser_ext.status()})
 
 
 @app.get("/api/app-cards")

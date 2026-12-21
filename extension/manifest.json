@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Live Pill — Browser Companion",
+  "version": "1.1.0",
+  "description": "Local-only companion enabling instant (<100 ms) tab switching, DOM reading, and same-tab actions for your Gemini Live Windows Pill.",
+  "permissions": ["tabs", "scripting", "activeTab", "storage", "alarms"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Gemini Live Pill Companion",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "incognito": "not_allowed"
+}

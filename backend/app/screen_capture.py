@@ -16,11 +16,16 @@ import threading
 import time
 from dataclasses import dataclass
 
+from typing import TYPE_CHECKING
+
 import mss
 from PIL import Image
 
 from .desktop_session import attach_thread_to_input_desktop, ensure_dpi_awareness
 from .schemas import MonitorInfo
+
+if TYPE_CHECKING:
+    from .privacy_shield import PrivacyShield
 
 
 @dataclass(frozen=True)
@@ -44,17 +49,23 @@ class CapturedFrame:
     capture_ms: float
     byte_length: int
     unchanged: bool = False
+    redacted_regions: int = 0
 
 
 class ScreenCaptureService:
     """Thread-safe high-speed Windows screen capture engine."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, privacy_shield: PrivacyShield | None = None) -> None:
         """Enable Per-Monitor V2 DPI awareness first, then warm up Pillow's JPEG encoder."""
         ensure_dpi_awareness()
         self._local = threading.local()
         self._last_thumb: dict[int, bytes] = {}
+        self._privacy_shield = privacy_shield
         self._warmup_jpeg_codec()
+
+    def set_privacy_shield(self, privacy_shield: PrivacyShield | None) -> None:
+        """Attach or replace the `PrivacyShield` applied to every captured frame before encoding."""
+        self._privacy_shield = privacy_shield
 
     def _get_sct(self, force_reset: bool = False) -> mss.MSS:
         """Return a persistent thread-local `mss.MSS` handle attached to input desktop."""
@@ -163,6 +174,18 @@ class ScreenCaptureService:
 
         # Zero-copy BGRA -> RGB view
         img = Image.frombuffer("RGB", raw.size, raw.bgra, "raw", "BGRX", 0, 1)
+        redacted_count = 0
+        if self._privacy_shield is not None:
+            mon_raw = sct.monitors[safe_index]
+            mon_info = MonitorInfo(
+                index=safe_index,
+                left=int(mon_raw["left"]),
+                top=int(mon_raw["top"]),
+                width=int(mon_raw["width"]),
+                height=int(mon_raw["height"]),
+                is_primary=(mon_raw["left"] == 0 and mon_raw["top"] == 0) or safe_index == 1,
+            )
+            redacted_count = self._privacy_shield.redact_image(img, mon_info).redacted_count
         orig_w, orig_h = img.size
 
         # Fast SIMD 2x downsample before checking diff or final resize
@@ -188,6 +211,7 @@ class ScreenCaptureService:
                     capture_ms=elapsed_ms,
                     byte_length=0,
                     unchanged=True,
+                    redacted_regions=redacted_count,
                 )
             self._last_thumb[safe_index] = thumb
         else:
@@ -207,6 +231,7 @@ class ScreenCaptureService:
             capture_ms=elapsed_ms,
             byte_length=len(jpeg_bytes),
             unchanged=False,
+            redacted_regions=redacted_count,
         )
 
     def capture_png_bytes(
@@ -252,6 +277,17 @@ class ScreenCaptureService:
             raw = sct.grab(sct.monitors[monitor_index])
 
         img = Image.frombuffer("RGB", raw.size, raw.bgra, "raw", "BGRX", 0, 1)
+        if self._privacy_shield is not None:
+            mon_raw = sct.monitors[monitor_index]
+            mon_info = MonitorInfo(
+                index=monitor_index,
+                left=int(mon_raw["left"]),
+                top=int(mon_raw["top"]),
+                width=int(mon_raw["width"]),
+                height=int(mon_raw["height"]),
+                is_primary=(mon_raw["left"] == 0 and mon_raw["top"] == 0) or monitor_index == 1,
+            )
+            self._privacy_shield.redact_image(img, mon_info)
         orig_w, orig_h = img.size
         if orig_w > max_width:
             scale = max_width / float(orig_w)

@@ -51,6 +51,8 @@ MUTATING_TOOLS: frozenset[str] = frozenset(
         "mouse_draw_strokes",
         "draw_in_canvas",
         "browser_task",
+        "browser_tabs",
+        "browser_act",
         "open_windows_setting",
         "organize_windows",
         "uia_set_value",

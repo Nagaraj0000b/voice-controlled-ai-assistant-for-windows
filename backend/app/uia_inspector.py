@@ -54,6 +54,7 @@ TREE_SCOPE_DESCENDANTS = 4
 UIA_CONTROL_TYPE_PROPERTY_ID = 30003
 UIA_IS_OFFSCREEN_PROPERTY_ID = 30022
 UIA_IS_ENABLED_PROPERTY_ID = 30010
+UIA_IS_PASSWORD_PROPERTY_ID = 30019
 
 
 class UIAutomationEngine:
@@ -585,3 +586,48 @@ class UIAutomationEngine:
             "norm_x": norm_x,
             "norm_y": norm_y,
         }
+
+    def find_password_field_rects(
+        self,
+        hwnd: int,
+        monitor: MonitorInfo,
+        *,
+        max_elements: int = 24,
+    ) -> list[tuple[int, int, int, int]]:
+        """Return physical bounding rects of visible password inputs in `hwnd` via `UIA_IsPasswordPropertyId`.
+
+        Used by `PrivacyShield` to mask password boxes before captured frames ever
+        leave the PC. Fails safe (returns `[]`) on any COM error or hidden element.
+        """
+        if not hwnd:
+            return []
+        try:
+            _mod, uia = self._get_uia()
+            root = uia.ElementFromHandle(hwnd)
+            if not root:
+                return []
+            is_pw = uia.CreatePropertyCondition(UIA_IS_PASSWORD_PROPERTY_ID, True)
+            onscreen = uia.CreatePropertyCondition(UIA_IS_OFFSCREEN_PROPERTY_ID, False)
+            cond = uia.CreateAndCondition(is_pw, onscreen)
+            collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond)
+            if not collection:
+                return []
+            mon_r = monitor.left + monitor.width
+            mon_b = monitor.top + monitor.height
+            rects: list[tuple[int, int, int, int]] = []
+            total = min(int(collection.Length), max(1, int(max_elements)))
+            for idx in range(total):
+                try:
+                    el = collection.GetElement(idx)
+                    r = el.CurrentBoundingRectangle
+                    left = max(monitor.left, int(r.left) - 4)
+                    top = max(monitor.top, int(r.top) - 4)
+                    right = min(mon_r, int(r.right) + 4)
+                    bottom = min(mon_b, int(r.bottom) + 4)
+                    if right - left >= 8 and bottom - top >= 8:
+                        rects.append((left, top, right, bottom))
+                except Exception:
+                    continue
+            return rects
+        except Exception:
+            return []

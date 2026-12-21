@@ -83,5 +83,5 @@ Start-Process -FilePath $ElectronExe `
     -RedirectStandardError $NullErr `
     -WindowStyle Hidden
 
-Write-Host "Gemini Live Pill launched (v1.0.2 · gemini-live-1 + gemini-3.5-flash-lite Turbo CU + Persistent Memory + Skydive Input Arbiter)." -ForegroundColor Green
+Write-Host "Gemini Live Pill launched (v1.1.0 · gemini-live-1 + Privacy Shield + Browser Companion + gemini-3.5-flash-lite Turbo CU)." -ForegroundColor Green
 Write-Host "Hotkeys: Ctrl+Shift+Space (Mic) | Ctrl+Shift+L (Panel) | Ctrl+D (Voice/Text) | Esc x2 (Stop Task) | Ctrl+Alt+Bksp (Kill)" -ForegroundColor DarkGray

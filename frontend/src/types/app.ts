@@ -155,6 +155,13 @@ export interface UserPreferences {
   overlay_text_color: string;
   overlay_accent_color: string;
   session_budget_usd: number;
+  privacy_shield_enabled?: boolean;
+  privacy_mask_passwords?: boolean;
+  privacy_mask_incognito?: boolean;
+  privacy_redaction_mode?: 'mask_rects' | 'pause_frame';
+  privacy_blocked_processes?: string[];
+  privacy_blocked_title_keywords?: string[];
+  privacy_blocked_domains?: string[];
 }
 
 export interface MemoryItem {
@@ -193,4 +200,20 @@ export interface UserPreemptState {
   preempted: boolean;
   trigger: 'physical_mouse' | 'physical_keyboard' | null;
   requiresExplicitResume: boolean;
+}
+
+export interface PrivacyShieldStatus {
+  enabled: boolean;
+  redacted_count: number;
+  reasons: string[];
+  frame_paused: boolean;
+  last_checked_ms_ago?: number | null;
+}
+
+export interface BrowserExtStatus {
+  connected: boolean;
+  browser: string | null;
+  tab_count: number;
+  extension_dir: string;
+  pairing_token?: string;
 }

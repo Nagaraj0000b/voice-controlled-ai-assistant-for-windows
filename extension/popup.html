@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Gemini Live Companion</title>
+    <style>
+      body {
+        width: 280px;
+        margin: 0;
+        padding: 12px;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #09090b;
+        color: #f4f4f5;
+      }
+      h1 {
+        font-size: 13px;
+        margin: 0 0 8px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .badge {
+        font-size: 10px;
+        padding: 2px 6px;
+        border-radius: 999px;
+        background: #27272a;
+        color: #a1a1aa;
+      }
+      .badge.ok { background: #052e16; color: #4ade80; }
+      .badge.err { background: #450a0a; color: #f87171; }
+      label { display: block; font-size: 11px; color: #a1a1aa; margin: 8px 0 4px; }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid #3f3f46;
+        background: #18181b;
+        color: #f4f4f5;
+        font-size: 11px;
+        font-family: ui-monospace, monospace;
+      }
+      button {
+        margin-top: 10px;
+        width: 100%;
+        padding: 7px;
+        border: 0;
+        border-radius: 6px;
+        background: #f4f4f5;
+        color: #09090b;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover { background: #e4e4e7; }
+      p { font-size: 10px; color: #71717a; margin: 8px 0 0; line-height: 1.4; }
+    </style>
+  </head>
+  <body>
+    <h1>
+      <span>Gemini Live Companion</span>
+      <span id="status" class="badge">unpaired</span>
+    </h1>
+    <label for="port">Bridge Port</label>
+    <input id="port" type="number" min="1024" max="65535" value="8765" />
+    <label for="token">Pairing Token (from Pill Setup)</label>
+    <input id="token" type="password" placeholder="Paste pairing token…" />
+    <button id="save">Save & Connect</button>
+    <p>Local loopback only (127.0.0.1). Incognito tabs and password inputs are strictly excluded.</p>
+    <script src="popup.js"></script>
+  </body>
+</html>

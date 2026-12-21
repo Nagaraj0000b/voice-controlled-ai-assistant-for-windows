@@ -695,6 +695,45 @@ class SystemPowerArgs(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Instant Real-Browser Companion Extension Tool Schemas (v1.1.0)
+# ---------------------------------------------------------------------------
+
+
+class BrowserTabsArgs(BaseModel):
+    """Arguments for listing, switching, or closing real browser tabs via MV3 companion."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["list", "switch", "close"] = "list"
+    tab_id: int | None = Field(default=None, ge=1)
+    query: str | None = Field(default=None, max_length=200)
+
+
+class BrowserReadPageArgs(BaseModel):
+    """Arguments for reading a compact interactive DOM map of a real browser tab."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tab_id: int | None = Field(default=None, ge=1)
+    max_elements: int = Field(default=60, ge=5, le=120)
+
+
+class BrowserActArgs(BaseModel):
+    """Arguments for instant (<100 ms) click, type, or same-tab search in a real browser tab."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["click", "type", "search"]
+    tab_id: int | None = Field(default=None, ge=1)
+    ref: str | None = Field(default=None, max_length=32)
+    target: str | None = Field(default=None, max_length=200)
+    selector: str | None = Field(default=None, max_length=200)
+    text: str | None = Field(default=None, max_length=2000)
+    press_enter: bool = False
+    clear_first: bool = True
+
+
+# ---------------------------------------------------------------------------
 # WebSocket Control Protocol Envelopes
 # ---------------------------------------------------------------------------
 

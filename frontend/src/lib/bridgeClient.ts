@@ -124,9 +124,11 @@ export interface ComputerUseConfirmEvent {
 }
 
 import type {
+  BrowserExtStatus,
   MemoryItem,
   MemoryResetScope,
   MemoryStats,
+  PrivacyShieldStatus,
   ReaToolStatus,
   UserPreferences,
   WorkflowMacro,
@@ -229,6 +231,7 @@ export interface BridgeListeners {
   onUserResumed?: (reason: string) => void;
   onDoubleEscStop?: (runId: string | null) => void;
   onPreferencesUpdated?: (prefs: UserPreferences) => void;
+  onBrowserExtStatus?: (status: BrowserExtStatus) => void;
   onError?: (message: string) => void;
 }
 
@@ -437,6 +440,13 @@ export class WindowsBridgeClient {
           this.listeners.onUserResumed?.(String(msg.reason ?? 'resumed'));
         } else if (type === 'double_esc_stop') {
           this.listeners.onDoubleEscStop?.(msg.run_id ? String(msg.run_id) : null);
+        } else if (type === 'browser_ext_status') {
+          this.listeners.onBrowserExtStatus?.({
+            connected: Boolean(msg.connected),
+            browser: typeof msg.browser === 'string' ? msg.browser : null,
+            tab_count: Number(msg.tab_count ?? 0),
+            extension_dir: String(msg.extension_dir ?? ''),
+          });
         } else if (type === 'preferences_updated' && msg.preferences) {
           this.listeners.onPreferencesUpdated?.(msg.preferences as UserPreferences);
         } else if (type === 'error') {
@@ -708,6 +718,26 @@ export class WindowsBridgeClient {
     const res = await fetch(`${BRIDGE_HTTP_URL}/api/diagnostics/rea`);
     if (!res.ok) return null;
     return (await res.json()) as { tools: ReaToolStatus; default_browser: string; memory_stats: MemoryStats };
+  }
+
+  async getPrivacyShield(): Promise<{ config: Record<string, unknown>; status: PrivacyShieldStatus } | null> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/privacy`);
+    if (!res.ok) return null;
+    return (await res.json()) as { config: Record<string, unknown>; status: PrivacyShieldStatus };
+  }
+
+  async getBrowserExtStatus(): Promise<BrowserExtStatus | null> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/browser-ext/status`);
+    if (!res.ok) return null;
+    return (await res.json()) as BrowserExtStatus;
+  }
+
+  async rotateBrowserExtToken(): Promise<BrowserExtStatus> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/browser-ext/rotate-token`, { method: 'POST' });
+    if (!res.ok) {
+      throw new Error(`Token rotation failed (${res.status}).`);
+    }
+    return (await res.json()) as BrowserExtStatus;
   }
 
   async listWorkflows(): Promise<WorkflowMacro[]> {

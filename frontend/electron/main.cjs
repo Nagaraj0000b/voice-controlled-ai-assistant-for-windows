@@ -31,7 +31,19 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
-const REQUIRED_BRIDGE_VERSION = '1.0.0';
+const MIN_BRIDGE_MAJOR = 1;
+const MIN_BRIDGE_MINOR = 0;
+
+/**
+ * Return true when the running backend bridge reports a compatible 1.x version
+ * (`>= 1.0.0`), preventing false 15s startup stalls on patch/minor releases.
+ */
+function isCompatibleBridgeVersion(version) {
+  if (typeof version !== 'string') return false;
+  const parts = version.trim().split('.').map((p) => Number.parseInt(p, 10));
+  if (parts.length < 2 || parts.some((n) => Number.isNaN(n))) return false;
+  return parts[0] === MIN_BRIDGE_MAJOR && parts[1] >= MIN_BRIDGE_MINOR;
+}
 const LAUNCH_CAPABILITY = crypto.randomBytes(32).toString('base64url');
 let bridgePort = 8765;
 let bridgeUrl = `http://127.0.0.1:${bridgePort}`;
@@ -167,7 +179,7 @@ function isPortFree(port) {
 async function resolvePortAndBridge() {
   // Reuse an already-running v0.2.0 bridge on 8765 if present
   const existing = await httpCheckJson(8765, '/api/health');
-  if (existing && existing.version === REQUIRED_BRIDGE_VERSION) {
+  if (existing && isCompatibleBridgeVersion(existing.version)) {
     bridgePort = 8765;
     bridgeUrl = `http://127.0.0.1:${bridgePort}`;
     return true;
@@ -187,7 +199,7 @@ async function waitForBackend(timeoutMs = 15000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const h = await httpCheckJson(bridgePort, '/api/health');
-    if (h && h.version === REQUIRED_BRIDGE_VERSION) return true;
+    if (h && isCompatibleBridgeVersion(h.version)) return true;
     await new Promise((r) => setTimeout(r, 150));
   }
   return false;

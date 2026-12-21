@@ -22,6 +22,7 @@ import {
   ScanSearch,
   Send,
   Settings,
+  ShieldCheck,
   Trash2,
   Volume2,
   VolumeX,
@@ -43,6 +44,7 @@ import type { SafetyMode } from '../lib/toolSchemas';
 import type {
   ActionSpeedPreset,
   BrowserChoice,
+  BrowserExtStatus,
   FeedItem,
   KeepFocusMode,
   LatencyMetrics,
@@ -161,6 +163,9 @@ export interface CommandSheetProps {
   onDeleteMemoryItem: (id: string) => void;
   onResetMemory: (scope: MemoryResetScope) => void;
   onInspectActiveApp: () => void;
+  browserExtStatus: BrowserExtStatus | null;
+  onRefreshBrowserExt: () => void;
+  onRotateBrowserExtToken: () => void;
   onEmergencyStop: () => void;
   onQuit: () => void;
 }
@@ -1268,6 +1273,123 @@ export function CommandSheet(props: CommandSheetProps) {
                     <span>Cards: {props.memoryStats.app_card ?? 0} · Procs: {props.memoryStats.procedure ?? 0}</span>
                   </div>
                 )}
+              </div>
+            </div>
+
+            {/* v1.1.0 Screen Privacy Shield & Real-Browser Companion Extension */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-2.5">
+              <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                <span className="inline-flex items-center gap-1">
+                  <ShieldCheck className="h-3 w-3 text-emerald-400" />
+                  Privacy Shield
+                </span>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 font-normal normal-case tracking-normal text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={props.preferences.privacy_shield_enabled !== false}
+                    onChange={(e) => props.onUpdatePreferences({ privacy_shield_enabled: e.target.checked })}
+                    className="h-3 w-3 accent-emerald-400"
+                  />
+                  On
+                </label>
+              </div>
+              <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/70 p-2 text-[10px]">
+                <label className="flex cursor-pointer items-center justify-between text-zinc-300">
+                  <span>Mask password boxes (UIA IsPassword)</span>
+                  <input
+                    type="checkbox"
+                    checked={props.preferences.privacy_mask_passwords !== false}
+                    onChange={(e) => props.onUpdatePreferences({ privacy_mask_passwords: e.target.checked })}
+                    className="h-3 w-3 accent-emerald-400"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between text-zinc-300">
+                  <span>Mask Incognito / InPrivate windows</span>
+                  <input
+                    type="checkbox"
+                    checked={props.preferences.privacy_mask_incognito !== false}
+                    onChange={(e) => props.onUpdatePreferences({ privacy_mask_incognito: e.target.checked })}
+                    className="h-3 w-3 accent-emerald-400"
+                  />
+                </label>
+                <div className="flex items-center justify-between text-zinc-400">
+                  <span>Redaction mode</span>
+                  <div className="flex gap-1 rounded bg-white/[0.05] p-0.5">
+                    {(['mask_rects', 'pause_frame'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => props.onUpdatePreferences({ privacy_redaction_mode: m })}
+                        className={`rounded px-1.5 py-0.5 text-[9px] ${
+                          (props.preferences.privacy_redaction_mode ?? 'mask_rects') === m
+                            ? 'bg-emerald-400/20 text-emerald-300'
+                            : 'text-zinc-500'
+                        }`}
+                      >
+                        {m === 'mask_rects' ? 'Mask Rects' : 'Blank Frame'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/70 p-2 text-[10px]">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1 font-medium uppercase tracking-wider text-zinc-400">
+                    <Globe className="h-3 w-3 text-cyan-400" />
+                    Browser Companion (MV3)
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[9px] ${
+                      props.browserExtStatus?.connected
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-white/[0.06] text-zinc-400'
+                    }`}
+                  >
+                    {props.browserExtStatus?.connected
+                      ? `Connected · ${props.browserExtStatus.browser ?? 'browser'} · ${props.browserExtStatus.tab_count} tabs`
+                      : 'Disconnected'}
+                  </span>
+                </div>
+                {props.browserExtStatus?.pairing_token && (
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="password"
+                      readOnly
+                      value={props.browserExtStatus.pairing_token}
+                      aria-label="Browser extension pairing token"
+                      className="flex-1 rounded border border-white/10 bg-zinc-950 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(props.browserExtStatus?.pairing_token ?? '')}
+                      className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-white/10"
+                    >
+                      Copy Token
+                    </button>
+                    <button
+                      type="button"
+                      onClick={props.onRotateBrowserExtToken}
+                      className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-zinc-400 hover:text-white"
+                      title="Rotate pairing token"
+                    >
+                      Rotate
+                    </button>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-1 text-[9px] text-zinc-500">
+                  <span className="truncate" title={props.browserExtStatus?.extension_dir}>
+                    Load unpacked: {props.browserExtStatus?.extension_dir || 'extension/'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={props.onRefreshBrowserExt}
+                    className="shrink-0 rounded p-0.5 text-zinc-400 hover:text-white"
+                    title="Refresh extension status"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
             </div>
 
