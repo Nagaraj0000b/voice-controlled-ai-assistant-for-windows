@@ -37,6 +37,17 @@ def test_bridge_authorizer_host_origin_capability_and_no_query_secret() -> None:
     assert ok_good is True
 
 
+def test_bridge_authorizer_fails_closed_when_env_unset(monkeypatch) -> None:
+    """Standalone backend without PILL_BRIDGE_CAPABILITY must fail closed."""
+    monkeypatch.delenv("PILL_BRIDGE_CAPABILITY", raising=False)
+    auth = BridgeAuthorizer(bound_port=8765)
+    assert auth.capability_required is True
+    assert auth.check_capability(None) is False
+    assert auth.check_capability("") is False
+    assert auth.check_capability("wrong_secret") is False
+    assert auth.authorize_ws(host="127.0.0.1:8765", origin=None, capability=None)[0] is False
+
+
 def test_dpapi_credential_vault_roundtrip_and_forget(tmp_path: Path) -> None:
     if os.name == "nt":
         ct = dpapi_protect(b"AIzaSyTestDpapiSecret123456")

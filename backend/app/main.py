@@ -150,7 +150,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.3.1"
+BRIDGE_VERSION = "1.3.2"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -973,7 +973,7 @@ class BridgeRuntime:
         raw_args = req.args
         image_b64: str | None = None
 
-        # Pre-execution Phase 1 policy check BEFORE ANY effect!
+        # Pre-execution Phase 1 unified EffectBroker check (block > confirm > allow, fail-closed)!
         active_hwnd = self.controller._get_active_hwnd()
         active_proc = ""
         if active_hwnd and name in ("keyboard_type", "keyboard_hotkey"):
@@ -982,15 +982,73 @@ class BridgeRuntime:
             ctypes.windll.user32.GetWindowThreadProcessId(active_hwnd, ctypes.byref(pid_v))
             active_proc = self.controller._get_process_name(int(pid_v.value))
 
-        pol = evaluate_policy(name, raw_args, safety_mode=req.safety_mode, active_process=active_proc)
-        if pol.action == "block":
+        def _direct_on_confirm(explanation: str, action: str, args: dict[str, Any]) -> bool:
+            if not websocket or not self.loop or self.loop.is_closed():
+                return False
+            run_ref = req.request_id
+            rev_ref = 1
+            act_digest = compute_digest({"action": action, "args": args})
+            conf = self.run_manager.create_confirmation(
+                owner_id=owner_id,
+                run_id=run_ref,
+                revision=rev_ref,
+                action_digest=act_digest,
+                ttl_seconds=45.0,
+            )
+            asyncio.run_coroutine_threadsafe(
+                websocket.send_json(
+                    {
+                        "v": 2,
+                        "type": "computer_use_confirm",
+                        "request_id": req.request_id,
+                        "run_id": run_ref,
+                        "revision": rev_ref,
+                        "confirm_id": conf.confirm_id,
+                        "action_id": act_digest[:12],
+                        "action": action,
+                        "target": action[:100],
+                        "effect_preview": explanation,
+                        "explanation": explanation,
+                        "expires_in_ms": 45000,
+                        "args": args,
+                    }
+                ),
+                self.loop,
+            )
+            approved, _ = self.run_manager.wait_for_confirmation(conf, None)
+            asyncio.run_coroutine_threadsafe(
+                websocket.send_json(
+                    {
+                        "v": 2,
+                        "type": "computer_use_confirm_done",
+                        "confirm_id": conf.confirm_id,
+                        "approved": approved,
+                    }
+                ),
+                self.loop,
+            )
+            return approved
+
+        decision = authorize_effect(
+            tool_name=name,
+            args=raw_args,
+            safety_mode=req.safety_mode,
+            active_process=active_proc,
+            on_confirm=_direct_on_confirm if websocket else None,
+        )
+        if not decision.allowed:
             return ToolExecutionResult(
                 request_id=req.request_id,
                 tool_name=name,
                 ok=False,
                 execution_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                data={"blocked": True, "reason_code": pol.reason_code},
-                error=pol.explanation,
+                data={
+                    "blocked": decision.status in ("blocked", "surface_violation"),
+                    "denied": decision.status == "denied",
+                    "status": decision.status,
+                    "reason_code": decision.reason_code,
+                },
+                error=decision.explanation,
             )
 
         # Acquire exclusive desktop mutation lease for mutating direct tools
@@ -1763,13 +1821,19 @@ def _require_http_auth(request: Request) -> None:
 async def health(request: Request) -> dict[str, Any]:
     if not runtime.authorizer.check_host(request.headers.get("host")):
         raise HTTPException(status_code=403, detail="Disallowed Host header.")
-    monitors = await asyncio.to_thread(runtime.screen.list_monitors)
-    vol, muted = await asyncio.to_thread(runtime.controller._get_audio_state)
-    return {
+    base_payload: dict[str, Any] = {
         "status": "ok",
         "service": "gemini-live-windows-bridge",
         "version": BRIDGE_VERSION,
         "protocol_version": 2,
+    }
+    # Unauthenticated callers receive minimal liveness metadata only.
+    if not runtime.authorizer.check_capability(request.headers.get("x-pill-capability")):
+        return base_payload
+    monitors = await asyncio.to_thread(runtime.screen.list_monitors)
+    vol, muted = await asyncio.to_thread(runtime.controller._get_audio_state)
+    return {
+        **base_payload,
         "monitors": [m.model_dump() for m in monitors],
         "volume_percent": vol,
         "is_muted": muted,

@@ -101,7 +101,9 @@ def test_privacy_domain_blocking_and_rest_round_trip() -> None:
     svc = ScreenCaptureService(privacy_shield=shield)
     assert svc._privacy_shield is shield
 
-    with TestClient(app) as client:
+    import os
+    auth_headers = {"X-Pill-Capability": os.environ["PILL_BRIDGE_CAPABILITY"]}
+    with TestClient(app, headers=auth_headers) as client:
         orig_prefs = runtime.memory.get_preferences().model_dump()
         try:
             r_get = client.get("/api/privacy")

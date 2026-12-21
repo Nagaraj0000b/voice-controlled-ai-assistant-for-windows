@@ -192,11 +192,20 @@ def test_browser_task_defaults_independent_and_v100_rest_routes() -> None:
     ctrl = Win32Controller()
     assert ctrl.detect_default_browser() in ("chrome", "edge", "brave", "firefox", "default")
 
-    with TestClient(app) as client:
+    import os
+    auth_headers = {"X-Pill-Capability": os.environ["PILL_BRIDGE_CAPABILITY"]}
+    with TestClient(app) as unauth_client:
+        h_min = unauth_client.get("/api/health")
+        assert h_min.status_code == 200
+        h_min_json = h_min.json()
+        assert set(h_min_json.keys()) == {"status", "service", "version", "protocol_version"}
+        assert h_min_json["version"] == BRIDGE_VERSION == "1.3.2"
+
+    with TestClient(app, headers=auth_headers) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
         h_json = h.json()
-        assert h_json["version"] == BRIDGE_VERSION == "1.3.1"
+        assert h_json["version"] == BRIDGE_VERSION == "1.3.2"
         assert "preferences" in h_json
         assert "memory_stats" in h_json
         assert "rea_tools" in h_json

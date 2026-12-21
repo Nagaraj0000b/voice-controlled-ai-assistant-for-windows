@@ -35,7 +35,9 @@ def test_browser_ext_token_auth_and_privacy_blocking(tmp_path) -> None:
 
 def test_browser_ext_ws_rejects_bad_token_and_completes_rpc_round_trip() -> None:
     """`/ws/browser-ext` rejects bad tokens (4401) and executes authenticated tab/DOM RPCs."""
-    with TestClient(app) as client:
+    import os
+    auth_headers = {"X-Pill-Capability": os.environ["PILL_BRIDGE_CAPABILITY"]}
+    with TestClient(app, headers=auth_headers) as client:
         # 1. Invalid token must be rejected cleanly
         with client.websocket_connect("/ws/browser-ext") as bad_ws:
             bad_ws.send_json({"type": "hello", "token": "bad-token-value-1234567890", "browser": "chrome"})
