@@ -5,6 +5,7 @@ description: Core repository rules for Gemini Live Windows Pill — mandatory Gi
 # Gemini Live Windows Pill — Core Project Rules
 
 ## 1. Mandatory Git Version Control & Semantic Tagging (NON-NEGOTIABLE)
+- **Branch Lifecycle Rule:** Always create a new branch for every task, complete and verify all work there, merge into `main`, then delete the merged branch (`git branch -d <branch>`). Never commit directly on `main`.
 - **Never stop using Git version control.** Every verified fix, feature, or milestone MUST be committed cleanly on Git with semantic versioning.
 - **Before every commit:**
   1. Run `git status -s` and verify zero secrets (`AIzaSy`, tokens, `.dpapi`, `.env`), logs (`*.jsonl`), databases (`*.sqlite3*`), `dist/`, `node_modules/`, or `.venv/` are staged.
