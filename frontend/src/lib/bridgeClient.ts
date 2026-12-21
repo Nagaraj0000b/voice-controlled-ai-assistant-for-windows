@@ -125,9 +125,11 @@ export interface ComputerUseConfirmEvent {
 
 import type {
   BrowserExtStatus,
+  ErrorLesson,
   MemoryItem,
   MemoryResetScope,
   MemoryStats,
+  Playbook,
   PrivacyShieldStatus,
   ReaToolStatus,
   Routine,
@@ -135,6 +137,7 @@ import type {
   UserPreferences,
   WorkflowMacro,
 } from '../types/app';
+import type { VoiceApprovalClassifyResult } from './voiceApproval';
 import type { CursorPhase, SurfaceIsolation, SurfaceKind } from './cursorStore';
 
 export interface SurfaceBoundEvent {
@@ -740,6 +743,95 @@ export class WindowsBridgeClient {
       throw new Error(`Token rotation failed (${res.status}).`);
     }
     return (await res.json()) as BrowserExtStatus;
+  }
+
+  async classifyVoiceApproval(input: {
+    audioBase64: string;
+    mimeType?: 'audio/wav' | 'audio/pcm;rate=16000';
+    actionSummary: string;
+    languageHint?: string;
+    credentialId?: string | null;
+    apiKey?: string;
+  }): Promise<VoiceApprovalClassifyResult> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (input.credentialId) {
+      headers['X-Credential-Id'] = input.credentialId;
+    } else if (input.apiKey?.trim()) {
+      headers['X-Gemini-Api-Key'] = input.apiKey.trim();
+    }
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/voice-approval/classify`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        audio_base64: input.audioBase64,
+        mime_type: input.mimeType ?? 'audio/wav',
+        action_summary: input.actionSummary.slice(0, 300),
+        ...(input.languageHint ? { language_hint: input.languageHint } : {}),
+      }),
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
+    }
+    return (await res.json()) as VoiceApprovalClassifyResult;
+  }
+
+  async getMemoryBrief(opts?: { q?: string; appProcess?: string; domain?: string; maxChars?: number }): Promise<{ brief: string; stats: MemoryStats }> {
+    const params = new URLSearchParams();
+    if (opts?.q) params.set('q', opts.q);
+    if (opts?.appProcess) params.set('app_process', opts.appProcess);
+    if (opts?.domain) params.set('domain', opts.domain);
+    if (opts?.maxChars) params.set('max_chars', String(opts.maxChars));
+    const qs = params.toString();
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/memory/brief${qs ? `?${qs}` : ''}`);
+    if (!res.ok) return { brief: '', stats: { total: 0 } };
+    const body = (await res.json()) as { brief?: string; stats?: MemoryStats };
+    return { brief: body.brief ?? '', stats: body.stats ?? { total: 0 } };
+  }
+
+  async listErrorLessons(limit = 50): Promise<ErrorLesson[]> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/lessons?limit=${encodeURIComponent(String(limit))}`);
+    if (!res.ok) return [];
+    const body = (await res.json()) as { lessons?: ErrorLesson[] };
+    return Array.isArray(body.lessons) ? body.lessons : [];
+  }
+
+  async deleteErrorLesson(id: string): Promise<void> {
+    await fetch(`${BRIDGE_HTTP_URL}/api/lessons/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async listPlaybooks(limit = 50): Promise<Playbook[]> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/playbooks?limit=${encodeURIComponent(String(limit))}`);
+    if (!res.ok) return [];
+    const body = (await res.json()) as { playbooks?: Playbook[] };
+    return Array.isArray(body.playbooks) ? body.playbooks : [];
+  }
+
+  async runPlaybook(id: string): Promise<{ ok: boolean; summary: string; elapsed_ms?: number }> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/playbooks/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
+    }
+    return (await res.json()) as { ok: boolean; summary: string; elapsed_ms?: number };
+  }
+
+  async promotePlaybook(id: string): Promise<Routine> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/playbooks/${encodeURIComponent(id)}/promote`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
+    }
+    const body = (await res.json()) as { routine: Routine };
+    return body.routine;
+  }
+
+  async deletePlaybook(id: string): Promise<void> {
+    await fetch(`${BRIDGE_HTTP_URL}/api/playbooks/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
   async listRoutines(): Promise<Routine[]> {

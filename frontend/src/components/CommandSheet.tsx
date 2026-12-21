@@ -45,12 +45,14 @@ import type {
   ActionSpeedPreset,
   BrowserChoice,
   BrowserExtStatus,
+  ErrorLesson,
   FeedItem,
   KeepFocusMode,
   LatencyMetrics,
   MemoryItem,
   MemoryResetScope,
   MemoryStats,
+  Playbook,
   ReaToolStatus,
   Routine,
   RoutineStep,
@@ -165,6 +167,12 @@ export interface CommandSheetProps {
   onDeleteMemoryItem: (id: string) => void;
   onResetMemory: (scope: MemoryResetScope) => void;
   onInspectActiveApp: () => void;
+  errorLessons: ErrorLesson[];
+  playbooks: Playbook[];
+  onDeleteLesson: (id: string) => void;
+  onRunPlaybook: (id: string) => void;
+  onPromotePlaybook: (id: string) => void;
+  onDeletePlaybook: (id: string) => void;
   browserExtStatus: BrowserExtStatus | null;
   onRefreshBrowserExt: () => void;
   onRotateBrowserExtToken: () => void;
@@ -1282,7 +1290,133 @@ export function CommandSheet(props: CommandSheetProps) {
                       REA Engine: {props.reaTools.builtin_inspector_ready ? 'Built-in Ready' : 'Off'}
                       {props.reaTools.rea_cli_available ? ' · rea CLI' : ''}
                     </span>
-                    <span>Cards: {props.memoryStats.app_card ?? 0} · Procs: {props.memoryStats.procedure ?? 0}</span>
+                    <span>
+                      Cards: {props.memoryStats.app_card ?? 0} · Procs: {props.memoryStats.playbook ?? props.memoryStats.procedure ?? 0} · Lessons: {props.memoryStats.error_lesson ?? 0}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* v1.3.0 Errors Avoided (Error Lessons) */}
+              <div className="space-y-1.5 rounded-lg border border-amber-500/20 bg-amber-950/10 p-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-medium uppercase tracking-wider text-amber-300">
+                    Errors Avoided ({props.errorLessons.length})
+                  </span>
+                </div>
+                {props.errorLessons.length === 0 ? (
+                  <div className="py-1 text-center text-[9px] text-zinc-500">
+                    No recurring error lessons yet. Failures &amp; fixes auto-record here.
+                  </div>
+                ) : (
+                  <div className="max-h-24 space-y-1 overflow-y-auto">
+                    {props.errorLessons.slice(0, 10).map((les) => (
+                      <div
+                        key={les.id}
+                        className="flex items-start justify-between gap-1.5 rounded border border-white/[0.06] bg-zinc-950/70 px-2 py-1"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1">
+                            <span
+                              className={`rounded px-1 font-mono text-[8px] uppercase ${
+                                les.severity === 'high'
+                                  ? 'bg-red-500/20 text-red-300'
+                                  : les.severity === 'medium'
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-zinc-700/50 text-zinc-300'
+                              }`}
+                            >
+                              {les.severity} ×{les.occurrence_count}
+                            </span>
+                            <span className="truncate text-[9px] font-medium text-zinc-200" title={les.avoid_rule}>
+                              {les.avoid_rule}
+                            </span>
+                          </div>
+                          {les.resolution && (
+                            <p className="truncate text-[9px] text-emerald-400/90" title={les.resolution}>
+                              Fix: {les.resolution}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => props.onDeleteLesson(les.id)}
+                          className="shrink-0 rounded p-0.5 text-zinc-500 hover:text-red-400"
+                          title="Delete error lesson"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* v1.3.0 Verified Processes (Playbooks) */}
+              <div className="space-y-1.5 rounded-lg border border-cyan-500/20 bg-cyan-950/10 p-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-medium uppercase tracking-wider text-cyan-300">
+                    Verified Processes ({props.playbooks.length})
+                  </span>
+                </div>
+                {props.playbooks.length === 0 ? (
+                  <div className="py-1 text-center text-[9px] text-zinc-500">
+                    Verified runs auto-compile here. Say &ldquo;save that process&rdquo; anytime.
+                  </div>
+                ) : (
+                  <div className="max-h-28 space-y-1 overflow-y-auto">
+                    {props.playbooks.slice(0, 10).map((pb) => (
+                      <div
+                        key={pb.id}
+                        className="flex items-center justify-between gap-1.5 rounded border border-white/[0.06] bg-zinc-950/70 px-2 py-1"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1">
+                            <span
+                              className={`rounded px-1 font-mono text-[8px] uppercase ${
+                                pb.deterministic_ready
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-cyan-500/20 text-cyan-300'
+                              }`}
+                            >
+                              {pb.deterministic_ready ? 'replay' : 'guide'} · {pb.success_count}✓
+                            </span>
+                            <span className="truncate text-[10px] font-medium text-zinc-200" title={pb.name}>
+                              {pb.name}
+                            </span>
+                          </div>
+                          <p className="truncate text-[9px] text-zinc-500">
+                            {pb.steps.length} step(s) · {Math.round(pb.confidence * 100)}% conf{pb.app_process ? ` · ${pb.app_process}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => props.onRunPlaybook(pb.id)}
+                            className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-medium text-cyan-200 hover:bg-cyan-500/35"
+                            title="Run verified process"
+                          >
+                            Run
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => props.onPromotePlaybook(pb.id)}
+                            className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-white/10"
+                            title="Promote to One-Voice Routine"
+                          >
+                            Routine
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => props.onDeletePlaybook(pb.id)}
+                            className="rounded p-0.5 text-zinc-500 hover:text-red-400"
+                            title="Delete playbook"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

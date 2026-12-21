@@ -403,6 +403,10 @@ class ActionRecord:
     detail: str = ""
     evidence: str | None = None
     duration_ms: float = 0.0
+    args_summary: dict[str, Any] = field(default_factory=dict)
+    target_name: str | None = None
+    app_process: str = ""
+    window_title: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -416,6 +420,10 @@ class ActionRecord:
             "detail": scrub_sensitive_text(self.detail, max_len=180),
             "evidence": self.evidence,
             "duration_ms": round(self.duration_ms, 2),
+            **({"target_name": scrub_sensitive_text(self.target_name, max_len=120)} if self.target_name else {}),
+            **({"app_process": self.app_process} if self.app_process else {}),
+            **({"window_title": scrub_sensitive_text(self.window_title, max_len=120)} if self.window_title else {}),
+            **({"args_summary": self.args_summary} if self.args_summary else {}),
         }
 
 

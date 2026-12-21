@@ -177,7 +177,7 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
 
   routine_manage: z
     .object({
-      action: z.enum(['list', 'run', 'save', 'delete']),
+      action: z.enum(['list', 'run', 'save', 'delete', 'save_last_process']),
       name: z.string().max(120).optional(),
       id: z.string().max(64).optional(),
       trigger_phrases: z.array(z.string().max(80)).max(12).optional(),
@@ -553,9 +553,37 @@ export function validateToolArgs(
   return { ok: true, data: parsed.data as Record<string, unknown> };
 }
 
+const SHELL_EXECUTABLES = new Set([
+  'cmd', 'cmd.exe', 'command prompt', 'powershell', 'powershell.exe',
+  'windows powershell', 'pwsh', 'pwsh.exe', 'wscript', 'wscript.exe',
+  'cscript', 'cscript.exe', 'mshta', 'mshta.exe', 'regedit', 'regedit.exe', 'registry editor',
+]);
+
+const EXECUTABLE_EXTENSIONS = new Set([
+  '.exe', '.bat', '.cmd', '.ps1', '.vbs', '.js', '.jse', '.msi', '.msp', '.scr', '.com', '.pif', '.hta', '.reg',
+]);
+
 export function classifyToolRisk(toolName: string, args: Record<string, unknown>): RiskLevel {
   if (toolName === 'close_window' || toolName === 'system_power' || toolName === 'run_command') {
     return 'destructive';
+  }
+  if (toolName === 'launch_app' && typeof args.target === 'string') {
+    const t = args.target.trim().toLowerCase();
+    const base = t.split(/[\\/]/).pop() ?? t;
+    const dotIdx = base.lastIndexOf('.');
+    const ext = dotIdx >= 0 ? base.slice(dotIdx) : '';
+    const hasArgs = Array.isArray(args.args) && args.args.length > 0;
+    if (SHELL_EXECUTABLES.has(t) || SHELL_EXECUTABLES.has(base) || (EXECUTABLE_EXTENSIONS.has(ext) && hasArgs)) {
+      return 'destructive';
+    }
+  }
+  if (toolName === 'file_action' && args.action === 'open_file' && typeof args.path_or_alias === 'string') {
+    const p = args.path_or_alias.trim().toLowerCase();
+    const dotIdx = p.lastIndexOf('.');
+    const ext = dotIdx >= 0 ? p.slice(dotIdx) : '';
+    if (EXECUTABLE_EXTENSIONS.has(ext)) {
+      return 'destructive';
+    }
   }
   if (toolName === 'keyboard_hotkey' && Array.isArray(args.keys)) {
     const keySet = new Set(args.keys.map((k) => String(k).trim().toLowerCase()));
@@ -782,11 +810,11 @@ const BASE_TOOL_DECLARATIONS = [
   {
     name: 'routine_manage',
     description:
-      'Run, save, list, or delete Deterministic One-Voice Routines — local multi-step workflows (launch_app, open_url, web_search, focus_window, browser_switch_tab, browser_act, click_ui_element, keyboard_hotkey, keyboard_type, wait) that execute in <1s with zero vision latency.',
+      'Run, save, list, delete Deterministic One-Voice Routines, or save the exact recent verified steps from this session using action="save_last_process" (name="..."). Runs locally in <1s with zero vision latency.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        action: { type: 'STRING', enum: ['list', 'run', 'save', 'delete'] },
+        action: { type: 'STRING', enum: ['list', 'run', 'save', 'delete', 'save_last_process'] },
         name: { type: 'STRING', description: 'Routine name or spoken trigger phrase (e.g. "morning setup").' },
         id: { type: 'STRING', description: 'Optional routine ID.' },
         trigger_phrases: { type: 'ARRAY', items: { type: 'STRING' } },
@@ -1327,9 +1355,10 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     '   - Drawing in Paint or an active canvas -> draw_in_canvas(subject="...").',
     '   - Multi-step GUI workflows across any app -> computer_use(goal="...").',
     '   - User preferences, recurring facts, or "remember this" -> memory_manage (never store passwords, API keys, or card numbers).',
-    '   - Repeatable multi-step routines ("run my morning setup", "save this as a routine") -> routine_manage (runs locally in <1s).',
-    '5. For on-screen annotations, use draw_on_screen (action="text_box" with auto_fit=true for large readable callouts; set_overlay_theme to customize colors).',
-    '6. Keep spoken replies concise (1-2 short sentences). If the user corrects a misheard word, execute the corrected action cleanly.',
+    '   - Repeatable multi-step routines ("run my morning setup", "save this as a routine", "remember how you just did that") -> routine_manage (use action="save_last_process" to capture verified steps; runs locally in <1s).',
+    '5. VOICE APPROVAL & LEARNED MEMORY: High-stakes confirmations are voice-first (the Pill listens directly for "Approve" or "Deny" without requiring clicks). Always obey [AVOID — LEARNED ERRORS] and reuse [VERIFIED PROCESS / PLAYBOOK] entries in <memory>, and follow any `learned_hint` returned on a tool error.',
+    '6. For on-screen annotations, use draw_on_screen (action="text_box" with auto_fit=true for large readable callouts; set_overlay_theme to customize colors).',
+    '7. Keep spoken replies concise (1-2 short sentences). If the user corrects a misheard word, execute the corrected action cleanly.',
   ];
 
   const custom = (opts.customInstructions ?? '').trim();

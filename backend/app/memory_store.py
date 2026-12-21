@@ -256,6 +256,102 @@ class RoutineUpsertRequest(BaseModel):
     icon: Literal["paint", "browser", "scan", "layout", "settings", "zap"] = "zap"
 
 
+ErrorSeverity = Literal["low", "medium", "high"]
+ErrorLessonStatus = Literal["active", "resolved"]
+
+
+class ErrorLesson(BaseModel):
+    """Deduplicated, escalating lesson learned from repeatable tool or GUI errors."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    signature: str
+    app_process: str = ""
+    domain: str = ""
+    tool_name: str = ""
+    error_pattern: str
+    avoid_rule: str
+    resolution: str = ""
+    occurrence_count: int = 1
+    prevented_count: int = 0
+    severity: ErrorSeverity = "low"
+    status: ErrorLessonStatus = "active"
+    created_utc: str
+    updated_utc: str
+    last_seen_utc: str
+
+
+class ErrorLessonUpsertRequest(BaseModel):
+    """Zero-trust payload to record or escalate a deduplicated Error Lesson."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    signature: str | None = Field(default=None, max_length=160)
+    app_process: str = Field(default="", max_length=96)
+    domain: str = Field(default="", max_length=120)
+    tool_name: str = Field(default="", max_length=64)
+    error_pattern: str = Field(min_length=1, max_length=320)
+    avoid_rule: str = Field(min_length=1, max_length=400)
+    resolution: str = Field(default="", max_length=400)
+
+
+class PlaybookStep(BaseModel):
+    """Single verified step inside a learned Playbook (semantic + optional deterministic step)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool_or_action: str = Field(min_length=1, max_length=64)
+    label: str = Field(default="", max_length=160)
+    args: dict[str, Any] = Field(default_factory=dict)
+    target_name: str | None = Field(default=None, max_length=140)
+    expected_evidence: str = Field(default="", max_length=160)
+    deterministic_step: RoutineStep | None = None
+    fallback_goal: str | None = Field(default=None, max_length=400)
+
+
+class Playbook(BaseModel):
+    """Verified, confidence-scored multi-step process compiled from successful runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    canonical_key: str
+    name: str
+    goal_pattern: str
+    trigger_phrases: list[str] = Field(default_factory=list)
+    app_process: str = ""
+    domain: str = ""
+    steps: list[PlaybookStep] = Field(default_factory=list)
+    verification_summary: str = ""
+    deterministic_ready: bool = False
+    success_count: int = 1
+    fail_count: int = 0
+    consecutive_failures: int = 0
+    confidence: float = 0.67
+    auto_compiled: bool = True
+    created_utc: str
+    updated_utc: str
+    last_run_utc: str | None = None
+
+
+class PlaybookUpsertRequest(BaseModel):
+    """Zero-trust payload to save or update a verified Playbook."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    canonical_key: str | None = Field(default=None, max_length=160)
+    name: str = Field(min_length=1, max_length=120)
+    goal_pattern: str = Field(min_length=1, max_length=240)
+    trigger_phrases: list[str] = Field(default_factory=list, max_length=12)
+    app_process: str = Field(default="", max_length=96)
+    domain: str = Field(default="", max_length=120)
+    steps: list[PlaybookStep] = Field(min_length=1, max_length=20)
+    verification_summary: str = Field(default="", max_length=320)
+    deterministic_ready: bool = False
+    auto_compiled: bool = True
+
+
 # ---------------------------------------------------------------------------
 # Thread-Safe SQLite WAL + FTS5 MemoryStore
 # ---------------------------------------------------------------------------
@@ -333,6 +429,73 @@ class MemoryStore:
                     CREATE VIRTUAL TABLE IF NOT EXISTS routines_fts USING fts5(
                         routine_id UNINDEXED,
                         name,
+                        triggers,
+                        tokenize='unicode61'
+                    );
+
+                    CREATE TABLE IF NOT EXISTS error_lessons (
+                        id TEXT PRIMARY KEY,
+                        signature TEXT NOT NULL UNIQUE,
+                        app_process TEXT NOT NULL DEFAULT '',
+                        domain TEXT NOT NULL DEFAULT '',
+                        tool_name TEXT NOT NULL DEFAULT '',
+                        error_pattern TEXT NOT NULL,
+                        avoid_rule TEXT NOT NULL,
+                        resolution TEXT NOT NULL DEFAULT '',
+                        occurrence_count INTEGER NOT NULL DEFAULT 1,
+                        prevented_count INTEGER NOT NULL DEFAULT 0,
+                        severity TEXT NOT NULL DEFAULT 'low' CHECK (severity IN ('low', 'medium', 'high')),
+                        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'resolved')),
+                        created_utc TEXT NOT NULL,
+                        updated_utc TEXT NOT NULL,
+                        last_seen_utc TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_error_lessons_proc ON error_lessons(app_process);
+                    CREATE INDEX IF NOT EXISTS idx_error_lessons_domain ON error_lessons(domain);
+                    CREATE INDEX IF NOT EXISTS idx_error_lessons_tool ON error_lessons(tool_name);
+
+                    CREATE VIRTUAL TABLE IF NOT EXISTS error_lessons_fts USING fts5(
+                        lesson_id UNINDEXED,
+                        app_process,
+                        domain,
+                        tool_name,
+                        error_pattern,
+                        avoid_rule,
+                        resolution,
+                        tokenize='unicode61'
+                    );
+
+                    CREATE TABLE IF NOT EXISTS playbooks (
+                        id TEXT PRIMARY KEY,
+                        canonical_key TEXT NOT NULL UNIQUE,
+                        name TEXT NOT NULL,
+                        goal_pattern TEXT NOT NULL,
+                        trigger_phrases_json TEXT NOT NULL DEFAULT '[]',
+                        app_process TEXT NOT NULL DEFAULT '',
+                        domain TEXT NOT NULL DEFAULT '',
+                        steps_json TEXT NOT NULL DEFAULT '[]',
+                        verification_summary TEXT NOT NULL DEFAULT '',
+                        deterministic_ready INTEGER NOT NULL DEFAULT 0,
+                        success_count INTEGER NOT NULL DEFAULT 1,
+                        fail_count INTEGER NOT NULL DEFAULT 0,
+                        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                        confidence REAL NOT NULL DEFAULT 0.67,
+                        auto_compiled INTEGER NOT NULL DEFAULT 1,
+                        created_utc TEXT NOT NULL,
+                        updated_utc TEXT NOT NULL,
+                        last_run_utc TEXT
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_playbooks_proc ON playbooks(app_process);
+                    CREATE INDEX IF NOT EXISTS idx_playbooks_domain ON playbooks(domain);
+
+                    CREATE VIRTUAL TABLE IF NOT EXISTS playbooks_fts USING fts5(
+                        playbook_id UNINDEXED,
+                        app_process,
+                        domain,
+                        name,
+                        goal_pattern,
                         triggers,
                         tokenize='unicode61'
                     );
@@ -672,7 +835,11 @@ class MemoryStore:
                     if cats is None:
                         cur = conn.execute("DELETE FROM memory_items")
                         conn.execute("DELETE FROM memory_fts")
-                        deleted = int(cur.rowcount or 0)
+                        cur_el = conn.execute("DELETE FROM error_lessons")
+                        conn.execute("DELETE FROM error_lessons_fts")
+                        cur_pb = conn.execute("DELETE FROM playbooks")
+                        conn.execute("DELETE FROM playbooks_fts")
+                        deleted = int(cur.rowcount or 0) + int(cur_el.rowcount or 0) + int(cur_pb.rowcount or 0)
                     else:
                         placeholders = ",".join("?" for _ in cats)
                         ids = [
@@ -685,6 +852,12 @@ class MemoryStore:
                         for iid in ids:
                             conn.execute("DELETE FROM memory_fts WHERE item_id = ?", (iid,))
                         deleted = int(cur.rowcount or 0)
+                        if scope == "procedures":
+                            cur_el = conn.execute("DELETE FROM error_lessons")
+                            conn.execute("DELETE FROM error_lessons_fts")
+                            cur_pb = conn.execute("DELETE FROM playbooks")
+                            conn.execute("DELETE FROM playbooks_fts")
+                            deleted += int(cur_el.rowcount or 0) + int(cur_pb.rowcount or 0)
                     conn.execute("COMMIT;")
                     return deleted
                 except Exception:
@@ -692,12 +865,19 @@ class MemoryStore:
                     raise
 
     def stats(self) -> dict[str, int]:
-        """Return per-category memory counts for Setup/Memory UI diagnostics."""
+        """Return per-category memory, error lesson, and playbook counts for UI diagnostics."""
         with self._lock:
             with self._connect() as conn:
                 rows = conn.execute("SELECT category, COUNT(*) FROM memory_items GROUP BY category").fetchall()
+                el_count = int(conn.execute("SELECT COUNT(*) FROM error_lessons").fetchone()[0] or 0)
+                pb_count = int(conn.execute("SELECT COUNT(*) FROM playbooks").fetchone()[0] or 0)
         counts = {str(r[0]): int(r[1]) for r in rows}
-        counts["total"] = sum(counts.values())
+        base_total = sum(counts.values())
+        if el_count:
+            counts["error_lesson"] = el_count
+        if pb_count:
+            counts["playbook"] = pb_count
+        counts["total"] = base_total + el_count + pb_count
         return counts
 
     # ------------------------------------------------------------------
@@ -997,3 +1177,891 @@ class MemoryStore:
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise
+
+    # ------------------------------------------------------------------
+    # Experiential Error Lessons (v1.3.0)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_error_lesson(row: tuple[Any, ...]) -> ErrorLesson:
+        return ErrorLesson(
+            id=str(row[0]),
+            signature=str(row[1]),
+            app_process=str(row[2] or ""),
+            domain=str(row[3] or ""),
+            tool_name=str(row[4] or ""),
+            error_pattern=str(row[5]),
+            avoid_rule=str(row[6]),
+            resolution=str(row[7] or ""),
+            occurrence_count=int(row[8] or 1),
+            prevented_count=int(row[9] or 0),
+            severity=row[10],  # type: ignore[arg-type]
+            status=row[11],  # type: ignore[arg-type]
+            created_utc=str(row[12]),
+            updated_utc=str(row[13]),
+            last_seen_utc=str(row[14]),
+        )
+
+    @staticmethod
+    def _compute_severity(occurrence_count: int) -> ErrorSeverity:
+        if occurrence_count >= 3:
+            return "high"
+        if occurrence_count == 2:
+            return "medium"
+        return "low"
+
+    @staticmethod
+    def _make_lesson_signature(tool_name: str, app_process: str, domain: str, error_pattern: str, explicit: str | None) -> str:
+        if explicit and explicit.strip():
+            return re.sub(r"[^a-z0-9._:-]+", "_", explicit.strip().lower())[:160]
+        scope = re.sub(r"[^a-z0-9._-]+", "", (domain or app_process or "global").strip().lower())[:40]
+        tool = re.sub(r"[^a-z0-9._-]+", "", (tool_name or "general").strip().lower())[:32]
+        slug = re.sub(r"[^a-z0-9]+", "_", (error_pattern or "error").strip().lower()).strip("_")[:64] or "error"
+        return f"{tool}:{scope}:{slug}"[:160]
+
+    def record_error_lesson(
+        self,
+        req: ErrorLessonUpsertRequest,
+    ) -> tuple[ErrorLesson | None, str | None]:
+        """Insert or escalate a deduplicated error lesson, rejecting any secret content.
+
+        Parameters
+        ----------
+        req:
+            Validated error lesson request.
+
+        Returns
+        -------
+        tuple[ErrorLesson | None, str | None]
+            `(ErrorLesson, None)` on success, or `(None, "rejected_secret:<reason>")` if blocked.
+        """
+        blob = f"{req.error_pattern}\n{req.avoid_rule}\n{req.resolution}"
+        secret_hit = detect_secret_reason(blob)
+        if secret_hit:
+            return None, f"rejected_secret:{secret_hit}"
+
+        now = datetime.now(timezone.utc).isoformat()
+        proc = req.app_process.strip().lower()
+        dom = req.domain.strip().lower()
+        tool = req.tool_name.strip().lower()
+        sig = self._make_lesson_signature(tool, proc, dom, req.error_pattern, req.signature)
+
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    existing = conn.execute(
+                        "SELECT id, occurrence_count, resolution, status, created_utc FROM error_lessons WHERE signature = ?",
+                        (sig,),
+                    ).fetchone()
+                    if existing:
+                        lid = str(existing[0])
+                        occ = int(existing[1] or 1) + 1
+                        prev_res = str(existing[2] or "")
+                        new_res = req.resolution.strip() or prev_res
+                        sev = self._compute_severity(occ)
+                        status: ErrorLessonStatus = "resolved" if new_res else "active"
+                        conn.execute(
+                            """
+                            UPDATE error_lessons
+                            SET app_process=?, domain=?, tool_name=?, error_pattern=?, avoid_rule=?,
+                                resolution=?, occurrence_count=?, severity=?, status=?, updated_utc=?, last_seen_utc=?
+                            WHERE id=?
+                            """,
+                            (
+                                proc,
+                                dom,
+                                tool,
+                                req.error_pattern.strip(),
+                                req.avoid_rule.strip(),
+                                new_res,
+                                occ,
+                                sev,
+                                status,
+                                now,
+                                now,
+                                lid,
+                            ),
+                        )
+                        conn.execute("DELETE FROM error_lessons_fts WHERE lesson_id = ?", (lid,))
+                    else:
+                        lid = f"les_{uuid.uuid4().hex[:10]}"
+                        new_res = req.resolution.strip()
+                        sev = self._compute_severity(1)
+                        status = "resolved" if new_res else "active"
+                        conn.execute(
+                            """
+                            INSERT INTO error_lessons
+                            (id, signature, app_process, domain, tool_name, error_pattern, avoid_rule,
+                             resolution, occurrence_count, prevented_count, severity, status, created_utc, updated_utc, last_seen_utc)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                lid,
+                                sig,
+                                proc,
+                                dom,
+                                tool,
+                                req.error_pattern.strip(),
+                                req.avoid_rule.strip(),
+                                new_res,
+                                sev,
+                                status,
+                                now,
+                                now,
+                                now,
+                            ),
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO error_lessons_fts
+                        (lesson_id, app_process, domain, tool_name, error_pattern, avoid_rule, resolution)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (lid, proc, dom, tool, req.error_pattern.strip(), req.avoid_rule.strip(), new_res),
+                    )
+                    row = conn.execute(
+                        """
+                        SELECT id, signature, app_process, domain, tool_name, error_pattern, avoid_rule,
+                               resolution, occurrence_count, prevented_count, severity, status,
+                               created_utc, updated_utc, last_seen_utc
+                        FROM error_lessons WHERE id = ?
+                        """,
+                        (lid,),
+                    ).fetchone()
+                    conn.execute("COMMIT;")
+                    return (self._row_to_error_lesson(row) if row else None), None
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+
+    def resolve_error_lesson(
+        self,
+        signature_or_query: str,
+        *,
+        app_process: str = "",
+        resolution: str = "",
+    ) -> int:
+        """Attach a verified resolution to matching active error lessons."""
+        res_text = resolution.strip()[:400]
+        if not res_text or detect_secret_reason(res_text):
+            return 0
+        needle = (signature_or_query or "").strip().lower()
+        proc = (app_process or "").strip().lower()
+        now = datetime.now(timezone.utc).isoformat()
+        updated = 0
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    if needle:
+                        rows = conn.execute(
+                            """
+                            SELECT id, app_process, domain, tool_name, error_pattern, avoid_rule
+                            FROM error_lessons
+                            WHERE status = 'active' AND (
+                                signature = ? OR id = ? OR lower(tool_name) = ?
+                                OR (lower(error_pattern) LIKE ? AND (? = '' OR app_process = ?))
+                            )
+                            LIMIT 5
+                            """,
+                            (needle, needle, needle, f"%{needle[:48]}%", proc, proc),
+                        ).fetchall()
+                    elif proc:
+                        rows = conn.execute(
+                            """
+                            SELECT id, app_process, domain, tool_name, error_pattern, avoid_rule
+                            FROM error_lessons
+                            WHERE status = 'active' AND app_process = ?
+                            ORDER BY updated_utc DESC
+                            LIMIT 3
+                            """,
+                            (proc,),
+                        ).fetchall()
+                    else:
+                        rows = []
+                    for r in rows:
+                        lid = str(r[0])
+                        conn.execute(
+                            "UPDATE error_lessons SET resolution=?, status='resolved', updated_utc=? WHERE id=?",
+                            (res_text, now, lid),
+                        )
+                        conn.execute("DELETE FROM error_lessons_fts WHERE lesson_id = ?", (lid,))
+                        conn.execute(
+                            """
+                            INSERT INTO error_lessons_fts
+                            (lesson_id, app_process, domain, tool_name, error_pattern, avoid_rule, resolution)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (lid, str(r[1]), str(r[2]), str(r[3]), str(r[4]), str(r[5]), res_text),
+                        )
+                        updated += 1
+                    conn.execute("COMMIT;")
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+        return updated
+
+    def list_error_lessons(
+        self,
+        *,
+        app_process: str | None = None,
+        domain: str | None = None,
+        limit: int = 50,
+    ) -> list[ErrorLesson]:
+        """List stored error lessons ordered by severity, recurrence, and recency."""
+        lim = max(1, min(200, int(limit)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if app_process:
+            clauses.append("app_process = ?")
+            params.append(app_process.strip().lower())
+        if domain:
+            clauses.append("domain = ?")
+            params.append(domain.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(lim)
+        sql = f"""
+            SELECT id, signature, app_process, domain, tool_name, error_pattern, avoid_rule,
+                   resolution, occurrence_count, prevented_count, severity, status,
+                   created_utc, updated_utc, last_seen_utc
+            FROM error_lessons
+            {where}
+            ORDER BY CASE severity WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
+                     occurrence_count DESC, updated_utc DESC
+            LIMIT ?
+        """
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_error_lesson(r) for r in rows]
+
+    def search_error_lessons(
+        self,
+        query: str,
+        *,
+        app_process: str | None = None,
+        domain: str | None = None,
+        tool_name: str | None = None,
+        limit: int = 5,
+    ) -> list[ErrorLesson]:
+        """Search error lessons prioritizing exact process/domain/tool match, severity, and FTS5 relevance."""
+        lim = max(1, min(30, int(limit)))
+        proc = (app_process or "").strip().lower()
+        dom = (domain or "").strip().lower()
+        tool = (tool_name or "").strip().lower()
+        fts_q = _sanitize_fts_query(query)
+        results: list[ErrorLesson] = []
+        seen: set[str] = set()
+
+        with self._lock:
+            with self._connect() as conn:
+                # 1. Exact tool/process/domain scoped lessons
+                if proc or dom or tool:
+                    scope_clauses: list[str] = []
+                    scope_params: list[Any] = []
+                    if tool:
+                        scope_clauses.append("tool_name = ?")
+                        scope_params.append(tool)
+                    if proc:
+                        scope_clauses.append("app_process = ?")
+                        scope_params.append(proc)
+                    if dom:
+                        scope_clauses.append("domain = ?")
+                        scope_params.append(dom)
+                    scope_sql = f"""
+                        SELECT id, signature, app_process, domain, tool_name, error_pattern, avoid_rule,
+                               resolution, occurrence_count, prevented_count, severity, status,
+                               created_utc, updated_utc, last_seen_utc
+                        FROM error_lessons
+                        WHERE {' OR '.join(scope_clauses)}
+                        ORDER BY CASE severity WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
+                                 occurrence_count DESC, last_seen_utc DESC
+                        LIMIT ?
+                    """
+                    scope_params.append(lim)
+                    for r in conn.execute(scope_sql, scope_params).fetchall():
+                        les = self._row_to_error_lesson(r)
+                        if les.id not in seen:
+                            seen.add(les.id)
+                            results.append(les)
+
+                # 2. FTS5 search
+                if fts_q and len(results) < lim:
+                    rows = conn.execute(
+                        """
+                        SELECT l.id, l.signature, l.app_process, l.domain, l.tool_name, l.error_pattern, l.avoid_rule,
+                               l.resolution, l.occurrence_count, l.prevented_count, l.severity, l.status,
+                               l.created_utc, l.updated_utc, l.last_seen_utc
+                        FROM error_lessons_fts f
+                        JOIN error_lessons l ON l.id = f.lesson_id
+                        WHERE error_lessons_fts MATCH ?
+                        ORDER BY bm25(error_lessons_fts) ASC, l.occurrence_count DESC
+                        LIMIT ?
+                        """,
+                        (fts_q, lim * 2),
+                    ).fetchall()
+                    for r in rows:
+                        les = self._row_to_error_lesson(r)
+                        if les.id not in seen:
+                            seen.add(les.id)
+                            results.append(les)
+                        if len(results) >= lim:
+                            break
+        return results[:lim]
+
+    def delete_error_lesson(self, lesson_id_or_sig: str) -> bool:
+        """Delete an error lesson by ID or signature."""
+        needle = (lesson_id_or_sig or "").strip()
+        if not needle:
+            return False
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    row = conn.execute(
+                        "SELECT id FROM error_lessons WHERE id = ? OR signature = ?",
+                        (needle, needle.lower()),
+                    ).fetchone()
+                    if not row:
+                        conn.execute("ROLLBACK;")
+                        return False
+                    lid = str(row[0])
+                    conn.execute("DELETE FROM error_lessons WHERE id = ?", (lid,))
+                    conn.execute("DELETE FROM error_lessons_fts WHERE lesson_id = ?", (lid,))
+                    conn.execute("COMMIT;")
+                    return True
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+
+    # ------------------------------------------------------------------
+    # Verified Playbooks (v1.3.0)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _bayesian_confidence(success_count: int, fail_count: int) -> float:
+        return round((max(0, success_count) + 1.0) / (max(0, success_count) + max(0, fail_count) + 2.0), 3)
+
+    @staticmethod
+    def _row_to_playbook(row: tuple[Any, ...]) -> Playbook:
+        try:
+            triggers = json.loads(row[4]) if row[4] else []
+            if not isinstance(triggers, list):
+                triggers = []
+        except Exception:
+            triggers = []
+        steps: list[PlaybookStep] = []
+        try:
+            raw_steps = json.loads(row[7]) if row[7] else []
+            if isinstance(raw_steps, list):
+                for s in raw_steps:
+                    try:
+                        steps.append(PlaybookStep.model_validate(s))
+                    except Exception:
+                        continue
+        except Exception:
+            steps = []
+        return Playbook(
+            id=str(row[0]),
+            canonical_key=str(row[1]),
+            name=str(row[2]),
+            goal_pattern=str(row[3]),
+            trigger_phrases=[str(t) for t in triggers if str(t).strip()],
+            app_process=str(row[5] or ""),
+            domain=str(row[6] or ""),
+            steps=steps,
+            verification_summary=str(row[8] or ""),
+            deterministic_ready=bool(row[9]),
+            success_count=int(row[10] or 0),
+            fail_count=int(row[11] or 0),
+            consecutive_failures=int(row[12] or 0),
+            confidence=float(row[13] or 0.67),
+            auto_compiled=bool(row[14]),
+            created_utc=str(row[15]),
+            updated_utc=str(row[16]),
+            last_run_utc=str(row[17]) if row[17] else None,
+        )
+
+    @staticmethod
+    def _make_playbook_key(app_process: str, domain: str, goal_pattern: str, explicit: str | None) -> str:
+        if explicit and explicit.strip():
+            return re.sub(r"[^a-z0-9._:-]+", "_", explicit.strip().lower())[:160]
+        scope = re.sub(r"[^a-z0-9._-]+", "", (domain or app_process or "global").strip().lower())[:40]
+        slug = re.sub(r"[^a-z0-9]+", "_", goal_pattern.strip().lower()).strip("_")[:72] or "process"
+        return f"pb:{scope}:{slug}"[:160]
+
+    def upsert_playbook(self, req: PlaybookUpsertRequest) -> tuple[Playbook | None, str | None]:
+        """Validate (Zero-Secret Gate) and persist or reinforce a verified Playbook."""
+        blob = (
+            f"{req.name}\n{req.goal_pattern}\n{req.verification_summary}\n"
+            f"{' '.join(req.trigger_phrases)}\n"
+            + "\n".join(json.dumps(s.model_dump(), ensure_ascii=False) for s in req.steps)
+        )
+        secret_hit = detect_secret_reason(blob)
+        if secret_hit:
+            return None, f"rejected_secret:{secret_hit}"
+
+        now = datetime.now(timezone.utc).isoformat()
+        proc = req.app_process.strip().lower()
+        dom = req.domain.strip().lower()
+        ckey = self._make_playbook_key(proc, dom, req.goal_pattern, req.canonical_key)
+        clean_triggers = [t.strip() for t in req.trigger_phrases if t and t.strip()]
+        if req.name.strip().lower() not in {t.lower() for t in clean_triggers}:
+            clean_triggers.insert(0, req.name.strip())
+        steps_json = json.dumps([s.model_dump() for s in req.steps], ensure_ascii=False)
+        triggers_json = json.dumps(clean_triggers, ensure_ascii=False)
+        triggers_text = " ".join(clean_triggers)
+
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    existing = conn.execute(
+                        "SELECT id, success_count, fail_count, auto_compiled FROM playbooks WHERE canonical_key = ?",
+                        (ckey,),
+                    ).fetchone()
+                    if existing:
+                        pid = str(existing[0])
+                        succ = int(existing[1] or 0) + 1
+                        fail = int(existing[2] or 0)
+                        conf = self._bayesian_confidence(succ, fail)
+                        is_auto = bool(existing[3]) and req.auto_compiled
+                        det_ready = 1 if req.deterministic_ready else 0
+                        conn.execute(
+                            """
+                            UPDATE playbooks
+                            SET name=?, goal_pattern=?, trigger_phrases_json=?, app_process=?, domain=?,
+                                steps_json=?, verification_summary=?, deterministic_ready=?,
+                                success_count=?, consecutive_failures=0, confidence=?, auto_compiled=?,
+                                updated_utc=?, last_run_utc=?
+                            WHERE id=?
+                            """,
+                            (
+                                req.name.strip(),
+                                req.goal_pattern.strip(),
+                                triggers_json,
+                                proc,
+                                dom,
+                                steps_json,
+                                req.verification_summary.strip(),
+                                det_ready,
+                                succ,
+                                conf,
+                                1 if is_auto else 0,
+                                now,
+                                now,
+                                pid,
+                            ),
+                        )
+                        conn.execute("DELETE FROM playbooks_fts WHERE playbook_id = ?", (pid,))
+                    else:
+                        pid = f"pb_{uuid.uuid4().hex[:10]}"
+                        init_succ = 1
+                        conf = self._bayesian_confidence(init_succ, 0) if req.auto_compiled else 0.85
+                        conn.execute(
+                            """
+                            INSERT INTO playbooks
+                            (id, canonical_key, name, goal_pattern, trigger_phrases_json, app_process, domain,
+                             steps_json, verification_summary, deterministic_ready, success_count, fail_count,
+                             consecutive_failures, confidence, auto_compiled, created_utc, updated_utc, last_run_utc)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                pid,
+                                ckey,
+                                req.name.strip(),
+                                req.goal_pattern.strip(),
+                                triggers_json,
+                                proc,
+                                dom,
+                                steps_json,
+                                req.verification_summary.strip(),
+                                1 if req.deterministic_ready else 0,
+                                init_succ,
+                                conf,
+                                1 if req.auto_compiled else 0,
+                                now,
+                                now,
+                                now,
+                            ),
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO playbooks_fts (playbook_id, app_process, domain, name, goal_pattern, triggers)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (pid, proc, dom, req.name.strip(), req.goal_pattern.strip(), triggers_text),
+                    )
+                    row = conn.execute(
+                        """
+                        SELECT id, canonical_key, name, goal_pattern, trigger_phrases_json, app_process, domain,
+                               steps_json, verification_summary, deterministic_ready, success_count, fail_count,
+                               consecutive_failures, confidence, auto_compiled, created_utc, updated_utc, last_run_utc
+                        FROM playbooks WHERE id = ?
+                        """,
+                        (pid,),
+                    ).fetchone()
+                    conn.execute("COMMIT;")
+                    return (self._row_to_playbook(row) if row else None), None
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+
+    def record_playbook_outcome(
+        self,
+        playbook_id: str,
+        *,
+        succeeded: bool,
+        updated_steps: list[PlaybookStep] | None = None,
+    ) -> Playbook | None:
+        """Update playbook success/fail counts, Bayesian confidence, and auto-demote on repeated failure."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    row = conn.execute(
+                        "SELECT success_count, fail_count, consecutive_failures, deterministic_ready FROM playbooks WHERE id = ?",
+                        (playbook_id,),
+                    ).fetchone()
+                    if not row:
+                        conn.execute("ROLLBACK;")
+                        return None
+                    succ = int(row[0] or 0)
+                    fail = int(row[1] or 0)
+                    consec = int(row[2] or 0)
+                    det = int(row[3] or 0)
+                    if succeeded:
+                        succ += 1
+                        consec = 0
+                    else:
+                        fail += 1
+                        consec += 1
+                        if consec >= 2:
+                            det = 0
+                    conf = self._bayesian_confidence(succ, fail)
+                    if updated_steps is not None:
+                        steps_json = json.dumps([s.model_dump() for s in updated_steps], ensure_ascii=False)
+                        conn.execute(
+                            """
+                            UPDATE playbooks
+                            SET success_count=?, fail_count=?, consecutive_failures=?, deterministic_ready=?,
+                                confidence=?, steps_json=?, updated_utc=?, last_run_utc=?
+                            WHERE id=?
+                            """,
+                            (succ, fail, consec, det, conf, steps_json, now, now, playbook_id),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE playbooks
+                            SET success_count=?, fail_count=?, consecutive_failures=?, deterministic_ready=?,
+                                confidence=?, updated_utc=?, last_run_utc=?
+                            WHERE id=?
+                            """,
+                            (succ, fail, consec, det, conf, now, now, playbook_id),
+                        )
+                    full = conn.execute(
+                        """
+                        SELECT id, canonical_key, name, goal_pattern, trigger_phrases_json, app_process, domain,
+                               steps_json, verification_summary, deterministic_ready, success_count, fail_count,
+                               consecutive_failures, confidence, auto_compiled, created_utc, updated_utc, last_run_utc
+                        FROM playbooks WHERE id = ?
+                        """,
+                        (playbook_id,),
+                    ).fetchone()
+                    conn.execute("COMMIT;")
+                    return self._row_to_playbook(full) if full else None
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+
+    def get_playbook(self, id_or_key: str) -> Playbook | None:
+        """Fetch a playbook by ID, canonical key, or case-insensitive name."""
+        needle = (id_or_key or "").strip()
+        if not needle:
+            return None
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT id, canonical_key, name, goal_pattern, trigger_phrases_json, app_process, domain,
+                           steps_json, verification_summary, deterministic_ready, success_count, fail_count,
+                           consecutive_failures, confidence, auto_compiled, created_utc, updated_utc, last_run_utc
+                    FROM playbooks
+                    WHERE id = ? OR canonical_key = ? OR lower(name) = lower(?)
+                    LIMIT 1
+                    """,
+                    (needle, needle.lower(), needle),
+                ).fetchone()
+        return self._row_to_playbook(row) if row else None
+
+    def list_playbooks(
+        self,
+        *,
+        app_process: str | None = None,
+        domain: str | None = None,
+        limit: int = 50,
+    ) -> list[Playbook]:
+        """List stored verified playbooks ordered by confidence, successes, and recency."""
+        lim = max(1, min(200, int(limit)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if app_process:
+            clauses.append("app_process = ?")
+            params.append(app_process.strip().lower())
+        if domain:
+            clauses.append("domain = ?")
+            params.append(domain.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(lim)
+        sql = f"""
+            SELECT id, canonical_key, name, goal_pattern, trigger_phrases_json, app_process, domain,
+                   steps_json, verification_summary, deterministic_ready, success_count, fail_count,
+                   consecutive_failures, confidence, auto_compiled, created_utc, updated_utc, last_run_utc
+            FROM playbooks
+            {where}
+            ORDER BY confidence DESC, success_count DESC, updated_utc DESC
+            LIMIT ?
+        """
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_playbook(r) for r in rows]
+
+    def search_playbooks(
+        self,
+        query: str,
+        *,
+        app_process: str | None = None,
+        domain: str | None = None,
+        limit: int = 5,
+    ) -> list[Playbook]:
+        """Search verified playbooks via FTS5 BM25 + optional process/domain affinity."""
+        lim = max(1, min(30, int(limit)))
+        proc = (app_process or "").strip().lower()
+        dom = (domain or "").strip().lower()
+        fts_q = _sanitize_fts_query(query)
+        results: list[Playbook] = []
+        seen: set[str] = set()
+
+        with self._lock:
+            with self._connect() as conn:
+                if fts_q:
+                    extra: list[str] = []
+                    params: list[Any] = [fts_q]
+                    if proc:
+                        extra.append("(p.app_process = '' OR p.app_process = ?)")
+                        params.append(proc)
+                    if dom:
+                        extra.append("(p.domain = '' OR p.domain = ?)")
+                        params.append(dom)
+                    where_extra = f"AND {' AND '.join(extra)}" if extra else ""
+                    params.append(lim * 2)
+                    rows = conn.execute(
+                        f"""
+                        SELECT p.id, p.canonical_key, p.name, p.goal_pattern, p.trigger_phrases_json,
+                               p.app_process, p.domain, p.steps_json, p.verification_summary,
+                               p.deterministic_ready, p.success_count, p.fail_count,
+                               p.consecutive_failures, p.confidence, p.auto_compiled,
+                               p.created_utc, p.updated_utc, p.last_run_utc
+                        FROM playbooks_fts f
+                        JOIN playbooks p ON p.id = f.playbook_id
+                        WHERE playbooks_fts MATCH ?
+                        {where_extra}
+                        ORDER BY bm25(playbooks_fts) ASC, p.confidence DESC, p.success_count DESC
+                        LIMIT ?
+                        """,
+                        params,
+                    ).fetchall()
+                    for r in rows:
+                        pb = self._row_to_playbook(r)
+                        if pb.id not in seen:
+                            seen.add(pb.id)
+                            results.append(pb)
+                        if len(results) >= lim:
+                            break
+                if (proc or dom) and len(results) < lim:
+                    rows = conn.execute(
+                        """
+                        SELECT id, canonical_key, name, goal_pattern, trigger_phrases_json, app_process, domain,
+                               steps_json, verification_summary, deterministic_ready, success_count, fail_count,
+                               consecutive_failures, confidence, auto_compiled, created_utc, updated_utc, last_run_utc
+                        FROM playbooks
+                        WHERE (app_process != '' AND app_process = ?) OR (domain != '' AND domain = ?)
+                        ORDER BY confidence DESC, success_count DESC, updated_utc DESC
+                        LIMIT ?
+                        """,
+                        (proc, dom, lim),
+                    ).fetchall()
+                    for r in rows:
+                        pb = self._row_to_playbook(r)
+                        if pb.id not in seen:
+                            seen.add(pb.id)
+                            results.append(pb)
+                        if len(results) >= lim:
+                            break
+        return results[:lim]
+
+    def find_replayable_playbook(
+        self,
+        goal: str,
+        *,
+        app_process: str = "",
+        domain: str = "",
+    ) -> Playbook | None:
+        """Return a deterministic playbook eligible for instant replay, or None.
+
+        Graduation Gate (prevents brittle one-off replay):
+        - `deterministic_ready == True`
+        - `consecutive_failures == 0`
+        - `confidence >= 0.75`
+        - `success_count >= 2` OR explicitly saved by user (`auto_compiled == False`)
+        - Exact normalized goal/trigger match OR high token overlap (`>= 0.75`)
+        """
+        low_goal = (goal or "").strip().lower()
+        if not low_goal:
+            return None
+        goal_tokens = set(re.findall(r"[a-z0-9]{2,32}", low_goal))
+        candidates = self.search_playbooks(goal, app_process=app_process or None, domain=domain or None, limit=8)
+        for pb in candidates:
+            if not pb.deterministic_ready or pb.consecutive_failures > 0 or pb.confidence < 0.75:
+                continue
+            if pb.auto_compiled and pb.success_count < 2:
+                continue
+            if not any(s.deterministic_step is not None for s in pb.steps):
+                continue
+            if low_goal == pb.goal_pattern.lower() or low_goal == pb.name.lower():
+                return pb
+            if any(low_goal == t.lower() for t in pb.trigger_phrases):
+                return pb
+            pb_tokens = set(re.findall(r"[a-z0-9]{2,32}", pb.goal_pattern.lower()))
+            if goal_tokens and pb_tokens:
+                overlap = len(goal_tokens & pb_tokens) / float(max(len(goal_tokens), len(pb_tokens)))
+                if overlap >= 0.75:
+                    return pb
+        return None
+
+    def delete_playbook(self, id_or_key: str) -> bool:
+        """Delete a playbook by ID, canonical key, or name."""
+        needle = (id_or_key or "").strip()
+        if not needle:
+            return False
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    row = conn.execute(
+                        "SELECT id FROM playbooks WHERE id = ? OR canonical_key = ? OR lower(name) = lower(?)",
+                        (needle, needle.lower(), needle),
+                    ).fetchone()
+                    if not row:
+                        conn.execute("ROLLBACK;")
+                        return False
+                    pid = str(row[0])
+                    conn.execute("DELETE FROM playbooks WHERE id = ?", (pid,))
+                    conn.execute("DELETE FROM playbooks_fts WHERE playbook_id = ?", (pid,))
+                    conn.execute("COMMIT;")
+                    return True
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+
+    def promote_playbook_to_routine(
+        self,
+        playbook_id: str,
+        *,
+        name: str | None = None,
+        trigger_phrases: list[str] | None = None,
+    ) -> tuple[Routine | None, str | None]:
+        """Convert a verified playbook into a runnable Deterministic One-Voice Routine."""
+        pb = self.get_playbook(playbook_id)
+        if pb is None:
+            return None, "Playbook not found."
+        r_steps: list[RoutineStep] = []
+        for ps in pb.steps:
+            if ps.deterministic_step is not None:
+                r_steps.append(ps.deterministic_step)
+            elif ps.fallback_goal:
+                r_steps.append(
+                    RoutineStep(
+                        kind="computer_use_step",
+                        args={"goal": ps.fallback_goal, "max_steps": 6},
+                        label=ps.label or ps.tool_or_action,
+                    )
+                )
+        if not r_steps:
+            return None, "Playbook has no replayable steps."
+        return self.upsert_routine(
+            RoutineUpsertRequest(
+                name=(name or pb.name)[:80],
+                trigger_phrases=trigger_phrases if trigger_phrases is not None else pb.trigger_phrases,
+                steps=r_steps[:20],
+                icon="zap",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Unified Closed-Loop Execution Brief (v1.3.0)
+    # ------------------------------------------------------------------
+
+    def build_execution_brief(
+        self,
+        query: str,
+        *,
+        app_process: str | None = None,
+        domain: str | None = None,
+        max_chars: int = 1400,
+    ) -> str:
+        """Build a compact, prioritized 3-section context brief for Live, CU, and Agent Browser.
+
+        Ordering priority guarantees critical safety/mistake-avoidance rules fit first:
+        1. `[AVOID — LEARNED ERRORS]`
+        2. `[VERIFIED PROCESS / PLAYBOOK]`
+        3. `[APP CARD & MEMORY]`
+        """
+        cap = max(200, int(max_chars))
+        sections: list[str] = []
+        used = 0
+
+        def _append_section(header: str, lines: list[str], budget: int) -> None:
+            nonlocal used
+            if not lines or used + len(header) + 4 >= cap:
+                return
+            kept: list[str] = []
+            sec_used = len(header) + 1
+            for ln in lines:
+                trimmed = ln if len(ln) <= 300 else ln[:297] + "..."
+                if sec_used + len(trimmed) + 1 > budget or used + sec_used + len(trimmed) + 2 > cap:
+                    break
+                kept.append(trimmed)
+                sec_used += len(trimmed) + 1
+            if kept:
+                block = header + "\n" + "\n".join(kept)
+                sections.append(block)
+                used += len(block) + 2
+
+        lessons = self.search_error_lessons(query, app_process=app_process, domain=domain, limit=3)
+        if lessons:
+            l_lines = []
+            for les in lessons:
+                scope = les.domain or les.app_process or les.tool_name or "general"
+                fix = f" FIX: {les.resolution}" if les.resolution else ""
+                l_lines.append(f"- [{les.severity.upper()} x{les.occurrence_count} {scope}] {les.avoid_rule}{fix}")
+            _append_section("[AVOID — LEARNED ERRORS]", l_lines, min(550, cap))
+
+        playbooks = self.search_playbooks(query, app_process=app_process, domain=domain, limit=2)
+        if playbooks:
+            pb_lines = []
+            for pb in playbooks:
+                step_preview = " -> ".join((s.label or s.tool_or_action)[:36] for s in pb.steps[:6])
+                tag = "REPLAY" if pb.deterministic_ready else "GUIDE"
+                pb_lines.append(f"- [{tag} conf={pb.confidence:.2f} ok={pb.success_count}] {pb.name}: {step_preview}")
+            _append_section("[VERIFIED PROCESS / PLAYBOOK]", pb_lines, min(500, cap - used))
+
+        mem_ctx = self.recall_for_prompt(query, app_process=app_process, limit=4, max_chars=max(120, cap - used - 32))
+        if mem_ctx:
+            _append_section("[APP CARD & MEMORY]", mem_ctx.splitlines(), max(120, cap - used))
+
+        return "\n\n".join(sections)[:cap]

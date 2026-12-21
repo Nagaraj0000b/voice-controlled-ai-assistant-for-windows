@@ -99,6 +99,7 @@ def _plan_next_browser_turn(
     history: list[str],
     api_key: str,
     screenshot_png: bytes | None = None,
+    memory_context: str = "",
     model: str = BROWSER_PLANNER_MODEL,
     timeout_ms: int = 15000,
     client: genai.Client | None = None,
@@ -126,8 +127,9 @@ def _plan_next_browser_turn(
             for c in candidates[:45]
         ]
         hist_text = "; ".join(history[-6:]) if history else "none"
+        mem_block = f"\n<memory>\n{memory_context.strip()[:1000]}\n</memory>" if memory_context and memory_context.strip() else ""
         prompt = (
-            f"Goal: {goal}\n"
+            f"Goal: {goal}{mem_block}\n"
             f"URL: {url}\n"
             f"Title: {title}\n"
             f"Recent actions: {hist_text}\n"
@@ -277,6 +279,7 @@ class AgentBrowserController:
         planner_fn: Callable[..., tuple[BrowserTurnPlan, dict[str, Any]]] | None = None,
         surface_override: AgentBrowserSurface | None = None,
         safety_mode: SafetyMode = "tiered",
+        memory_context: str = "",
         on_confirm: Callable[[str, str, dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         """Run a fast semantic DOM browser task synchronously from a worker thread."""
@@ -295,6 +298,7 @@ class AgentBrowserController:
                 planner_fn=planner_fn,
                 surface_override=surface_override,
                 safety_mode=safety_mode,
+                memory_context=memory_context,
                 on_confirm=on_confirm,
             ),
             loop,
@@ -320,6 +324,7 @@ class AgentBrowserController:
         planner_fn: Callable[..., tuple[BrowserTurnPlan, dict[str, Any]]] | None = None,
         surface_override: AgentBrowserSurface | None = None,
         safety_mode: SafetyMode = "tiered",
+        memory_context: str = "",
         on_confirm: Callable[[str, str, dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         started = time.perf_counter()
@@ -362,6 +367,8 @@ class AgentBrowserController:
             await surface.worker.navigate(clean_url)
 
         history: list[str] = []
+        verified_steps: list[dict[str, Any]] = []
+        failed_steps: list[dict[str, Any]] = []
         actions_executed = 0
         need_image = emit_preview_frames
         last_summary = ""
@@ -405,16 +412,18 @@ class AgentBrowserController:
             send_png = obs.image_png if (need_image or len(obs.candidates) == 0) else None
             need_image = False
 
-            planning = asyncio.create_task(asyncio.to_thread(
-                plan_fn,
-                goal=goal,
-                url=cur_url,
-                title=cur_title,
-                candidates=list(obs.candidates),
-                history=history,
-                api_key=api_key,
-                screenshot_png=send_png,
-            ))
+            plan_kwargs: dict[str, Any] = {
+                "goal": goal,
+                "url": cur_url,
+                "title": cur_title,
+                "candidates": list(obs.candidates),
+                "history": history,
+                "api_key": api_key,
+                "screenshot_png": send_png,
+            }
+            if planner_fn is None and memory_context:
+                plan_kwargs["memory_context"] = memory_context
+            planning = asyncio.create_task(asyncio.to_thread(plan_fn, **plan_kwargs))
             while not planning.done():
                 if cancel_event and cancel_event.is_set():
                     planning.cancel()
@@ -521,6 +530,7 @@ class AgentBrowserController:
                         nav_url = f"https://{nav_url}"
                     await surface.worker.navigate(nav_url)
                     history.append(f"navigate({nav_url})")
+                    verified_steps.append({"op": "navigate", "label": f"navigate {nav_url[:64]}", "args": {"url": nav_url}, "evidence": "navigated"})
                     actions_executed += 1
                     break  # DOM changed — re-observe before next call!
 
@@ -542,6 +552,30 @@ class AgentBrowserController:
                 receipt = await surface.perform(bound, lease)
                 actions_executed += 1
                 history.append(f"{item.op}({item.target_id or item.value or ''})->{receipt.status}")
+                cand_name = str(candidate.get("name") or "")[:80]
+                is_password_field = "password" in cand_name.lower() or "password" in str(candidate.get("role") or "").lower()
+                is_step_verified = receipt.data.get("verified") is True or receipt.data.get("readback_match") is True
+                if is_step_verified:
+                    step_args: dict[str, Any] = {}
+                    if item.value is not None and not is_password_field:
+                        step_args["value"] = str(item.value)[:120]
+                    verified_steps.append(
+                        {
+                            "op": item.op,
+                            "label": (item.reason or f"{item.op} {cand_name}").strip()[:120],
+                            "target_name": cand_name or None,
+                            "args": step_args,
+                            "evidence": "verified",
+                        }
+                    )
+                elif receipt.status == "rejected":
+                    failed_steps.append(
+                        {
+                            "op": item.op,
+                            "target_name": cand_name or None,
+                            "detail": str(receipt.detail or "rejected")[:180],
+                        }
+                    )
                 self._emit(
                     {
                         "v": 2,
@@ -589,6 +623,8 @@ class AgentBrowserController:
             "actions_executed": actions_executed,
             "execution_ms": elapsed_ms,
             "telemetry": last_telemetry,
+            "verified_steps": verified_steps[:12],
+            "failed_steps": failed_steps[:8],
         }
 
     def close(self) -> None:

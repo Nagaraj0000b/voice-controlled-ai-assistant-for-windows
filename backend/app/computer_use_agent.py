@@ -148,7 +148,7 @@ COMPUTER_USE_SYSTEM_INSTRUCTION = (
     "Rules:\n"
     "1. Coordinates are strict normalized integers 0..999 across the captured monitor (top-left=(0,0), bottom-right=(999,999)).\n"
     "2. Inspect the screenshot and visible UIA controls carefully before acting — target the interior center of buttons, links, inputs, or menus.\n"
-    "3. MEMORY & SHORTCUTS: If <memory> or App Card shortcuts/procedures are provided for the active app, prefer known keyboard shortcuts or verified steps instead of blind clicking.\n"
+    "3. MEMORY, ERROR AVOIDANCE & SHORTCUTS: If <memory> includes [AVOID — LEARNED ERRORS], strictly obey them and never repeat listed dead-ends. If [VERIFIED PROCESS / PLAYBOOK] or App Card shortcuts match the goal, prefer those verified steps and shortcuts instead of blind clicking.\n"
     "4. SPEED: On stable screens/forms/dialogs, batch 1 to 4 sequential dependent actions in a single turn (e.g., click input + type text + press Enter) instead of spending one turn per micro-click.\n"
     "5. Never click the small floating 'Gemini Live' pill bar at the top edge of the screen.\n"
     "6. If a choice is ambiguous, or login/CAPTCHA/payment/permission is required, stop and ask ONLY for the missing choice.\n"
@@ -1240,12 +1240,14 @@ class ComputerUseAgent:
                         active_proc = self.controller._get_process_name(int(pid_v.value))
 
                     policy_intent = intent
+                    uia_target_name: str | None = None
                     if isinstance(self.controller, Win32Controller):
                         try:
                             candidate = validate_desktop_action(fn_name, fn_args, active_source_rect)
                             if candidate.pixel_x is not None and candidate.pixel_y is not None and candidate.kind in ("click", "type"):
                                 target = self.controller.uia.element_from_point(candidate.pixel_x, candidate.pixel_y, monitor)
                                 if target and target.get("name"):
+                                    uia_target_name = scrub_sensitive_text(str(target["name"]), max_len=120)
                                     policy_intent = f"{intent} · target: {target['name']}"
                         except Exception:
                             pass
@@ -1518,6 +1520,18 @@ class ComputerUseAgent:
                     pending_action = None
                     trace.emit("verify", turn=turn_num, call_index=c_idx, action_id=action_id, action=fn_name, action_status=act_status, effect=act_effect)
 
+                    compact_args: dict[str, Any] = {}
+                    for ak, av in fn_args.items():
+                        lak = str(ak).lower()
+                        if lak in ("safety_decision", "password", "passwd", "pwd", "secret", "token", "api_key"):
+                            continue
+                        if isinstance(av, (bool, int, float)):
+                            compact_args[ak] = av
+                        elif isinstance(av, str):
+                            compact_args[ak] = scrub_sensitive_text(av, max_len=120)
+                        elif isinstance(av, list) and len(av) <= 6:
+                            compact_args[ak] = [scrub_sensitive_text(str(x), max_len=32) for x in av]
+
                     actions_log.append(
                         ActionRecord(
                             turn=turn_num,
@@ -1530,6 +1544,10 @@ class ComputerUseAgent:
                             detail=str(action_res.get("error") or action_res.get("status") or ""),
                             evidence=evidence,
                             duration_ms=inj_ms,
+                            args_summary=compact_args,
+                            target_name=uia_target_name,
+                            app_process=(active_proc or "").lower(),
+                            window_title=scrub_sensitive_text(active_title_before, max_len=120),
                         )
                     )
                     if act_effect == "unknown" and is_mut:

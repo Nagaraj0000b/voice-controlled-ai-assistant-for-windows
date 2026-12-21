@@ -32,21 +32,25 @@ import {
 } from './lib/toolSchemas';
 import { RunStore } from './lib/runStore';
 import { CursorStore, type SurfaceBindingState, type VirtualCursorState } from './lib/cursorStore';
+import { VoiceApprovalController, classifyTypedApprovalText } from './lib/voiceApproval';
 import type {
   BrowserExtStatus,
   CanonicalRunTrace,
+  ErrorLesson,
   FeedItem,
   LatencyMetrics,
   MemoryItem,
   MemoryResetScope,
   MemoryStats,
   PendingApproval,
+  Playbook,
   ReaToolStatus,
   Routine,
   RoutineStep,
   SessionTelemetry,
   UserPreemptState,
   UserPreferences,
+  VoiceApprovalStatus,
   WorkflowMacro,
 } from './types/app';
 
@@ -211,6 +215,9 @@ export function App() {
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
   const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([]);
   const [memoryStats, setMemoryStats] = useState<MemoryStats>({ total: 0 });
+  const [errorLessons, setErrorLessons] = useState<ErrorLesson[]>([]);
+  const [playbooks, setPlaybooks] = useState<Playbook[]>([]);
+  const [voiceApprovalStatus, setVoiceApprovalStatus] = useState<VoiceApprovalStatus | null>(null);
   const [reaTools, setReaTools] = useState<ReaToolStatus | null>(null);
   const [browserExtStatus, setBrowserExtStatus] = useState<BrowserExtStatus | null>(null);
   const [routines, setRoutines] = useState<Routine[]>([]);
@@ -269,6 +276,7 @@ export function App() {
   const cursorStoreRef = useRef<CursorStore>(new CursorStore());
   const approvalResolversRef = useRef<Map<string, (approved: boolean) => void>>(new Map());
   const activeVoiceApprovalRef = useRef<string | null>(null);
+  const voiceApprovalCtrlRef = useRef<VoiceApprovalController | null>(null);
   const cancelledCallsRef = useRef<Set<string>>(new Set());
 
   const bridgeRef = useRef<WindowsBridgeClient | null>(null);
@@ -416,10 +424,18 @@ export function App() {
     void bridgeRef.current?.listMemory({ q, limit: 30 }).then((res) => {
       setMemoryItems(res.items);
       setMemoryStats(res.stats);
-      if (!q && geminiRef.current?.isActive()) {
-        geminiRef.current.refreshSessionContext({
-          memoryContext: buildLiveMemorySnippet(res.items),
-        });
+      if (!q) {
+        void bridgeRef.current?.listErrorLessons(30).then((ls) => setErrorLessons(ls));
+        void bridgeRef.current?.listPlaybooks(30).then((pbs) => setPlaybooks(pbs));
+        if (geminiRef.current?.isActive()) {
+          const activeWin = windowsRef.current.find((w) => w.is_active);
+          void bridgeRef.current
+            ?.getMemoryBrief({ q: '', appProcess: activeWin?.process_name })
+            .then((b) => {
+              const ctx = b.brief || buildLiveMemorySnippet(res.items);
+              geminiRef.current?.refreshSessionContext({ memoryContext: ctx });
+            });
+        }
       }
     });
   }, [buildLiveMemorySnippet]);
@@ -445,7 +461,16 @@ export function App() {
       ]
         .filter(Boolean)
         .join(' | ');
-      geminiRef.current?.refreshSessionContext({ initialDesktopContext: desktopCtx });
+      if (activeWin?.process_name && bridgeRef.current?.isConnected()) {
+        void bridgeRef.current.getMemoryBrief({ appProcess: activeWin.process_name }).then((b) => {
+          geminiRef.current?.refreshSessionContext({
+            initialDesktopContext: desktopCtx,
+            ...(b.brief ? { memoryContext: b.brief } : {}),
+          });
+        });
+      } else {
+        geminiRef.current?.refreshSessionContext({ initialDesktopContext: desktopCtx });
+      }
     }, 1500);
     return () => window.clearTimeout(timer);
   }, [windows, connectionState]);
@@ -561,7 +586,7 @@ export function App() {
               approvalResolversRef.current.delete(call.id);
               resolve(false);
             }
-          }, 30000);
+          }, 45000);
           approvalResolversRef.current.set(call.id, (decision) => {
             window.clearTimeout(timer);
             resolve(decision);
@@ -644,8 +669,17 @@ export function App() {
           setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
           if (wasExpandedBeforeCU) setExpanded(true);
         }
-        if (call.name === 'memory_manage' || call.name === 'inspect_app_capabilities') {
+        if (
+          call.name === 'memory_manage' ||
+          call.name === 'inspect_app_capabilities' ||
+          call.name === 'computer_use' ||
+          call.name === 'browser_task' ||
+          call.name === 'routine_manage'
+        ) {
           refreshMemoryList();
+        }
+        if (call.name === 'routine_manage') {
+          void bridgeRef.current?.listRoutines().then((list) => setRoutines(list));
         }
         setActiveToolVerb(null);
 
@@ -745,8 +779,17 @@ export function App() {
           setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
           if (wasExpandedBeforeCU) setExpanded(true);
         }
-        if (call.name === 'memory_manage' || call.name === 'inspect_app_capabilities') {
+        if (
+          call.name === 'memory_manage' ||
+          call.name === 'inspect_app_capabilities' ||
+          call.name === 'computer_use' ||
+          call.name === 'browser_task' ||
+          call.name === 'routine_manage'
+        ) {
           refreshMemoryList();
+        }
+        if (call.name === 'routine_manage') {
+          void bridgeRef.current?.listRoutines().then((list) => setRoutines(list));
         }
         setActiveToolVerb(null);
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -811,6 +854,8 @@ export function App() {
           setMemoryItems(res.items);
           setMemoryStats(res.stats);
         });
+        void bridge.listErrorLessons(30).then((ls) => setErrorLessons(ls));
+        void bridge.listPlaybooks(30).then((pbs) => setPlaybooks(pbs));
         void bridge.getBrowserExtStatus().then((st) => {
           if (st) setBrowserExtStatus(st);
         });
@@ -940,9 +985,12 @@ export function App() {
       onMicChunk: (b64, rms) => {
         micRmsRef.current = rms;
         if (micMutedRef.current) return;
-        // Approval speech has its own local recognizer. Sending it to Live would
-        // interrupt the in-flight tool call and cancel the action being reviewed.
-        if (activeVoiceApprovalRef.current) return;
+        // Approval speech is routed into our dedicated local-VAD Gemini audio classifier
+        // instead of Gemini Live so spoken confirmations NEVER trigger toolCallCancellation.
+        if (activeVoiceApprovalRef.current) {
+          voiceApprovalCtrlRef.current?.pushMicChunk(b64, rms);
+          return;
+        }
         // While Computer Use is actively operating the desktop, gate quiet room noise/clicks
         // so accidental 1-word transcripts ("Vale.") don't trigger Live toolCallCancellation,
         // while intentional spoken interruptions (rms >= 0.028) still pass through cleanly.
@@ -1215,35 +1263,141 @@ export function App() {
     : '';
 
   useEffect(() => {
-    const voice = window.pillBridge;
-    if (!approvalVoiceId || !voice?.voiceApproval) return;
+    if (!approvalVoiceId) {
+      voiceApprovalCtrlRef.current?.dispose();
+      voiceApprovalCtrlRef.current = null;
+      activeVoiceApprovalRef.current = null;
+      setVoiceApprovalStatus(null);
+      return;
+    }
+
     const id = approvalVoiceId;
-    const prompt = `Approval needed. ${approvalVoiceDescription.slice(0, 300)}. ` +
-      (micMuted ? 'Use the approval buttons.' : 'Say approve this action, or deny this action.');
-    let current = true;
+    const desc = approvalVoiceDescription.slice(0, 260);
+    let cancelled = false;
     activeVoiceApprovalRef.current = id;
     audioRef.current?.flushPlayback();
-    void voice.voiceApproval(id, prompt, !micMuted).then((result) => {
-      if (!current || result.id !== id || activeVoiceApprovalRef.current !== id) return;
-      if (result.decision !== 'approve' && result.decision !== 'deny') {
-        if (!micMuted) appendSystemNotice('Voice approval was not recognized. Use the approval buttons or cancel.');
-        return;
+
+    const speakCue = (text: string) => {
+      try {
+        window.speechSynthesis?.cancel();
+        const utt = new SpeechSynthesisUtterance(text);
+        utt.rate = 1.12;
+        window.speechSynthesis?.speak(utt);
+      } catch {
+        // TTS is optional
       }
+    };
+
+    const resolveApproval = (approved: boolean) => {
+      if (cancelled) return;
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {}
       activeVoiceApprovalRef.current = null;
+      voiceApprovalCtrlRef.current?.dispose();
+      voiceApprovalCtrlRef.current = null;
+      setVoiceApprovalStatus(null);
       const resolver = approvalResolversRef.current.get(id);
       if (resolver) {
         approvalResolversRef.current.delete(id);
-        resolver(result.decision === 'approve');
+        resolver(approved);
       }
-    }).catch(() => {
-      if (current && activeVoiceApprovalRef.current === id) activeVoiceApprovalRef.current = null;
-    });
-    return () => {
-      current = false;
-      if (activeVoiceApprovalRef.current === id) activeVoiceApprovalRef.current = null;
-      void voice.cancelVoiceApproval(id).catch(() => {});
     };
-  }, [approvalVoiceId, approvalVoiceDescription, micMuted, appendSystemNotice]);
+
+    if (micMuted) {
+      setVoiceApprovalStatus({
+        state: 'muted',
+        message: 'Mic muted · Type Approve/Deny or click',
+      });
+      speakCue(`Confirm ${desc}. Unmute, type, or click to approve.`);
+      return () => {
+        cancelled = true;
+        if (activeVoiceApprovalRef.current === id) activeVoiceApprovalRef.current = null;
+        try {
+          window.speechSynthesis?.cancel();
+        } catch {}
+      };
+    }
+
+    speakCue(`Confirm ${desc}. Say approve or deny.`);
+
+    const runOfflineSapiFallback = () => {
+      const voice = window.pillBridge;
+      if (!voice?.voiceApproval || cancelled) {
+        setVoiceApprovalStatus({
+          state: 'retry',
+          message: 'Voice classifier offline — click Allow or Deny',
+        });
+        return;
+      }
+      setVoiceApprovalStatus({
+        state: 'fallback',
+        message: 'Offline voice mode · Say "approve this action"',
+      });
+      void voice
+        .voiceApproval(id, `Confirm ${desc}. Say approve this action or deny this action.`, true)
+        .then((res) => {
+          if (cancelled || res.id !== id || activeVoiceApprovalRef.current !== id) return;
+          if (res.decision === 'approve' || res.decision === 'deny') {
+            resolveApproval(res.decision === 'approve');
+          } else {
+            setVoiceApprovalStatus({
+              state: 'retry',
+              message: 'Voice not recognized — click Allow or Deny',
+            });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setVoiceApprovalStatus({
+              state: 'retry',
+              message: 'Voice unavailable — click Allow or Deny',
+            });
+          }
+        });
+    };
+
+    const ctrl = new VoiceApprovalController({
+      actionSummary: desc,
+      classify: async (wavB64, summary) => {
+        if (!bridgeRef.current) throw new Error('Bridge offline');
+        return bridgeRef.current.classifyVoiceApproval({
+          audioBase64: wavB64,
+          mimeType: 'audio/wav',
+          actionSummary: summary,
+          languageHint: preferencesRef.current.preferred_language_code,
+          credentialId: credentialIdRef.current,
+          apiKey: credentialIdRef.current ? undefined : apiKeyRef.current,
+        });
+      },
+      onStatus: (ev) => {
+        if (!cancelled) setVoiceApprovalStatus(ev);
+      },
+      onBargeIn: () => {
+        try {
+          window.speechSynthesis?.cancel();
+        } catch {}
+      },
+      onDecision: (decision) => {
+        resolveApproval(decision === 'approve');
+      },
+      onClassifierError: () => {
+        runOfflineSapiFallback();
+      },
+    });
+    voiceApprovalCtrlRef.current = ctrl;
+
+    return () => {
+      cancelled = true;
+      ctrl.dispose();
+      if (voiceApprovalCtrlRef.current === ctrl) voiceApprovalCtrlRef.current = null;
+      if (activeVoiceApprovalRef.current === id) activeVoiceApprovalRef.current = null;
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {}
+      void window.pillBridge?.cancelVoiceApproval?.(id).catch(() => {});
+    };
+  }, [approvalVoiceId, approvalVoiceDescription, micMuted]);
   const alignClass = dockPosition === 'bottom' ? 'flex-col-reverse justify-start' : 'flex-col justify-start';
 
   return (
@@ -1297,13 +1451,23 @@ export function App() {
       />
 
       {activeApproval && !expanded && (
-        <ApprovalStrip approval={activeApproval} onApprove={handleApproveAction} onDeny={handleDenyAction} />
+        <ApprovalStrip
+          approval={activeApproval}
+          voiceStatus={voiceApprovalStatus}
+          onApprove={handleApproveAction}
+          onDeny={handleDenyAction}
+        />
       )}
 
       {expanded && (
         <div className="flex flex-col items-center gap-2">
           {activeApproval && (
-            <ApprovalStrip approval={activeApproval} onApprove={handleApproveAction} onDeny={handleDenyAction} />
+            <ApprovalStrip
+              approval={activeApproval}
+              voiceStatus={voiceApprovalStatus}
+              onApprove={handleApproveAction}
+              onDeny={handleDenyAction}
+            />
           )}
           <CommandSheet
             activeTab={activeTab}
@@ -1329,6 +1493,17 @@ export function App() {
             }}
             onSendText={(txt) => {
               appendTranscriptChunk('user', txt);
+              if (activeApproval) {
+                const typedDecision = classifyTypedApprovalText(txt);
+                if (typedDecision === 'approve') {
+                  handleApproveAction(activeApproval.callId);
+                  return;
+                }
+                if (typedDecision === 'deny') {
+                  handleDenyAction(activeApproval.callId);
+                  return;
+                }
+              }
               if (computerUseActive && activeCuRunRef.current) {
                 const { runId, revision } = activeCuRunRef.current;
                 bridgeRef.current?.steerComputerUse(runId, revision, txt);
@@ -1534,6 +1709,36 @@ export function App() {
                   );
                 })
                 .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            errorLessons={errorLessons}
+            playbooks={playbooks}
+            onDeleteLesson={(id) => {
+              void bridgeRef.current?.deleteErrorLesson(id).then(() => {
+                setErrorLessons((prev) => prev.filter((l) => l.id !== id));
+              });
+            }}
+            onRunPlaybook={(id) => {
+              void bridgeRef.current
+                ?.runPlaybook(id)
+                .then((res) => {
+                  appendSystemNotice(res.summary || 'Playbook executed.');
+                  refreshMemoryList();
+                })
+                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            onPromotePlaybook={(id) => {
+              void bridgeRef.current
+                ?.promotePlaybook(id)
+                .then((saved) => {
+                  setRoutines((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+                  appendSystemNotice(`Promoted to One-Voice Routine "${saved.name}".`);
+                })
+                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            onDeletePlaybook={(id) => {
+              void bridgeRef.current?.deletePlaybook(id).then(() => {
+                setPlaybooks((prev) => prev.filter((p) => p.id !== id));
+              });
             }}
             browserExtStatus={browserExtStatus}
             onRefreshBrowserExt={() => {
