@@ -1,0 +1,25 @@
+# Python & Backend
+backend/logs/
+backend/.venv/
+backend/.pytest_cache/
+backend/.mypy_cache/
+backend/.ruff_cache/
+**/__pycache__/
+*.py[cod]
+
+# Frontend & Electron
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Local state, databases & secrets
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.dpapi
+.env
+.env.*
+*.log
+*.jsonl
+.DS_Store
+Thumbs.db

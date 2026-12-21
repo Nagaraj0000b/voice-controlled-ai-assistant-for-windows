@@ -1,0 +1,1228 @@
+/**
+ * Zero-trust Zod validators, Gemini Live `FunctionDeclaration` catalog, live
+ * Pill status verbs, and Tiered Safety rules for all v0.3 daily-driver tools.
+ */
+
+import { z } from 'zod';
+
+export type SafetyMode = 'tiered' | 'auto' | 'confirm_all';
+export type RiskLevel = 'safe' | 'destructive';
+
+const DESTRUCTIVE_HOTKEY_SETS: ReadonlyArray<ReadonlySet<string>> = [
+  new Set(['alt', 'f4']),
+  new Set(['win', 'l']),
+  new Set(['ctrl', 'shift', 'delete']),
+  new Set(['ctrl', 'alt', 'delete']),
+];
+
+/**
+ * Explicitly allowlisted safe Windows / desktop app protocol URI schemes.
+ * Mirrors backend `SAFE_APP_URI_SCHEMES` in `backend/app/schemas.py`.
+ * Unsafe schemes (javascript:, file:, data:, vbscript:, ms-msdt:, search-ms:, shell:, etc.)
+ * are always rejected.
+ */
+export const SAFE_APP_URI_SCHEMES: ReadonlySet<string> = new Set([
+  'ms-windows-store',
+  'ms-settings',
+  'ms-clock',
+  'ms-screenclip',
+  'ms-photos',
+  'ms-calculator',
+  'ms-paint',
+  'ms-availablenetworks',
+  'ms-actioncenter',
+  'ms-gamingoverlay',
+  'windowsdefender',
+  'spotify',
+  'xbox',
+  'whatsapp',
+  'discord',
+  'slack',
+  'steam',
+  'mailto',
+]);
+
+const DISALLOWED_URI_CHARS_RE = /[\s\x00-\x1f\x7f"'`;|<>]/;
+const BARE_HOST_PORT_RE =
+  /^(localhost|(?:\d{1,3}\.){3}\d{1,3}|[a-z0-9-]+(?:\.[a-z0-9-]+)+):(\d{1,5})(?:[/?#].*)?$/i;
+const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
+
+/**
+ * Return true iff `val` is a clean, explicitly allowlisted Windows app protocol URI.
+ *
+ * @param val Candidate URI string (e.g. `ms-windows-store:`, `ms-settings:display`).
+ * @returns Whether the URI scheme is allowlisted and free of whitespace/metacharacters.
+ */
+export function isSafeAppUri(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed || DISALLOWED_URI_CHARS_RE.test(trimmed)) return false;
+  if (trimmed.includes('&&') || trimmed.includes('||')) return false;
+  const match = /^([a-z][a-z0-9+.-]*):(.*)$/i.exec(trimmed);
+  if (!match) return false;
+  return SAFE_APP_URI_SCHEMES.has(match[1].toLowerCase());
+}
+
+/**
+ * Validate an HTTP(S) URL, bare domain, host:port, or allowlisted safe Windows app URI.
+ * Permits RFC 3986 single `&` query parameter separators while rejecting whitespace,
+ * control characters, shell chaining (`&&`, `||`), and unapproved URI schemes.
+ *
+ * @param val Raw URL or URI string from tool arguments.
+ * @returns True if the input is safe and structurally valid.
+ */
+function isValidUrlOrSafeAppUri(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed || DISALLOWED_URI_CHARS_RE.test(trimmed)) return false;
+  if (trimmed.includes('&&') || trimmed.includes('||')) return false;
+  if (isSafeAppUri(trimmed)) return true;
+
+  if (trimmed.includes('://')) {
+    if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      return (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (host === 'localhost' || host.includes('.'))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  const hostPort = BARE_HOST_PORT_RE.exec(trimmed);
+  if (hostPort) {
+    const port = Number(hostPort[2]);
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+
+  if (trimmed.includes(':')) return false;
+  const hostOnly = trimmed.split(/[/?#]/, 1)[0].toLowerCase();
+  return hostOnly === 'localhost' || (hostOnly.includes('.') && !hostOnly.startsWith('.') && !hostOnly.endsWith('.'));
+}
+
+const safeUrlSchema = z
+  .string()
+  .min(2)
+  .max(2048)
+  .refine(
+    isValidUrlOrSafeAppUri,
+    'Must be a valid http(s) URL, domain name, or allowlisted Windows app URI (e.g. ms-windows-store:).'
+  );
+
+export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
+  draw_in_canvas: z
+    .object({
+      subject: z.string().min(2).max(240),
+      mode: z.enum(['auto', 'strokes', 'render_paste']).optional(),
+      target: z.enum(['paint', 'active_canvas', 'agent_canvas']).optional(),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+      width_px: z.number().int().min(256).max(1600).optional(),
+      height_px: z.number().int().min(256).max(1200).optional(),
+      speed_px_s: z.number().int().min(300).max(2000).optional(),
+      dry_run: z.boolean().optional(),
+    })
+    .strict(),
+
+  browser_task: z
+    .object({
+      goal: z.string().min(2).max(1000),
+      url: z.string().max(2048).optional(),
+      use_visible_browser: z.boolean().optional(),
+      browser: z.enum(['default', 'edge', 'chrome', 'brave', 'firefox']).optional(),
+      same_tab: z.boolean().optional(),
+      max_turns: z.number().int().min(1).max(15).optional(),
+    })
+    .strict(),
+
+  memory_manage: z
+    .object({
+      action: z.enum(['save', 'search', 'forget', 'list']),
+      category: z.enum(['user_preference', 'workspace_fact', 'app_card', 'procedure', 'failure_note']).optional(),
+      key: z.string().max(120).optional(),
+      title: z.string().max(140).optional(),
+      content: z.string().max(2000).optional(),
+      query: z.string().max(240).optional(),
+      app_process: z.string().max(96).optional(),
+    })
+    .strict(),
+
+  inspect_app_capabilities: z
+    .object({
+      title_or_process: z.string().max(200).optional(),
+      deep: z.boolean().optional(),
+      save_to_memory: z.boolean().optional(),
+    })
+    .strict(),
+
+  uia_set_value: z
+    .object({
+      name: z.string().min(1).max(120),
+      value: z.string().max(2000),
+      automation_id: z.string().max(96).optional(),
+      scope: z.enum(['active_window', 'taskbar', 'desktop', 'all']).optional(),
+      title_or_process: z.string().max(200).optional(),
+      press_enter: z.boolean().optional(),
+    })
+    .strict(),
+
+  set_overlay_theme: z
+    .object({
+      bg_color: z.string().max(24).optional(),
+      text_color: z.string().max(24).optional(),
+      accent_color: z.string().max(24).optional(),
+      persist: z.boolean().optional(),
+    })
+    .strict(),
+
+  open_windows_setting: z
+    .object({
+      page: z.enum([
+        'home',
+        'display',
+        'sound',
+        'bluetooth',
+        'wifi',
+        'network',
+        'ethernet',
+        'apps',
+        'defaultapps',
+        'startup',
+        'privacy',
+        'camera',
+        'microphone',
+        'update',
+        'personalization',
+        'colors',
+        'themes',
+        'taskbar',
+        'battery',
+        'power',
+        'storage',
+        'multitasking',
+        'notifications',
+        'about',
+        'accessibility',
+        'datetime',
+        'mouse',
+        'keyboard',
+        'clipboard',
+      ]),
+    })
+    .strict(),
+
+  organize_windows: z
+    .object({
+      layout: z.enum(['side_by_side', 'focus_main', 'minimize_others']),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+    })
+    .strict(),
+
+  quick_read_screen: z
+    .object({
+      source: z.enum(['active_window', 'screen', 'clipboard', 'file']),
+      question: z.string().max(600).optional(),
+      path: z.string().max(512).optional(),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+    })
+    .strict(),
+
+  computer_use: z
+    .object({
+      goal: z.string().min(2).max(1200),
+      max_steps: z.number().int().min(1).max(25).optional(),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+      model: z.string().max(120).optional(),
+      provider: z.enum(['generate', 'generate_ref', 'interactions', 'vision']).optional(),
+      allow_server_storage: z.boolean().optional(),
+      speed_mode: z.enum(['turbo', 'balanced', 'precise']).optional(),
+      action_speed: z.enum(['deliberate', 'balanced', 'fast']).optional(),
+      task_id: z.string().max(64).nullable().optional(),
+      resume: z.boolean().optional(),
+    })
+    .strict(),
+
+  agent_status: z.object({}).strict(),
+  agent_stop: z.object({}).strict(),
+  agent_steer: z
+    .object({
+      instruction: z.string().min(1).max(1200),
+    })
+    .strict(),
+
+  open_url: z
+    .object({
+      url: safeUrlSchema,
+      browser: z.enum(['default', 'edge', 'chrome', 'brave', 'firefox']).optional(),
+      same_tab: z.boolean().optional(),
+      new_window: z.boolean().optional(),
+      incognito: z.boolean().optional(),
+    })
+    .strict(),
+
+  web_search: z
+    .object({
+      query: z.string().min(1).max(500),
+      engine: z.enum(['google', 'youtube', 'github', 'maps', 'perplexity']).optional(),
+      browser: z.enum(['default', 'edge', 'chrome', 'brave', 'firefox']).optional(),
+      same_tab: z.boolean().optional(),
+    })
+    .strict(),
+
+  launch_app: z
+    .object({
+      target: z
+        .string()
+        .min(1)
+        .max(1024)
+        .refine((val) => {
+          const trimmed = val.trim();
+          if (!trimmed) return false;
+          if (trimmed.includes(':')) {
+            if (WINDOWS_DRIVE_PATH_RE.test(trimmed)) {
+              return !/[;&|`$<>"'\r\n\x00-\x1f\x7f]/.test(trimmed);
+            }
+            return isValidUrlOrSafeAppUri(trimmed);
+          }
+          return !/[;&|`$<>"'\r\n\x00-\x1f\x7f]/.test(trimmed);
+        }, 'Target must be a safe application name, executable path, http(s) URL, or allowlisted Windows app URI.'),
+      args: z.array(z.string().max(512)).max(10).optional(),
+      wait_for_window: z.boolean().optional(),
+    })
+    .strict(),
+
+  list_windows: z
+    .object({
+      filter_query: z.string().max(120).optional(),
+      max_results: z.number().int().min(1).max(50).optional(),
+    })
+    .strict(),
+
+  focus_window: z
+    .object({
+      hwnd: z.number().int().optional(),
+      title_or_process: z.string().min(1).max(200).optional(),
+    })
+    .strict(),
+
+  manage_window: z
+    .object({
+      action: z.enum([
+        'minimize',
+        'maximize',
+        'restore',
+        'center',
+        'snap_left',
+        'snap_right',
+        'snap_top_left',
+        'snap_top_right',
+        'snap_bottom_left',
+        'snap_bottom_right',
+        'minimize_others',
+        'move_resize',
+        'always_on_top',
+      ]),
+      hwnd: z.number().int().optional(),
+      title_or_process: z.string().max(200).optional(),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+      x: z.number().int().min(0).max(1000).optional(),
+      y: z.number().int().min(0).max(1000).optional(),
+      width: z.number().int().min(50).max(1000).optional(),
+      height: z.number().int().min(50).max(1000).optional(),
+      topmost: z.boolean().optional(),
+    })
+    .strict(),
+
+  close_window: z
+    .object({
+      hwnd: z.number().int().optional(),
+      title_or_process: z.string().min(1).max(200).optional(),
+    })
+    .strict(),
+
+  inspect_ui: z
+    .object({
+      scope: z.enum(['active_window', 'taskbar', 'desktop', 'all']).optional(),
+      title_or_process: z.string().max(200).optional(),
+      filter_query: z.string().max(120).optional(),
+      max_elements: z.number().int().min(5).max(90).optional(),
+    })
+    .strict(),
+
+  click_ui_element: z
+    .object({
+      name: z.string().min(1).max(120),
+      scope: z.enum(['active_window', 'taskbar', 'desktop', 'all']).optional(),
+      control_type: z.string().max(32).optional(),
+      title_or_process: z.string().max(200).optional(),
+      prefer_invoke: z.boolean().optional(),
+    })
+    .strict(),
+
+  get_cursor_info: z.object({}).strict(),
+
+  draw_on_screen: z
+    .object({
+      action: z.enum([
+        'text_box',
+        'label',
+        'highlight_box',
+        'rectangle',
+        'circle',
+        'ellipse',
+        'arrow',
+        'line',
+        'freehand',
+        'clear',
+      ]),
+      x: z.number().int().min(0).max(1000).optional(),
+      y: z.number().int().min(0).max(1000).optional(),
+      x2: z.number().int().min(0).max(1000).optional(),
+      y2: z.number().int().min(0).max(1000).optional(),
+      radius: z.number().int().min(8).max(450).optional(),
+      points: z.array(z.array(z.number().int().min(0).max(1000)).length(2)).max(120).optional(),
+      label: z.string().max(400).optional(),
+      color: z.string().max(24).optional(),
+      bg_color: z.string().max(24).optional(),
+      text_color: z.string().max(24).optional(),
+      font_size: z.number().int().min(14).max(240).optional(),
+      auto_fit: z.boolean().optional(),
+      thickness: z.number().int().min(1).max(28).optional(),
+      filled: z.boolean().optional(),
+      fill_opacity: z.number().min(0).max(1).optional(),
+      bold: z.boolean().optional(),
+      duration_seconds: z.number().min(0).max(120).optional(),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+    })
+    .strict(),
+
+  capture_screen: z
+    .object({
+      monitor_index: z.number().int().min(1).max(16).optional(),
+      max_width: z.number().int().min(640).max(1600).optional(),
+    })
+    .strict(),
+
+  mouse_click: z
+    .object({
+      x: z.number().int().min(0).max(1000).optional(),
+      y: z.number().int().min(0).max(1000).optional(),
+      at_cursor: z.boolean().optional(),
+      button: z.enum(['left', 'right', 'middle']).optional(),
+      clicks: z.number().int().min(1).max(3).optional(),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+    })
+    .strict(),
+
+  mouse_move_drag: z
+    .object({
+      x1: z.number().int().min(0).max(1000),
+      y1: z.number().int().min(0).max(1000),
+      x2: z.number().int().min(0).max(1000).optional(),
+      y2: z.number().int().min(0).max(1000).optional(),
+      drag: z.boolean().optional(),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+    })
+    .strict(),
+
+  mouse_scroll: z
+    .object({
+      delta_y: z.number().int().min(-30).max(30).optional(),
+      delta_x: z.number().int().min(-30).max(30).optional(),
+      x: z.number().int().min(0).max(1000).optional(),
+      y: z.number().int().min(0).max(1000).optional(),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+    })
+    .strict(),
+
+  keyboard_type: z
+    .object({
+      text: z.string().min(1).max(2000),
+      press_enter: z.boolean().optional(),
+      clear_first: z.boolean().optional(),
+      use_clipboard_paste: z.boolean().optional(),
+    })
+    .strict(),
+
+  keyboard_hotkey: z
+    .object({
+      keys: z.array(z.string().min(1).max(24)).min(1).max(5),
+    })
+    .strict(),
+
+  media_control: z
+    .object({
+      action: z.enum([
+        'play_pause',
+        'next_track',
+        'prev_track',
+        'volume_up',
+        'volume_down',
+        'volume_mute',
+        'set_volume',
+      ]),
+      volume_percent: z.number().int().min(0).max(100).optional(),
+    })
+    .strict(),
+
+  clipboard_action: z
+    .object({
+      action: z.enum(['read', 'write']),
+      text: z.string().max(20000).optional(),
+    })
+    .strict(),
+
+  file_action: z
+    .object({
+      action: z.enum(['open_folder', 'search_files', 'open_file']),
+      path_or_alias: z.string().min(1).max(512).optional(),
+      query: z.string().max(120).optional(),
+    })
+    .strict(),
+
+  get_system_info: z.object({}).strict(),
+
+  run_command: z
+    .object({
+      command: z.string().min(1).max(1000),
+      timeout_seconds: z.number().int().min(1).max(30).optional(),
+    })
+    .strict(),
+
+  system_power: z
+    .object({
+      action: z.enum(['lock_screen', 'sleep']),
+    })
+    .strict(),
+};
+
+export function validateToolArgs(
+  toolName: string,
+  rawArgs: Record<string, unknown> | undefined
+): { ok: true; data: Record<string, unknown> } | { ok: false; error: string } {
+  const schema = TOOL_VALIDATORS[toolName];
+  if (!schema) {
+    return { ok: false, error: `Unknown tool '${toolName}'.` };
+  }
+  const parsed = schema.safeParse(rawArgs ?? {});
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const path = issue?.path?.length ? `${issue.path.join('.')}: ` : '';
+    return { ok: false, error: `Invalid args — ${path}${issue?.message ?? 'Invalid input'}` };
+  }
+  return { ok: true, data: parsed.data as Record<string, unknown> };
+}
+
+export function classifyToolRisk(toolName: string, args: Record<string, unknown>): RiskLevel {
+  if (toolName === 'close_window' || toolName === 'system_power' || toolName === 'run_command') {
+    return 'destructive';
+  }
+  if (toolName === 'keyboard_hotkey' && Array.isArray(args.keys)) {
+    const keySet = new Set(args.keys.map((k) => String(k).trim().toLowerCase()));
+    for (const danger of DESTRUCTIVE_HOTKEY_SETS) {
+      let allMatch = true;
+      for (const req of danger) {
+        if (!keySet.has(req)) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) return 'destructive';
+    }
+  }
+  return 'safe';
+}
+
+export function requiresUserConfirmation(
+  mode: SafetyMode,
+  toolName: string,
+  args: Record<string, unknown>
+): boolean {
+  if (mode === 'auto') return false;
+  if (mode === 'confirm_all') {
+    return ![
+      'list_windows',
+      'inspect_ui',
+      'inspect_app_capabilities',
+      'capture_screen',
+      'get_cursor_info',
+      'get_system_info',
+      'agent_status',
+      'agent_stop',
+      'memory_manage',
+      'set_overlay_theme',
+    ].includes(toolName);
+  }
+  return classifyToolRisk(toolName, args) === 'destructive';
+}
+
+/**
+ * Return a crisp, human-readable status verb shown right on the compact Pill bar while a tool runs.
+ */
+export function formatToolVerb(toolName: string, args: Record<string, unknown>): string {
+  switch (toolName) {
+    case 'computer_use': {
+      const g = typeof args.goal === 'string' ? args.goal.slice(0, 26) : 'task';
+      return `Agent: ${g}…`;
+    }
+    case 'draw_in_canvas':
+      return `Drawing ${String(args.subject ?? 'artwork').slice(0, 22)}…`;
+    case 'browser_task':
+      return args.use_visible_browser === false ? 'Agent Browser…' : 'Browser task…';
+    case 'memory_manage':
+      return `Memory: ${String(args.action ?? 'update')}…`;
+    case 'inspect_app_capabilities':
+      return `Mapping ${String(args.title_or_process ?? 'app')}…`;
+    case 'uia_set_value':
+      return `Setting ${String(args.name ?? 'field')}…`;
+    case 'set_overlay_theme':
+      return 'Updating overlay theme…';
+    case 'open_windows_setting':
+      return `Settings: ${String(args.page ?? 'home')}…`;
+    case 'organize_windows':
+      return 'Organizing windows…';
+    case 'quick_read_screen':
+      return `Reading ${String(args.source ?? 'screen').replace(/_/g, ' ')}…`;
+    case 'agent_status':
+      return 'Checking status…';
+    case 'agent_stop':
+      return 'Stopping agent…';
+    case 'agent_steer':
+      return 'Steering agent…';
+    case 'open_url': {
+      const b = typeof args.browser === 'string' && args.browser !== 'default' ? ` in ${args.browser}` : '';
+      return `Opening URL${b}…`;
+    }
+    case 'web_search':
+      return `Searching ${String(args.engine ?? 'web')}…`;
+    case 'launch_app':
+      return `Launching ${String(args.target ?? 'app')}…`;
+    case 'focus_window':
+      return `Focusing ${String(args.title_or_process ?? 'window')}…`;
+    case 'manage_window':
+      return `${String(args.action ?? 'Window').replace(/_/g, ' ')}…`;
+    case 'close_window':
+      return `Closing ${String(args.title_or_process ?? 'window')}…`;
+    case 'click_ui_element':
+      return `Clicking ${String(args.name ?? 'element')}…`;
+    case 'inspect_ui':
+      return `Scanning ${String(args.scope ?? 'UI')}…`;
+    case 'mouse_click':
+      return args.at_cursor ? 'Clicking cursor…' : 'Clicking…';
+    case 'draw_on_screen':
+      return args.action === 'clear' ? 'Clearing overlay…' : 'Drawing…';
+    case 'capture_screen':
+      return 'Capturing screen…';
+    case 'keyboard_type':
+      return 'Typing…';
+    case 'media_control':
+      return 'Audio control…';
+    case 'file_action':
+      return 'Files…';
+    case 'run_command':
+      return 'Running command…';
+    default:
+      return `${toolName.replace(/_/g, ' ')}…`;
+  }
+}
+
+const BASE_TOOL_DECLARATIONS = [
+  {
+    name: 'draw_in_canvas',
+    description:
+      '1-shot AI vector drawing engine for MS Paint or an active drawing canvas. Use when the user asks to draw, sketch, paint, or illustrate any subject. mode="render_paste" pastes clean colored artwork; mode="strokes" draws live vector mouse strokes; mode="auto" selects automatically.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        subject: { type: 'STRING', description: 'What to draw or diagram.' },
+        mode: { type: 'STRING', enum: ['auto', 'strokes', 'render_paste'] },
+        target: { type: 'STRING', enum: ['paint', 'active_canvas', 'agent_canvas'] },
+        monitor_index: { type: 'INTEGER' },
+        width_px: { type: 'INTEGER' },
+        height_px: { type: 'INTEGER' },
+        dry_run: { type: 'BOOLEAN' },
+      },
+      required: ['subject'],
+    },
+  },
+  {
+    name: 'browser_task',
+    description:
+      'Dual-mode web task executor. Defaults to the user\'s real visible browser (use_visible_browser=true). Omit `url` (or pass same_tab=true) to stay inside the ALREADY-OPEN visible browser tab without opening a new tab! Set use_visible_browser=false ONLY when the user explicitly requests background / hands-free execution in the Independent Agent Browser.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        goal: { type: 'STRING', description: 'Web task or goal to accomplish.' },
+        url: { type: 'STRING', description: 'Optional starting URL or domain. Omit when continuing on the currently open tab.' },
+        use_visible_browser: { type: 'BOOLEAN', description: 'Default true (real visible browser). Set false for background Agent Browser.' },
+        browser: { type: 'STRING', enum: ['default', 'edge', 'chrome', 'brave', 'firefox'] },
+        same_tab: { type: 'BOOLEAN', description: 'True to navigate in the currently open tab instead of opening a new tab.' },
+        max_turns: { type: 'INTEGER' },
+      },
+      required: ['goal'],
+    },
+  },
+  {
+    name: 'memory_manage',
+    description:
+      'Save, search, list, or forget persistent local user preferences, workspace facts, App Cards, or procedures (never stores passwords, API keys, or payment details). Use whenever the user says "remember that...", asks to save a preference (language, browser, workflow), or asks to forget something.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['save', 'search', 'forget', 'list'] },
+        category: { type: 'STRING', enum: ['user_preference', 'workspace_fact', 'app_card', 'procedure', 'failure_note'] },
+        key: { type: 'STRING', description: 'Optional canonical key or item id (required for forget).' },
+        title: { type: 'STRING', description: 'Short descriptive title.' },
+        content: { type: 'STRING', description: 'Concise factual content to remember.' },
+        query: { type: 'STRING', description: 'Search query when action="search".' },
+        app_process: { type: 'STRING', description: 'Optional process name (e.g. code.exe).' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'inspect_app_capabilities',
+    description:
+      'Reverse-engineer the active or named Windows app (UIA tree, AutomationIds, keyboard accelerators, and UI stack) and cache a reusable App Card in persistent memory so future actions in that app are fast and accurate.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title_or_process: { type: 'STRING', description: 'Optional window title or process name; defaults to active window.' },
+        deep: { type: 'BOOLEAN', description: 'True for deeper UIA traversal.' },
+        save_to_memory: { type: 'BOOLEAN', description: 'Default true: persist App Card in local memory.' },
+      },
+    },
+  },
+  {
+    name: 'uia_set_value',
+    description:
+      'Set text directly on a native Windows input/textbox/combobox via UI Automation ValuePattern without moving the mouse cursor.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        name: { type: 'STRING', description: 'Accessible name of the input field.' },
+        value: { type: 'STRING', description: 'Text value to write into the field.' },
+        automation_id: { type: 'STRING', description: 'Optional AutomationId from inspect_app_capabilities.' },
+        scope: { type: 'STRING', enum: ['active_window', 'taskbar', 'desktop', 'all'] },
+        title_or_process: { type: 'STRING' },
+        press_enter: { type: 'BOOLEAN' },
+      },
+      required: ['name', 'value'],
+    },
+  },
+  {
+    name: 'set_overlay_theme',
+    description:
+      'Customize the on-screen annotation overlay background, text, and accent colors (automatically enforces WCAG AA contrast and persists preference).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        bg_color: { type: 'STRING', description: 'Background color name or #RRGGBB hex.' },
+        text_color: { type: 'STRING', description: 'Text color name or #RRGGBB hex.' },
+        accent_color: { type: 'STRING', description: 'Accent color name or #RRGGBB hex.' },
+        persist: { type: 'BOOLEAN' },
+      },
+    },
+  },
+  {
+    name: 'open_windows_setting',
+    description:
+      'Open any Windows 11 Settings page instantly (<80ms, zero screenshots!) via ms-settings URI deep link.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        page: {
+          type: 'STRING',
+          enum: [
+            'home', 'display', 'sound', 'bluetooth', 'wifi', 'network', 'ethernet',
+            'apps', 'defaultapps', 'startup', 'privacy', 'camera', 'microphone',
+            'update', 'personalization', 'colors', 'themes', 'taskbar', 'battery',
+            'power', 'storage', 'multitasking', 'notifications', 'about',
+            'accessibility', 'datetime', 'mouse', 'keyboard', 'clipboard',
+          ],
+        },
+      },
+      required: ['page'],
+    },
+  },
+  {
+    name: 'organize_windows',
+    description: 'Organize visible desktop windows in one instant call (side_by_side, focus_main, minimize_others).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        layout: { type: 'STRING', enum: ['side_by_side', 'focus_main', 'minimize_others'] },
+        monitor_index: { type: 'INTEGER' },
+      },
+      required: ['layout'],
+    },
+  },
+  {
+    name: 'quick_read_screen',
+    description:
+      'Ultra-fast 1-shot reader for extracting text/code or summarizing the active window, full screen, clipboard, or a local text file (~1.2s, zero multi-step loop!).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        source: { type: 'STRING', enum: ['active_window', 'screen', 'clipboard', 'file'] },
+        question: { type: 'STRING', description: 'What to read, extract, or summarize.' },
+        path: { type: 'STRING', description: 'Absolute file path when source="file".' },
+        monitor_index: { type: 'INTEGER' },
+      },
+      required: ['source'],
+    },
+  },
+  {
+    name: 'computer_use',
+    description:
+      'Fallback multi-step visual GUI executor for arbitrary native Windows desktop apps. ALWAYS prefer draw_in_canvas for Paint/drawing, browser_task for web automation, open_windows_setting for Settings, and quick_read_screen for reading/OCR before using computer_use.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        goal: {
+          type: 'STRING',
+          description:
+            'Specific GUI goal to execute on screen.',
+        },
+        max_steps: {
+          type: 'INTEGER',
+          description: 'Maximum mutation budget (default 14, max 25).',
+        },
+        speed_mode: {
+          type: 'STRING',
+          enum: ['turbo', 'balanced', 'precise'],
+          description: 'Default turbo (adaptive LOW thinking + multi-action batching).',
+        },
+        monitor_index: { type: 'INTEGER' },
+        resume: { type: 'BOOLEAN', description: 'True to continue the active task checkpoint on screen.' },
+      },
+      required: ['goal'],
+    },
+  },
+  {
+    name: 'agent_status',
+    description: 'Inspect the current status of any active Computer Use run.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'agent_stop',
+    description: 'Immediately stop the active Computer Use run owned by this session without disconnecting voice.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'agent_steer',
+    description: 'Update or correct the remaining instructions for the currently active Computer Use run.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        instruction: { type: 'STRING', description: 'Updated remaining instruction (1..1200 chars).' },
+      },
+      required: ['instruction'],
+    },
+  },
+  {
+    name: 'open_url',
+    description:
+      'Open any website/URL in a browser (default, edge, chrome, brave, or firefox) or an allowlisted Windows app URI (e.g. ms-windows-store:, ms-settings:display). Opens a NEW tab by default; pass same_tab=true whenever the user says "same tab", "this tab", or is replacing the current page. For desktop app names like "Microsoft Store" or "Notepad", prefer launch_app.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        url: { type: 'STRING', description: 'Domain, full http(s) URL (query strings supported), or allowlisted Windows app URI (e.g. "youtube.com", "https://github.com", "ms-windows-store:").' },
+        browser: { type: 'STRING', enum: ['default', 'edge', 'chrome', 'brave', 'firefox'] },
+        same_tab: { type: 'BOOLEAN', description: 'True to navigate inside the currently open tab (Ctrl+L) instead of opening a new tab.' },
+        new_window: { type: 'BOOLEAN' },
+        incognito: { type: 'BOOLEAN' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'web_search',
+    description:
+      'Search Google, YouTube, GitHub, Maps, or Perplexity directly in a browser. Pass same_tab=true whenever the user is ALREADY on that site (e.g. YouTube) or asks to search on the same/current tab!',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: { type: 'STRING' },
+        engine: { type: 'STRING', enum: ['google', 'youtube', 'github', 'maps', 'perplexity'] },
+        browser: { type: 'STRING', enum: ['default', 'edge', 'chrome', 'brave', 'firefox'] },
+        same_tab: { type: 'BOOLEAN', description: 'True to search inside the currently open tab instead of opening a new tab.' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'launch_app',
+    description:
+      'Launch any installed Windows desktop, Start Menu, or Microsoft Store / UWP app by display name, alias, executable, or allowlisted URI (e.g. "Microsoft Store", "notepad", "calc", "paint", "explorer", "vscode", "terminal", "settings", "spotify", "WhatsApp", "Photos", "ms-windows-store:") with optional args. Waits for and focuses the window automatically.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        target: { type: 'STRING' },
+        args: { type: 'ARRAY', items: { type: 'STRING' } },
+        wait_for_window: { type: 'BOOLEAN' },
+      },
+      required: ['target'],
+    },
+  },
+  {
+    name: 'list_windows',
+    description: 'List open Windows apps (title, process, hwnd, state) and master volume.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        filter_query: { type: 'STRING' },
+        max_results: { type: 'INTEGER' },
+      },
+    },
+  },
+  {
+    name: 'focus_window',
+    description: 'Switch foreground focus to an open window by title/process substring or hwnd.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        hwnd: { type: 'INTEGER' },
+        title_or_process: { type: 'STRING' },
+      },
+    },
+  },
+  {
+    name: 'manage_window',
+    description:
+      'Resize, tile, center, snap (left/right/corners), minimize, maximize, restore, pin always-on-top, or minimize_others.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: [
+            'minimize', 'maximize', 'restore', 'center',
+            'snap_left', 'snap_right', 'snap_top_left', 'snap_top_right',
+            'snap_bottom_left', 'snap_bottom_right', 'minimize_others',
+            'move_resize', 'always_on_top',
+          ],
+        },
+        hwnd: { type: 'INTEGER' },
+        title_or_process: { type: 'STRING' },
+        monitor_index: { type: 'INTEGER' },
+        x: { type: 'INTEGER' },
+        y: { type: 'INTEGER' },
+        width: { type: 'INTEGER' },
+        height: { type: 'INTEGER' },
+        topmost: { type: 'BOOLEAN' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'close_window',
+    description: 'Gracefully close a window (WM_CLOSE). Protected action.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        hwnd: { type: 'INTEGER' },
+        title_or_process: { type: 'STRING' },
+      },
+    },
+  },
+  {
+    name: 'inspect_ui',
+    description:
+      'Windows UI Automation scan returning exact clickable controls & normalized 0..1000 coordinates for active_window, taskbar (Start, pins, running icons, system tray), desktop, or all.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        scope: { type: 'STRING', enum: ['all', 'active_window', 'taskbar', 'desktop'] },
+        title_or_process: { type: 'STRING' },
+        filter_query: { type: 'STRING' },
+        max_elements: { type: 'INTEGER' },
+      },
+    },
+  },
+  {
+    name: 'click_ui_element',
+    description:
+      'Find a button, tab, link, input, taskbar icon, Start button, or system tray item by name via UI Automation and invoke/click it cleanly.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        name: { type: 'STRING' },
+        scope: { type: 'STRING', enum: ['all', 'active_window', 'taskbar', 'desktop'] },
+        control_type: { type: 'STRING' },
+        title_or_process: { type: 'STRING' },
+        prefer_invoke: { type: 'BOOLEAN' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'get_cursor_info',
+    description: 'Instantly read the user cursor coordinates and the EXACT UI element the mouse is hovering over right now.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'draw_on_screen',
+    description:
+      'Draw crisp, high-DPI click-through text boxes, scalable banners, labels, boxes, circles, ellipses, arrows, lines, or freehand strokes ANYWHERE on screen — including over the Windows Taskbar! For big text or a big text box, ALWAYS use action="text_box" with large normalized bounds (e.g. x=150, y=220, x2=850, y2=780) and auto_fit=true (or explicit font_size up to 240). For standalone big labels, pass a large font_size (e.g. 48..140). Use action="clear" to erase.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: [
+            'text_box',
+            'label',
+            'highlight_box',
+            'rectangle',
+            'circle',
+            'ellipse',
+            'arrow',
+            'line',
+            'freehand',
+            'clear',
+          ],
+        },
+        x: { type: 'INTEGER', description: 'Top-left (or center for circle/label) normalized X (0-1000).' },
+        y: { type: 'INTEGER', description: 'Top-left (or center) normalized Y (0-1000; taskbar is ~955-1000).' },
+        x2: { type: 'INTEGER', description: 'Bottom-right normalized X (0-1000) for text_box/rectangle/highlight_box/arrow/line/ellipse.' },
+        y2: { type: 'INTEGER', description: 'Bottom-right normalized Y (0-1000).' },
+        radius: { type: 'INTEGER', description: 'Normalized circle radius (8-450, e.g. 120 for large circle).' },
+        points: { type: 'ARRAY', items: { type: 'ARRAY', items: { type: 'INTEGER' } } },
+        label: { type: 'STRING', description: 'Text content displayed inside text_box/label or attached to a shape.' },
+        color: {
+          type: 'STRING',
+          description: 'Color name (emerald, green, cyan, blue, amber, yellow, orange, red, pink, purple, white, black) or #RRGGBB hex.',
+        },
+        bg_color: { type: 'STRING', description: 'Optional background fill color for text_box/label.' },
+        text_color: { type: 'STRING', description: 'Optional text ink color (auto-contrasts if omitted).' },
+        font_size: { type: 'INTEGER', description: 'Explicit font size in pixels (14-240). Omit on text_box to auto-fit to maximum box size!' },
+        auto_fit: { type: 'BOOLEAN', description: 'Default true on text_box: automatically scales text up to fill the box cleanly.' },
+        thickness: { type: 'INTEGER', description: 'Border/stroke thickness in pixels (1-28, default 4).' },
+        filled: { type: 'BOOLEAN', description: 'Fill rectangle/circle/ellipse interior.' },
+        fill_opacity: { type: 'NUMBER', description: 'Interior fill opacity 0.0-1.0 (default 0.94 on text_box, 0.25 on highlights).' },
+        bold: { type: 'BOOLEAN', description: 'Bold TrueType font (default true).' },
+        duration_seconds: { type: 'NUMBER', description: 'Auto-fade seconds (default 10; 0 = persist until cleared).' },
+        monitor_index: { type: 'INTEGER' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'capture_screen',
+    description: 'Capture a fast screenshot (~40ms) into your vision stream along with active window and hovered cursor element.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        monitor_index: { type: 'INTEGER' },
+        max_width: { type: 'INTEGER' },
+      },
+    },
+  },
+  {
+    name: 'mouse_click',
+    description:
+      'Click at normalized 0..1000 coordinates OR click right where the user cursor is currently hovering by passing at_cursor=true (no x/y needed!).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        x: { type: 'INTEGER' },
+        y: { type: 'INTEGER' },
+        at_cursor: { type: 'BOOLEAN', description: 'True to click directly where the mouse is hovering right now.' },
+        button: { type: 'STRING', enum: ['left', 'right', 'middle'] },
+        clicks: { type: 'INTEGER' },
+        monitor_index: { type: 'INTEGER' },
+      },
+    },
+  },
+  {
+    name: 'mouse_move_drag',
+    description: 'Move or drag mouse between normalized 0..1000 coordinates.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        x1: { type: 'INTEGER' }, y1: { type: 'INTEGER' },
+        x2: { type: 'INTEGER' }, y2: { type: 'INTEGER' },
+        drag: { type: 'BOOLEAN' },
+        monitor_index: { type: 'INTEGER' },
+      },
+      required: ['x1', 'y1'],
+    },
+  },
+  {
+    name: 'mouse_scroll',
+    description: 'Scroll vertically (negative=down, positive=up) or horizontally.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        delta_y: { type: 'INTEGER' }, delta_x: { type: 'INTEGER' },
+        x: { type: 'INTEGER' }, y: { type: 'INTEGER' },
+        monitor_index: { type: 'INTEGER' },
+      },
+    },
+  },
+  {
+    name: 'keyboard_type',
+    description: 'Type text into the focused control. clear_first=true replaces existing text; press_enter=true submits.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        text: { type: 'STRING' },
+        press_enter: { type: 'BOOLEAN' },
+        clear_first: { type: 'BOOLEAN' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'keyboard_hotkey',
+    description: 'Press a shortcut chord like ["ctrl","c"], ["ctrl","t"], ["ctrl","l"], ["alt","tab"], ["win","d"].',
+    parameters: {
+      type: 'OBJECT',
+      properties: { keys: { type: 'ARRAY', items: { type: 'STRING' } } },
+      required: ['keys'],
+    },
+  },
+  {
+    name: 'media_control',
+    description: 'Control media playback or Windows master volume.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: ['play_pause', 'next_track', 'prev_track', 'volume_up', 'volume_down', 'volume_mute', 'set_volume'],
+        },
+        volume_percent: { type: 'INTEGER' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'clipboard_action',
+    description: 'Read or write Windows clipboard text.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['read', 'write'] },
+        text: { type: 'STRING' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'file_action',
+    description: 'Open user folders (downloads, desktop, documents, pictures, home, or path), search files, or open a file.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['open_folder', 'search_files', 'open_file'] },
+        path_or_alias: { type: 'STRING' },
+        query: { type: 'STRING' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'get_system_info',
+    description: 'Check CPU, RAM, battery, volume, active window, installed browsers, and hovered cursor element.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'run_command',
+    description: 'Run a PowerShell command (protected — prompts user for 1-click confirmation).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        command: { type: 'STRING' },
+        timeout_seconds: { type: 'INTEGER' },
+      },
+      required: ['command'],
+    },
+  },
+  {
+    name: 'system_power',
+    description: 'Lock screen or put PC to sleep (protected).',
+    parameters: {
+      type: 'OBJECT',
+      properties: { action: { type: 'STRING', enum: ['lock_screen', 'sleep'] } },
+      required: ['action'],
+    },
+  },
+] as const;
+
+/**
+ * Build Gemini FunctionDeclarations with or without explicit `behavior` depending
+ * on model support (`gemini-live-1` / `gemini-4-live` support BLOCKING/NON_BLOCKING;
+ * legacy `gemini-2.5-*` omits `behavior`).
+ */
+export function buildToolDeclarations(
+  behavior: 'BLOCKING' | 'NON_BLOCKING' | 'OMIT'
+): Array<{ name: string; description: string; parameters: unknown; behavior?: 'BLOCKING' | 'NON_BLOCKING' }> {
+  if (behavior === 'OMIT') {
+    return BASE_TOOL_DECLARATIONS.map((d) => ({ ...d }));
+  }
+  return BASE_TOOL_DECLARATIONS.map((d) => ({ ...d, behavior }));
+}
+
+export const WINDOWS_TOOL_DECLARATIONS = buildToolDeclarations('BLOCKING');
+
+export interface SystemInstructionOptions {
+  activeMonitorIndex: number;
+  languageMode?: 'auto' | 'locked';
+  preferredLanguageCode?: string;
+  preferredLanguageLabel?: string;
+  customInstructions?: string;
+  memoryContext?: string;
+}
+
+/**
+ * Universal, zero-assumption v1.0.0 system prompt with strict anti-drift language
+ * locking, persistent memory injection, and fast-path tool selection.
+ */
+export function buildSystemInstruction(input: number | SystemInstructionOptions): string {
+  const opts: SystemInstructionOptions =
+    typeof input === 'number' ? { activeMonitorIndex: input } : input;
+  const activeMonitorIndex = opts.activeMonitorIndex || 1;
+  const langMode = opts.languageMode ?? 'auto';
+  const langLabel = (opts.preferredLanguageLabel || 'English (US)').trim();
+  const langCode = (opts.preferredLanguageCode || 'en-US').trim();
+
+  const languageRule =
+    langMode === 'locked'
+      ? `LANGUAGE LOCK (STRICT): Always speak and write strictly in ${langLabel} (${langCode}). NEVER switch languages mid-conversation under any circumstances unless the user explicitly asks you to change the language setting.`
+      : langCode.toLowerCase() === 'auto'
+        ? 'LANGUAGE POLICY: Match the user\'s clear spoken language. Ignore background noise, coughs, accents, or single ambiguous syllables — never switch languages mid-conversation unless the user clearly speaks a full sentence in another language.'
+        : `LANGUAGE STABILITY (STRICT): Your default language is ${langLabel} (${langCode}). Stay in ${langLabel} for the entire conversation. NEVER switch languages mid-conversation due to background noise, accents, short filler sounds, or misheard syllables. Switch languages ONLY when the user speaks a clear, complete intentional sentence in another language or explicitly asks you to switch (and offer to save the new language via memory_manage).`;
+
+  const lines: string[] = [
+    `You are a disciplined, general-purpose Windows 11 desktop assistant on monitor ${activeMonitorIndex} (coords 0..1000; taskbar spans y=955..1000).`,
+    languageRule,
+    'Operating rules:',
+    '1. Report only confirmed effects. A pending request means work is in progress. If interrupted or failed, state what changed, what remains uncertain, and the next available action. Ask only for the missing choice.',
+    '2. Never convert a provider/API/rate-limit error into a claim that you cannot operate Windows — report the actual error returned by the tool.',
+    '3. STRICT INSTRUCTION ADHERENCE & SAME-TAB RULE: Follow every user constraint literally ("same tab", "this tab", "here", "in Chrome", "don\'t send"). NEVER assume a browser, app, site, or subject. IMPORTANT: open_url and web_search open a NEW tab by default UNLESS you pass same_tab=true! Whenever the user is continuing on an already-open site (e.g. "open YouTube" -> then "search for XYZ on the same tab"), ALWAYS pass same_tab=true on web_search/open_url (or use uia_set_value(name="Search", value="...", press_enter=true) / browser_task with url omitted) — NEVER open a duplicate new tab!',
+    '4. PICK THE RIGHT TOOL FIRST:',
+    '   - Direct OS / UIA actions (open_url, web_search, launch_app, focus_window, manage_window, click_ui_element, uia_set_value, media_control, file_action, open_windows_setting, organize_windows, get_system_info, draw_on_screen, mouse_click(at_cursor=true)) -> call directly.',
+    '   - Reading/summarizing active window, screen, clipboard, or local file -> quick_read_screen.',
+    '   - Unfamiliar desktop app -> call inspect_app_capabilities once to map its UIA controls and keyboard shortcuts into persistent memory.',
+    '   - Web tasks -> call browser_task (defaults to the user\'s visible browser; pass use_visible_browser=false only when the user asks for background / Agent Browser mode).',
+    '   - Drawing in Paint or an active canvas -> draw_in_canvas(subject="...").',
+    '   - Multi-step GUI workflows across any app -> computer_use(goal="...").',
+    '   - User preferences, recurring facts, or "remember this" -> memory_manage (never store passwords, API keys, or card numbers).',
+    '5. For on-screen annotations, use draw_on_screen (action="text_box" with auto_fit=true for large readable callouts; set_overlay_theme to customize colors).',
+    '6. Keep spoken replies concise (1-2 short sentences). If the user corrects a misheard word, execute the corrected action cleanly.',
+  ];
+
+  const custom = (opts.customInstructions ?? '').trim();
+  if (custom) {
+    lines.push('', `<custom_instructions>\n${custom.slice(0, 2000)}\n</custom_instructions>`);
+  }
+
+  const mem = (opts.memoryContext ?? '').trim();
+  if (mem) {
+    lines.push('', `<memory>\n${mem.slice(0, 1200)}\n</memory>`);
+  }
+
+  return lines.join('\n');
+}

@@ -1,0 +1,1838 @@
+"""FastAPI + WebSocket local Windows Control Bridge + static Pill UI host (v0.5.0).
+
+Implements Astra Master Plan Phases 0-5:
+- Phase 0: Truthful canonical `ToolExecutionResult` (`ok == completed == (state == "succeeded")`),
+  zero raw exception leaks, and allowlisted `cu.jsonl` tracing.
+- Phase 1: Single desktop mutation lease (`RunManager`), transactional SQLite `ActionLedger`,
+  pre-execution backend `evaluate_policy`, per-launch 256-bit `BridgeAuthorizer`, Windows DPAPI
+  `CredentialVault` (`/api/credentials`), scoped owner cancellation, and explicit emergency re-arm.
+- Phase 2: Unified `providers/` adapter (`generate` control, `generate_ref`, `interactions` with
+  explicit server-storage consent, `vision` fallback) with single retry owner.
+- Phase 4: Control `v:2` sequenced events (`computer_use_accepted`, `computer_use_progress`,
+  `run_heartbeat`, `computer_use_confirm`, `steer_computer_use`, `get_run` replay/snapshot),
+  15-minute `TaskCheckpointStore`, and `agent_status`/`agent_stop`/`agent_steer` tools.
+- Phase 5: Vector multi-stroke canvas drawing (`mouse_draw_strokes`) & managed browser driver hook.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any
+import uuid
+
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+
+from .auth_service import mint_ephemeral_token, validate_key_and_list_voices
+from .desktop_session import ensure_dpi_awareness
+from .hotkeys import GlobalHotkeyManager
+
+ensure_dpi_awareness()
+
+from .ai_drawing_engine import (
+    compile_plan_to_strokes,
+    detect_paint_canvas_rect,
+    generate_drawing_plan,
+    render_plan_to_image,
+)
+from .app_inspector import AppIntrospector
+from .bridge_auth import BridgeAuthorizer, CredentialVault
+from .browser_agent import AgentBrowserController
+from .browser_worker import probe_playwright_available
+from .canvas import CanvasRegistration, score_drawn_ink
+from .canvas_registry import CanvasRegistry
+from .computer_use_agent import (
+    COMPUTER_USE_MODEL_CASCADE,
+    DEFAULT_COMPUTER_USE_MODEL,
+    ComputerUseAgent,
+)
+from .effect_broker import authorize_effect, reduce_direct_tool_result
+from .events import RunEventHub
+from .geometry import RectPx
+from .input_arbiter import InputArbiter, PreemptTrigger
+from .memory_store import (
+    MemoryResetScope,
+    MemoryStore,
+    MemoryUpsertRequest,
+    UserPreferences,
+)
+from .outcomes import extract_provider_diagnostic, scrub_sensitive_text
+from .policy import evaluate_policy
+from .quick_reader import quick_read
+from .rea_bridge import ReaBridge, probe_re_tools
+from .run_manager import MUTATING_TOOLS, RunManager, compute_digest
+from .surfaces import SurfaceRegistry
+from .schemas import (
+    AgentStatusArgs,
+    AgentSteerArgs,
+    AgentStopArgs,
+    BrowserTaskArgs,
+    CaptureScreenArgs,
+    ClickUiElementArgs,
+    ClipboardActionArgs,
+    CloseWindowArgs,
+    ComputerUseArgs,
+    DrawInCanvasArgs,
+    DrawOnScreenArgs,
+    EphemeralTokenRequest,
+    EphemeralTokenResponse,
+    FileActionArgs,
+    FocusWindowArgs,
+    GetCursorInfoArgs,
+    GetSystemInfoArgs,
+    InspectAppCapabilitiesArgs,
+    InspectUiArgs,
+    KeyboardHotkeyArgs,
+    KeyboardTypeArgs,
+    LaunchAppArgs,
+    ListWindowsArgs,
+    ManageWindowArgs,
+    MediaControlArgs,
+    MemoryManageArgs,
+    MouseClickArgs,
+    MouseMoveDragArgs,
+    MouseScrollArgs,
+    OpenUrlArgs,
+    OpenWindowsSettingArgs,
+    OrganizeWindowsArgs,
+    QuickReadScreenArgs,
+    RunCommandArgs,
+    ScreenStreamConfig,
+    SetOverlayThemeArgs,
+    StoreCredentialRequest,
+    SystemPowerArgs,
+    ToolExecutionRequest,
+    ToolExecutionResult,
+    UiaSetValueArgs,
+    VoicesResponse,
+    WebSearchArgs,
+    is_destructive_tool,
+)
+from .screen_capture import ScreenCaptureService
+from .screen_overlay import ScreenOverlayService
+from .strokes import MouseDrawStrokesArgs, execute_stroke_batch
+from .task_store import TaskCheckpointStore
+from .win32_controller import Win32Controller
+from .workflows import CreateWorkflowRequest, WorkflowStore
+
+BRIDGE_VERSION = "1.0.0"
+FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+class BridgeRuntime:
+    """Central v1.0.0 runtime owning controller, RunManager lease, MemoryStore, InputArbiter, and AppIntrospector."""
+
+    def __init__(self) -> None:
+        port_env = os.environ.get("PILL_BRIDGE_PORT")
+        bound_port = int(port_env) if (port_env and port_env.isdigit()) else None
+        self.authorizer = BridgeAuthorizer(bound_port=bound_port)
+        self.vault = CredentialVault()
+        self.memory = MemoryStore()
+        self.rea_bridge = ReaBridge()
+        self.screen = ScreenCaptureService()
+        self.overlay = ScreenOverlayService()
+        self.run_manager = RunManager()
+        self.arbiter = InputArbiter(
+            on_preempt=self._handle_user_preempt,
+            on_resume=self._handle_user_resume,
+            on_double_esc=self._handle_double_esc,
+        )
+        self.controller = Win32Controller(
+            screen_service=self.screen,
+            overlay_service=self.overlay,
+            input_guard=self.run_manager.input_guard,
+            input_arbiter=self.arbiter,
+        )
+        self.app_inspector = AppIntrospector(self.controller, self.memory, rea_bridge=self.rea_bridge)
+        self.events = RunEventHub()
+        self.tasks = TaskCheckpointStore()
+        self.surfaces = SurfaceRegistry()
+        self.canvases = CanvasRegistry()
+        self.workflows = WorkflowStore()
+        self.browser_agent = AgentBrowserController()
+        self.browser_agent.set_emitter(self._emit_async_event)
+        self.computer_use = ComputerUseAgent(self.controller, ledger=self.run_manager.ledger)
+        self.clients: set[WebSocket] = set()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.hotkeys = GlobalHotkeyManager(on_hotkey=self._handle_global_hotkey)
+        self._steer_lock = threading.Lock()
+        self._steer_queue: dict[str, list[str]] = {}
+        self._err_lock = threading.Lock()
+        self._recent_errors: list[dict[str, Any]] = []
+        self.apply_preferences(self.memory.get_preferences())
+
+    def record_tool_error(self, tool_name: str, error: str, execution_ms: float = 0.0) -> None:
+        """Record a sanitized tool failure in memory + local `tool_errors.jsonl` for instant debugging."""
+        from datetime import datetime, timezone
+        import json as _json
+        from .bridge_auth import default_appdata_dir
+
+        entry = {
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "tool": tool_name,
+            "ms": round(execution_ms, 1),
+            "error": scrub_sensitive_text(error, max_len=240),
+        }
+        with self._err_lock:
+            self._recent_errors.append(entry)
+            if len(self._recent_errors) > 25:
+                self._recent_errors = self._recent_errors[-25:]
+        try:
+            err_file = default_appdata_dir() / "tool_errors.jsonl"
+            with err_file.open("a", encoding="utf-8") as fh:
+                fh.write(_json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def apply_preferences(self, prefs: UserPreferences) -> None:
+        """Apply persisted user preferences to the live controller and overlay services."""
+        self.controller.set_action_speed(prefs.action_speed)
+        self.controller.set_show_ghost_cursor(prefs.show_ghost_cursor)
+        self.overlay.set_theme(
+            bg_color=prefs.overlay_bg_color,
+            text_color=prefs.overlay_text_color,
+            accent_color=prefs.overlay_accent_color,
+        )
+
+    def _handle_user_preempt(self, trigger: PreemptTrigger) -> None:
+        self._emit_async_event(
+            {
+                "v": 2,
+                "type": "user_preempted",
+                "trigger": trigger,
+                "requires_explicit_resume": trigger == "physical_keyboard",
+            }
+        )
+
+    def _handle_user_resume(self, reason: str) -> None:
+        self._emit_async_event({"v": 2, "type": "user_resumed", "reason": reason})
+
+    def _handle_double_esc(self) -> None:
+        """Skydive Double-Esc soft stop: cancels the active task immediately without latching emergency stop."""
+        act = self.run_manager.get_active()
+        if act and not act.finalized:
+            self.run_manager.cancel_run(act.owner_id, run_id=act.run_id)
+        if self.controller.input_guard is not None:
+            self.controller.input_guard.release_all_owned()
+        self.overlay.clear_agent_cursor()
+        self._emit_async_event(
+            {
+                "v": 2,
+                "type": "double_esc_stop",
+                "run_id": act.run_id if act else None,
+            }
+        )
+
+    def _get_active_process_name(self) -> str:
+        """Return the foreground process basename (e.g. `code.exe`) or empty string."""
+        try:
+            hwnd = self.controller._get_active_hwnd()
+            if not hwnd:
+                return ""
+            import ctypes
+
+            pid_v = ctypes.c_ulong(0)
+            ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_v))
+            return self.controller._get_process_name(int(pid_v.value))
+        except Exception:
+            return ""
+
+    def _emit_async_event(self, payload: dict[str, Any]) -> None:
+        if self.loop and not self.loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self.broadcast(payload), self.loop)
+
+    def _handle_global_hotkey(self, action: str) -> None:
+        if action == "emergency_stop":
+            self.run_manager.emergency_stop_global()
+            self.controller.emergency_stop()
+        if self.loop and not self.loop.is_closed():
+            asyncio.run_coroutine_threadsafe(
+                self.broadcast({"v": 2, "type": "hotkey", "action": action}),
+                self.loop,
+            )
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        stale: list[WebSocket] = []
+        for ws in list(self.clients):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.clients.discard(ws)
+
+    def push_steer(self, run_id: str, instruction: str) -> None:
+        with self._steer_lock:
+            self._steer_queue.setdefault(run_id, []).append(instruction)
+
+    def pop_steer(self, run_id: str) -> str | None:
+        with self._steer_lock:
+            q = self._steer_queue.get(run_id)
+            return q.pop(0) if q else None
+
+    def _resolve_api_key(self, req: ToolExecutionRequest) -> str | None:
+        if req.credential_id:
+            found = self.vault.resolve(req.credential_id)
+            if found:
+                return found
+        return req.api_key
+
+    def execute_computer_use_sync(
+        self,
+        req: ToolExecutionRequest,
+        *,
+        owner_id: str = "local",
+        websocket: WebSocket | None = None,
+    ) -> ToolExecutionResult:
+        """Run Computer Use under the single desktop mutation lease with v2 sequenced events."""
+        started = time.perf_counter()
+
+        try:
+            parsed = ComputerUseArgs.model_validate(req.args)
+        except ValidationError as exc:
+            first_err = exc.errors()[0] if exc.errors() else {}
+            loc = ".".join(str(p) for p in first_err.get("loc", ()))
+            safe_msg = f"Invalid tool arguments{f' at {loc}' if loc else ''}: {first_err.get('msg', 'validation failed')}"
+            return ToolExecutionResult(
+                request_id=req.request_id,
+                tool_name="computer_use",
+                ok=False,
+                execution_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                data={"state": "failed", "ok": False, "completed": False, "stopped_reason": "invalid_arguments", "summary": safe_msg},
+                error=safe_msg,
+            )
+
+        api_key = self._resolve_api_key(req)
+        if not api_key:
+            safe_msg = "No API key credential available in backend memory for Computer Use."
+            return ToolExecutionResult(
+                request_id=req.request_id,
+                tool_name="computer_use",
+                ok=False,
+                execution_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                data={"state": "failed", "ok": False, "completed": False, "stopped_reason": "missing_credential", "summary": safe_msg},
+                error=safe_msg,
+            )
+
+        # If the same owner's prior run is already cancelling, wait briefly (<750ms) for its cleanup
+        self.run_manager.wait_for_cancelling_release(owner_id, timeout_s=0.75)
+
+        # Phase 1: Synchronous single-owner desktop mutation lease reservation BEFORE starting work!
+        lease, lease_err, prior = self.run_manager.reserve_mutation(
+            owner_id=owner_id,
+            request_id=req.request_id,
+            tool_name="computer_use",
+            args_payload=parsed.model_dump(),
+            deadline_seconds=150.0,
+        )
+        if lease is None:
+            msg_map = {
+                "busy": "Desktop mutation lease is busy with another active run.",
+                "emergency_stopped": "Emergency stop is latched. Explicitly re-arm before running actions.",
+                "request_id_conflict": "Request ID reused with different payload.",
+                "duplicate_request": "Duplicate request already recorded.",
+            }
+            msg = msg_map.get(lease_err or "busy", "Could not acquire desktop lease.")
+            return ToolExecutionResult(
+                request_id=req.request_id,
+                tool_name="computer_use",
+                ok=False,
+                execution_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                data={"state": "failed", "ok": False, "completed": False, "stopped_reason": lease_err, "summary": msg, "prior": prior},
+                error=msg,
+            )
+
+        # Phase 4: Task checkpoint binding (supports follow-up continuity!)
+        checkpoint = None
+        if parsed.task_id:
+            checkpoint = self.tasks.get(owner_id, parsed.task_id)
+        if checkpoint is None and parsed.resume:
+            compat = self.tasks.resolve_compatible(owner_id, active_hwnd=self.controller._get_active_hwnd())
+            if len(compat) == 1:
+                checkpoint = compat[0]
+        if checkpoint is None:
+            checkpoint = self.tasks.create(
+                owner_id=owner_id,
+                goal=parsed.goal,
+                target_binding={"hwnd": self.controller._get_active_hwnd()},
+            )
+
+        self.events.open_run(owner_id=owner_id, request_id=req.request_id, run_id=lease.run_id, task_id=checkpoint.task_id)
+
+        def _send_ws(payload: dict[str, Any]) -> None:
+            if not websocket or not self.loop or self.loop.is_closed():
+                return
+            asyncio.run_coroutine_threadsafe(websocket.send_json(payload), self.loop)
+
+        accepted_ev = self.events.append(
+            lease.run_id,
+            {
+                "type": "computer_use_accepted",
+                "request_id": req.request_id,
+                "task_id": checkpoint.task_id,
+                "deadline_ms": 150000,
+            },
+            state="accepted",
+        )
+        _send_ws(accepted_ev)
+
+        # Heartbeat daemon emitting every 3s while run is active
+        hb_stop = threading.Event()
+
+        def _heartbeat_worker() -> None:
+            while not hb_stop.wait(timeout=3.0):
+                if lease.finalized:
+                    break
+                hb_ev = self.events.append(
+                    lease.run_id,
+                    {"type": "run_heartbeat", "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1)},
+                )
+                _send_ws(hb_ev)
+
+        hb_thread = threading.Thread(target=_heartbeat_worker, name=f"hb-{lease.run_id[:6]}", daemon=True)
+        hb_thread.start()
+
+        def _on_step(info: dict[str, Any]) -> None:
+            if info.get("phase") == "telemetry":
+                _send_ws(
+                    {
+                        "v": 2,
+                        "type": "telemetry_update",
+                        "run_id": lease.run_id,
+                        "turn": int(info.get("turn", 1)),
+                        "source": "computer_use",
+                        "model": info.get("model"),
+                        "mode": info.get("mode"),
+                        "thinking_level": info.get("thinking_level"),
+                        "input_tokens": info.get("input_tokens"),
+                        "cached_tokens": info.get("cached_tokens"),
+                        "output_tokens": info.get("output_tokens"),
+                        "thinking_tokens": info.get("thinking_tokens"),
+                        "inference_ms": info.get("inference_ms"),
+                        "capture_ms": info.get("capture_ms"),
+                        "inject_ms": info.get("inject_ms"),
+                    }
+                )
+                return
+            stamped = self.events.append(
+                lease.run_id,
+                {
+                    "type": "computer_use_progress",
+                    "request_id": req.request_id,
+                    "phase": str(info.get("phase", "thinking")),
+                    "turn": int(info.get("turn", 1)),
+                    "action_index": int(info.get("step", 0)),
+                    "max_steps": int(info.get("max_steps", parsed.max_steps)),
+                    "action": info.get("action"),
+                    "effect": str(info.get("effect", "none")),
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1),
+                    "detail": str(info.get("intent", "")),
+                    # Backward-compatible fields for v1 listeners
+                    "step": int(info.get("step", 1)),
+                    "intent": str(info.get("intent", "")),
+                    "model": info.get("model"),
+                    "mode": info.get("mode"),
+                },
+                state=str(info.get("phase", "observing")),
+            )
+            _send_ws(stamped)
+
+        def _on_confirm(explanation: str, action: str, args: dict[str, Any]) -> bool:
+            if not websocket or not self.loop or self.loop.is_closed():
+                return False
+            act_digest = compute_digest({"action": action, "args": {k: v for k, v in args.items() if k != "safety_decision"}})
+            conf = self.run_manager.create_confirmation(
+                owner_id=owner_id,
+                run_id=lease.run_id,
+                revision=lease.revision,
+                action_digest=act_digest,
+                ttl_seconds=45.0,
+            )
+            ev_payload = {
+                "type": "computer_use_confirm",
+                "request_id": req.request_id,
+                "confirm_id": conf.confirm_id,
+                "action_id": act_digest[:12],
+                "action": action,
+                "target": str(args.get("intent") or action)[:100],
+                "effect_preview": explanation,
+                "explanation": explanation,
+                "expires_in_ms": 45000,
+                "args": {k: v for k, v in args.items() if k != "safety_decision"},
+            }
+            stamped = self.events.append(lease.run_id, ev_payload, state="awaiting_approval", pending_approval=ev_payload)
+            _send_ws(stamped)
+            approved, _reason = self.run_manager.wait_for_confirmation(conf, lease.cancel_event)
+            self.events.append(lease.run_id, {"type": "computer_use_confirm_done", "confirm_id": conf.confirm_id, "approved": approved}, clear_approval=True)
+            return approved
+
+        try:
+            active_proc = self._get_active_process_name()
+            prefs = self.memory.get_preferences()
+            memory_ctx = self.memory.recall_for_prompt(parsed.goal, app_process=active_proc or None)
+            cu_res = self.computer_use.run(
+                goal=parsed.goal,
+                api_key=api_key,
+                preferred_model=parsed.model or DEFAULT_COMPUTER_USE_MODEL,
+                provider_route=parsed.provider,
+                allow_server_storage=parsed.allow_server_storage,
+                safety_mode=req.safety_mode,
+                speed_mode=parsed.speed_mode,
+                action_speed=parsed.action_speed or prefs.action_speed,
+                memory_context=memory_ctx,
+                arbiter=self.arbiter,
+                monitor_index=parsed.monitor_index,
+                max_steps=parsed.max_steps,
+                run_id=lease.run_id,
+                owner_id=owner_id,
+                request_id=req.request_id,
+                revision=lease.revision,
+                deadline_seconds=150.0,
+                checkpoint=checkpoint,
+                cancel_event=lease.cancel_event,
+                on_step=_on_step,
+                on_confirm=_on_confirm,
+                get_steer_instruction=lambda: self.pop_steer(lease.run_id),
+            )
+            if cu_res.last_verified:
+                self.tasks.update(owner_id, checkpoint.task_id, verified_fact=cu_res.last_verified)
+
+            # v1.0.0 Verified-only procedural distillation & failure note recording
+            if cu_res.state == "succeeded" and cu_res.verified_actions >= 1:
+                steps_ok = [
+                    f"{a.action}({a.intent[:48]})" for a in cu_res.actions if a.status == "verified"
+                ]
+                self.memory.record_verified_procedure(
+                    goal=parsed.goal,
+                    app_process=active_proc,
+                    verified_steps=steps_ok,
+                    outcome_summary=cu_res.summary,
+                )
+            elif cu_res.stopped_reason == "stuck":
+                self.memory.record_failure_note(
+                    goal=parsed.goal,
+                    app_process=active_proc,
+                    reason=cu_res.summary,
+                    failed_action=cu_res.actions[-1].action if cu_res.actions else None,
+                )
+
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            out_dict = cu_res.to_dict()
+            out_dict["task_id"] = checkpoint.task_id
+            result = ToolExecutionResult(
+                request_id=req.request_id,
+                tool_name="computer_use",
+                ok=cu_res.ok,
+                execution_ms=elapsed,
+                data=out_dict,
+                error=cu_res.safe_error,
+                image_base64=None,
+            )
+            self.events.append(lease.run_id, result.model_dump(), state=cu_res.state, clear_approval=True, terminal_result=result.model_dump())
+            self.run_manager.finalize_lease(lease.run_id, status=cu_res.state, terminal_result=result.model_dump())
+            return result
+        except Exception as exc:
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            diag = extract_provider_diagnostic(exc, stage="execute", extra_secrets=(api_key,))
+            data_err = {
+                "run_id": lease.run_id,
+                "task_id": checkpoint.task_id,
+                "state": "failed",
+                "ok": False,
+                "completed": False,
+                "stopped_reason": diag.error_code,
+                "summary": diag.safe_message,
+                "diagnostic": diag.to_dict(),
+            }
+            result = ToolExecutionResult(
+                request_id=req.request_id,
+                tool_name="computer_use",
+                ok=False,
+                execution_ms=elapsed,
+                data=data_err,
+                error=diag.safe_message,
+            )
+            self.events.append(lease.run_id, result.model_dump(), state="failed", clear_approval=True, terminal_result=result.model_dump())
+            self.run_manager.finalize_lease(lease.run_id, status="failed", terminal_result=result.model_dump())
+            return result
+        finally:
+            hb_stop.set()
+            with self._steer_lock:
+                self._steer_queue.pop(lease.run_id, None)
+
+    def execute_tool_sync(
+        self,
+        req: ToolExecutionRequest,
+        *,
+        owner_id: str = "local",
+        websocket: WebSocket | None = None,
+    ) -> ToolExecutionResult:
+        """Validate, enforce pre-execution policy, reserve lease if mutating, and execute tool."""
+        if req.tool_name == "computer_use":
+            return self.execute_computer_use_sync(req, owner_id=owner_id, websocket=websocket)
+
+        started = time.perf_counter()
+        name = req.tool_name
+        raw_args = req.args
+        image_b64: str | None = None
+
+        # Pre-execution Phase 1 policy check BEFORE ANY effect!
+        active_hwnd = self.controller._get_active_hwnd()
+        active_proc = ""
+        if active_hwnd and name in ("keyboard_type", "keyboard_hotkey"):
+            import ctypes
+            pid_v = ctypes.c_ulong(0)
+            ctypes.windll.user32.GetWindowThreadProcessId(active_hwnd, ctypes.byref(pid_v))
+            active_proc = self.controller._get_process_name(int(pid_v.value))
+
+        pol = evaluate_policy(name, raw_args, safety_mode=req.safety_mode, active_process=active_proc)
+        if pol.action == "block":
+            return ToolExecutionResult(
+                request_id=req.request_id,
+                tool_name=name,
+                ok=False,
+                execution_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                data={"blocked": True, "reason_code": pol.reason_code},
+                error=pol.explanation,
+            )
+
+        # Acquire exclusive desktop mutation lease for mutating direct tools
+        lease = None
+        if name in MUTATING_TOOLS:
+            self.run_manager.wait_for_cancelling_release(owner_id, timeout_s=0.75)
+            lease_deadline = 150.0 if name in ("browser_task", "draw_in_canvas") else 30.0
+            lease, lease_err, _ = self.run_manager.reserve_mutation(
+                owner_id=owner_id,
+                request_id=req.request_id,
+                tool_name=name,
+                args_payload=raw_args,
+                deadline_seconds=lease_deadline,
+            )
+            if lease is None:
+                err_msg = f"Desktop lease rejected ({lease_err})."
+                self.record_tool_error(name, err_msg, (time.perf_counter() - started) * 1000.0)
+                return ToolExecutionResult(
+                    request_id=req.request_id,
+                    tool_name=name,
+                    ok=False,
+                    execution_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    data={"stopped_reason": lease_err},
+                    error=err_msg,
+                )
+
+        try:
+            if name == "agent_status":
+                AgentStatusArgs.model_validate(raw_args)
+                act = self.run_manager.get_active()
+                data: dict[str, Any] = {
+                    "active": act is not None and not act.finalized,
+                    "run_id": act.run_id if act else None,
+                    "tool_name": act.tool_name if act else None,
+                    "state": act.state if act else "idle",
+                    "revision": act.revision if act else 0,
+                    "emergency_stopped": self.run_manager.input_guard.is_emergency_stopped,
+                }
+            elif name == "agent_stop":
+                AgentStopArgs.model_validate(raw_args)
+                ok_c, reason_c = self.run_manager.cancel_run(owner_id)
+                data = {"stopped": ok_c, "reason": reason_c}
+            elif name == "agent_steer":
+                parsed_st = AgentSteerArgs.model_validate(raw_args)
+                act = self.run_manager.get_active()
+                if not act or act.owner_id != owner_id or act.finalized:
+                    raise ValueError("No active run owned by this session to steer.")
+                new_rev, err_rev = self.run_manager.bump_revision(owner_id, act.run_id)
+                if new_rev is None:
+                    raise ValueError(f"Could not steer active run ({err_rev}).")
+                self.push_steer(act.run_id, parsed_st.instruction)
+                data = {"steered": True, "run_id": act.run_id, "revision": new_rev}
+            elif name == "draw_in_canvas":
+                parsed_draw = DrawInCanvasArgs.model_validate(raw_args)
+                draw_api_key = self._resolve_api_key(req)
+                plan, plan_tele = generate_drawing_plan(parsed_draw.subject, api_key=draw_api_key)
+                self._emit_async_event(
+                    {
+                        "v": 2,
+                        "type": "telemetry_update",
+                        "source": "draw_in_canvas",
+                        **plan_tele,
+                    }
+                )
+                # Ensure MS Paint is open and focused when target="paint"; respect user monitor & window size
+                paint_hwnd = active_hwnd
+                mon = self.screen.get_monitor(parsed_draw.monitor_index)
+                if parsed_draw.target == "paint":
+                    paint_wins = self.controller.list_windows(ListWindowsArgs(filter_query="paint", max_results=5))
+                    mspaint_wins = [w for w in paint_wins if "mspaint" in w.process_name.lower() or "paint" in w.title.lower()]
+                    if not mspaint_wins:
+                        launched = self.controller.launch_app(LaunchAppArgs(target="paint", wait_for_window=True))
+                        time.sleep(0.35)
+                        win_obj = launched.get("window") or {}
+                        paint_hwnd = int(win_obj.get("hwnd") or self.controller._get_active_hwnd())
+                    else:
+                        paint_hwnd = mspaint_wins[0].hwnd
+                        self.controller.focus_window(FocusWindowArgs(hwnd=paint_hwnd))
+                        time.sleep(0.15)
+                    # Only maximize Paint if its window is cramped (< 700x480)
+                    try:
+                        cur_p = [w for w in self.controller.list_windows(ListWindowsArgs(max_results=30)) if w.hwnd == paint_hwnd]
+                        if cur_p and (cur_p[0].width < 700 or cur_p[0].height < 480):
+                            self.controller.manage_window(ManageWindowArgs(action="maximize", hwnd=paint_hwnd))
+                            time.sleep(0.18)
+                    except Exception:
+                        pass
+                # Detect real Paint canvas rectangle from live screenshot
+                before_png, before_rgb, _iw, _ih, _cap_ms = self.screen.capture_png_bytes(
+                    monitor_index=mon.index, max_width=mon.width, compress_level=1
+                )
+                win_rect = RectPx(mon.left, mon.top, mon.width, mon.height)
+                if paint_hwnd:
+                    p_wins = [w for w in self.controller.list_windows(ListWindowsArgs(max_results=30)) if w.hwnd == paint_hwnd]
+                    if p_wins:
+                        pw = p_wins[0]
+                        win_rect = RectPx(pw.left, pw.top, max(100, pw.width), max(100, pw.height))
+                safe_rect = detect_paint_canvas_rect(win_rect, before_rgb, mon.left, mon.top)
+                reg = self.canvases.register(
+                    owner_id=owner_id,
+                    hwnd=paint_hwnd,
+                    safe_rect=safe_rect,
+                    pre_ink_bytes=before_png[:4096],
+                )
+                chosen_mode = parsed_draw.mode
+                if chosen_mode == "auto":
+                    has_fills = any(s.fill_color is not None for s in plan.shapes)
+                    chosen_mode = "render_paste" if (has_fills and len(plan.shapes) >= 6) else "strokes"
+
+                if parsed_draw.dry_run:
+                    batch = compile_plan_to_strokes(plan, canvas_id=reg.canvas_id, frame_id=reg.frame_id, speed_px_s=parsed_draw.speed_px_s, dry_run=True)
+                    data = {
+                        "status": "preview",
+                        "mode": chosen_mode,
+                        "subject": plan.subject,
+                        "shape_count": len(plan.shapes),
+                        "stroke_count": len(batch.strokes),
+                        "safe_rect": [safe_rect.left, safe_rect.top, safe_rect.width, safe_rect.height],
+                        "telemetry": plan_tele,
+                    }
+                elif chosen_mode == "render_paste":
+                    art_w = max(256, min(parsed_draw.width_px, safe_rect.width - 16))
+                    art_h = max(256, min(parsed_draw.height_px, safe_rect.height - 16))
+                    art_img = render_plan_to_image(plan, width_px=art_w, height_px=art_h)
+                    prev_clip: str | None = None
+                    try:
+                        prev_clip = str(self.controller.clipboard_action(ClipboardActionArgs(action="read")).get("text", ""))
+                    except Exception:
+                        pass
+                    self.controller.set_clipboard_dib(art_img)
+                    cx_norm = max(0, min(1000, int(round(((safe_rect.left + safe_rect.width // 2 - mon.left) / max(1, mon.width - 1)) * 1000))))
+                    cy_norm = max(0, min(1000, int(round(((safe_rect.top + safe_rect.height // 2 - mon.top) / max(1, mon.height - 1)) * 1000))))
+                    self.controller.mouse_click(MouseClickArgs(x=cx_norm, y=cy_norm, monitor_index=mon.index), show_ripple=False)
+                    time.sleep(0.06)
+                    self.controller.keyboard_hotkey(KeyboardHotkeyArgs(keys=["ctrl", "v"]))
+                    time.sleep(0.22)
+                    # Commit pasted selection cleanly in Windows 11 Paint
+                    self.controller.keyboard_hotkey(KeyboardHotkeyArgs(keys=["escape"]))
+                    if prev_clip is not None:
+                        try:
+                            self.controller.clipboard_action(ClipboardActionArgs(action="write", text=prev_clip))
+                        except Exception:
+                            pass
+                    _apng, after_rgb, _aw, _ah, _ac = self.screen.capture_png_bytes(
+                        monitor_index=mon.index, max_width=mon.width, compress_level=1
+                    )
+                    from PIL import ImageChops
+
+                    crop_box = (
+                        max(0, safe_rect.left - mon.left),
+                        max(0, safe_rect.top - mon.top),
+                        min(before_rgb.width, safe_rect.right - mon.left),
+                        min(before_rgb.height, safe_rect.bottom - mon.top),
+                    )
+                    diff_l = ImageChops.difference(before_rgb.crop(crop_box), after_rgb.crop(crop_box)).convert("L")
+                    hist = diff_l.histogram()
+                    changed = sum(hist[20:])
+                    total_px = max(1, sum(hist))
+                    changed_ratio = changed / float(total_px)
+                    data = {
+                        "status": "verified" if changed_ratio >= 0.01 else "unverified",
+                        "mode": "render_paste",
+                        "subject": plan.subject,
+                        "shape_count": len(plan.shapes),
+                        "canvas_id": reg.canvas_id,
+                        "changed_ratio": round(changed_ratio, 4),
+                        "telemetry": plan_tele,
+                    }
+                else:
+                    batch = compile_plan_to_strokes(
+                        plan,
+                        canvas_id=reg.canvas_id,
+                        frame_id=reg.frame_id,
+                        speed_px_s=parsed_draw.speed_px_s,
+                        dry_run=False,
+                    )
+                    from .strokes import compile_stroke_batch
+
+                    compiled_strokes, _pts_count, _est_s = compile_stroke_batch(batch, reg)
+                    all_polys = [cs.points_px for cs in compiled_strokes]
+
+                    def _verify_ink(st: Any) -> bool:
+                        _a_png, a_rgb, _aw, _ah, _ac = self.screen.capture_png_bytes(
+                            monitor_index=mon.index, max_width=mon.width, compress_level=1
+                        )
+                        ref_pts = getattr(st, "points_px", None) or (all_polys[0] if all_polys else [])
+                        score = score_drawn_ink(
+                            before_rgb,
+                            a_rgb,
+                            [ref_pts],
+                            safe_rect=reg.safe_rect,
+                            origin_offset=(mon.left, mon.top),
+                            min_coverage=0.15,
+                            max_stray_ratio=0.98,
+                        )
+                        return bool(score.new_ink_pixels > 20)
+
+                    res_batch = execute_stroke_batch(
+                        batch,
+                        reg,
+                        move_fn=lambda px, py: self.controller._move_cursor_exact(px, py),
+                        down_fn=lambda px, py: self.controller.mouse_button_hold(
+                            int(round(((px - mon.left) / max(1, mon.width - 1)) * 1000)),
+                            int(round(((py - mon.top) / max(1, mon.height - 1)) * 1000)),
+                            button="left",
+                            down=True,
+                            monitor_index=mon.index,
+                        ),
+                        up_fn=lambda px, py: self.controller.mouse_button_hold(
+                            int(round(((px - mon.left) / max(1, mon.width - 1)) * 1000)),
+                            int(round(((py - mon.top) / max(1, mon.height - 1)) * 1000)),
+                            button="left",
+                            down=False,
+                            monitor_index=mon.index,
+                        ),
+                        verify_stroke_fn=_verify_ink,
+                        cancel_event=lease.cancel_event if lease else None,
+                    )
+                    data = {**res_batch, "mode": "strokes", "subject": plan.subject, "shape_count": len(plan.shapes), "telemetry": plan_tele}
+            elif name == "browser_task":
+                parsed_bt = BrowserTaskArgs.model_validate(raw_args)
+                if parsed_bt.use_visible_browser:
+                    prefs = self.memory.get_preferences()
+                    chosen_browser = parsed_bt.browser
+                    if chosen_browser == "default":
+                        chosen_browser = prefs.preferred_browser if prefs.preferred_browser != "default" else "default"
+                    detected = self.controller.detect_default_browser() if chosen_browser == "default" else chosen_browser
+
+                    goal_low = parsed_bt.goal.strip().lower()
+                    followup_verbs = (
+                        "search", "find", "click", "play", "type", "fill", "send", "login", "sign",
+                        "select", "scroll", "download", "subscribe", "like", "comment", "buy", "book",
+                        "filter", "sort", "compare", " and ", " then ",
+                    )
+                    has_followup = (parsed_bt.url is None) or any(v in goal_low for v in followup_verbs)
+
+                    if parsed_bt.url:
+                        data = self.controller.open_url(
+                            OpenUrlArgs(url=parsed_bt.url, browser=chosen_browser, same_tab=parsed_bt.same_tab)
+                        )
+                        data["route"] = "visible_browser"
+                        data["resolved_browser"] = detected
+                        data["note"] = f"Opened {parsed_bt.url} in visible {detected}."
+                    else:
+                        # No URL passed -> stay on the user's CURRENTLY OPEN visible browser tab (never open a new tab!)
+                        win = self.controller._focus_open_browser(chosen_browser)
+                        data = {
+                            "opened": win is not None,
+                            "route": "visible_browser_current_tab",
+                            "resolved_browser": detected,
+                            "same_tab": True,
+                            "focused_window": win.title if win else None,
+                        }
+
+                    bt_key = self._resolve_api_key(req)
+                    if has_followup and bt_key:
+                        if parsed_bt.url:
+                            time.sleep(0.75)
+                        active_proc = self._get_active_process_name()
+                        mem_ctx = self.memory.recall_for_prompt(parsed_bt.goal, app_process=active_proc or None)
+
+                        def _bt_send_ws(payload: dict[str, Any]) -> None:
+                            if websocket and self.loop and not self.loop.is_closed():
+                                asyncio.run_coroutine_threadsafe(websocket.send_json(payload), self.loop)
+
+                        def _bt_on_step(info: dict[str, Any]) -> None:
+                            if info.get("phase") == "telemetry":
+                                _bt_send_ws({"v": 2, "type": "telemetry_update", "source": "browser_task", **info})
+                                return
+                            _bt_send_ws(
+                                {
+                                    "v": 2,
+                                    "type": "computer_use_progress",
+                                    "request_id": req.request_id,
+                                    "run_id": lease.run_id if lease else req.request_id,
+                                    "step": int(info.get("step", 1)),
+                                    "max_steps": int(info.get("max_steps", parsed_bt.max_turns + 2)),
+                                    "phase": str(info.get("phase", "thinking")),
+                                    "action": info.get("action"),
+                                    "intent": str(info.get("intent", "")),
+                                }
+                            )
+
+                        def _bt_on_confirm(explanation: str, action: str, args: dict[str, Any]) -> bool:
+                            if not websocket or not self.loop or self.loop.is_closed() or lease is None:
+                                return False
+                            act_digest = compute_digest({"action": action, "args": {k: v for k, v in args.items() if k != "safety_decision"}})
+                            conf = self.run_manager.create_confirmation(
+                                owner_id=owner_id,
+                                run_id=lease.run_id,
+                                revision=lease.revision,
+                                action_digest=act_digest,
+                                ttl_seconds=45.0,
+                            )
+                            _bt_send_ws(
+                                {
+                                    "v": 2,
+                                    "type": "computer_use_confirm",
+                                    "request_id": req.request_id,
+                                    "run_id": lease.run_id,
+                                    "revision": lease.revision,
+                                    "confirm_id": conf.confirm_id,
+                                    "action": action,
+                                    "explanation": explanation,
+                                    "args": {k: v for k, v in args.items() if k != "safety_decision"},
+                                }
+                            )
+                            approved, _ = self.run_manager.wait_for_confirmation(conf, lease.cancel_event)
+                            return approved
+
+                        cu_res = self.computer_use.run(
+                            goal=parsed_bt.goal,
+                            api_key=bt_key,
+                            safety_mode=req.safety_mode,
+                            speed_mode="turbo",
+                            action_speed=prefs.action_speed,
+                            memory_context=mem_ctx,
+                            arbiter=self.arbiter,
+                            max_steps=min(12, parsed_bt.max_turns + 2),
+                            deadline_seconds=120.0,
+                            run_id=lease.run_id if lease else req.request_id,
+                            owner_id=owner_id,
+                            request_id=req.request_id,
+                            cancel_event=lease.cancel_event if lease else None,
+                            on_step=_bt_on_step if websocket else None,
+                            on_confirm=_bt_on_confirm if websocket else None,
+                        )
+                        data = {**data, **cu_res.to_dict(), "route": "visible_browser_cu", "resolved_browser": detected}
+                    elif not parsed_bt.url and not bt_key:
+                        data["note"] = "Focused the open browser tab (API key needed for multi-step UI interaction)."
+                else:
+                    bt_key = self._resolve_api_key(req)
+                    if not bt_key:
+                        raise ValueError("API key credential is required in memory for Agent Browser planning.")
+                    ok_pw, _pw_msg = probe_playwright_available()
+                    if not ok_pw:
+                        data = {
+                            "state": "needs_user",
+                            "ok": False,
+                            "completed": False,
+                            "stopped_reason": "playwright_unavailable",
+                            "summary": "Independent Agent Browser runtime is not installed. Retry with use_visible_browser=true.",
+                        }
+                    else:
+                        data = self.browser_agent.run_task_sync(
+                            goal=parsed_bt.goal,
+                            owner_id=owner_id,
+                            run_id=lease.run_id if lease else req.request_id,
+                            api_key=bt_key,
+                            url=parsed_bt.url,
+                            max_turns=parsed_bt.max_turns,
+                            cancel_event=lease.cancel_event if lease else None,
+                        )
+            elif name == "memory_manage":
+                parsed_mm = MemoryManageArgs.model_validate(raw_args)
+                if parsed_mm.action == "save":
+                    if not parsed_mm.title or not parsed_mm.content:
+                        raise ValueError("Both 'title' and 'content' are required for memory_manage(action='save').")
+                    saved_item, sec_err = self.memory.upsert(
+                        MemoryUpsertRequest(
+                            category=parsed_mm.category,
+                            canonical_key=parsed_mm.key,
+                            app_process=parsed_mm.app_process or "",
+                            title=parsed_mm.title,
+                            content=parsed_mm.content,
+                        )
+                    )
+                    if sec_err is not None or saved_item is None:
+                        raise ValueError(sec_err or "Memory write rejected.")
+                    data = {"saved": True, "item": saved_item.model_dump(), "stats": self.memory.stats()}
+                elif parsed_mm.action == "search":
+                    hits = self.memory.search(
+                        parsed_mm.query or parsed_mm.title or "",
+                        category=parsed_mm.category if "category" in raw_args else None,
+                        app_process=parsed_mm.app_process,
+                        limit=8,
+                    )
+                    data = {"items": [h.model_dump() for h in hits], "count": len(hits)}
+                elif parsed_mm.action == "list":
+                    items = self.memory.list_items(
+                        category=parsed_mm.category if "category" in raw_args else None,
+                        app_process=parsed_mm.app_process,
+                        limit=25,
+                    )
+                    data = {"items": [i.model_dump() for i in items], "count": len(items), "stats": self.memory.stats()}
+                else:  # forget
+                    target_k = parsed_mm.key or parsed_mm.title or parsed_mm.query or ""
+                    if not target_k.strip():
+                        raise ValueError("Provide 'key' (item id or canonical key) to forget a memory entry.")
+                    removed = self.memory.forget(target_k)
+                    data = {"forgotten": removed, "key": target_k, "stats": self.memory.stats()}
+            elif name == "inspect_app_capabilities":
+                parsed_ia = InspectAppCapabilitiesArgs.model_validate(raw_args)
+                report = self.app_inspector.inspect_app(
+                    title_or_process=parsed_ia.title_or_process,
+                    deep=parsed_ia.deep,
+                    save_to_memory=parsed_ia.save_to_memory,
+                )
+                data = report.model_dump()
+            elif name == "uia_set_value":
+                data = self.controller.uia_set_value(UiaSetValueArgs.model_validate(raw_args))
+            elif name == "set_overlay_theme":
+                parsed_th = SetOverlayThemeArgs.model_validate(raw_args)
+                applied = self.overlay.set_theme(
+                    bg_color=parsed_th.bg_color,
+                    text_color=parsed_th.text_color,
+                    accent_color=parsed_th.accent_color,
+                )
+                if parsed_th.persist:
+                    self.memory.update_preferences(
+                        {
+                            "overlay_bg_color": applied["bg_color"],
+                            "overlay_text_color": applied["text_color"],
+                            "overlay_accent_color": applied["accent_color"],
+                        }
+                    )
+                data = {"applied": True, "persisted": parsed_th.persist, **applied}
+            elif name == "open_windows_setting":
+                data = self.controller.open_windows_setting(OpenWindowsSettingArgs.model_validate(raw_args))
+            elif name == "organize_windows":
+                data = self.controller.organize_windows(OrganizeWindowsArgs.model_validate(raw_args))
+            elif name == "quick_read_screen":
+                parsed_qr = QuickReadScreenArgs.model_validate(raw_args)
+                qr_key = self._resolve_api_key(req)
+                data = quick_read(
+                    source=parsed_qr.source,
+                    question=parsed_qr.question,
+                    path=parsed_qr.path,
+                    monitor_index=parsed_qr.monitor_index,
+                    api_key=qr_key,
+                    controller=self.controller,
+                    screen_service=self.screen,
+                )
+                if isinstance(data.get("telemetry"), dict):
+                    self._emit_async_event(
+                        {
+                            "v": 2,
+                            "type": "telemetry_update",
+                            "source": "quick_read_screen",
+                            **data["telemetry"],
+                        }
+                    )
+            elif name == "mouse_draw_strokes":
+                parsed_dr = MouseDrawStrokesArgs.model_validate(raw_args)
+                mon = self.screen.get_monitor(1)
+                if active_hwnd:
+                    try:
+                        awins = [w for w in self.controller.list_windows(ListWindowsArgs(max_results=20)) if w.hwnd == active_hwnd]
+                        if awins:
+                            mon = self.controller._monitor_for_point(
+                                awins[0].left + max(1, awins[0].width // 2),
+                                awins[0].top + max(1, awins[0].height // 2),
+                            )
+                    except Exception:
+                        pass
+                reg = CanvasRegistration(
+                    canvas_id=parsed_dr.canvas_id,
+                    frame_id=parsed_dr.frame_id,
+                    hwnd=active_hwnd,
+                    safe_rect=RectPx(mon.left + 80, mon.top + 140, max(200, mon.width - 160), max(200, mon.height - 220)),
+                )
+                data = execute_stroke_batch(
+                    parsed_dr,
+                    reg,
+                    move_fn=lambda px, py: self.controller._move_cursor_exact(px, py),
+                    down_fn=lambda px, py: self.controller.mouse_button_hold(
+                        int(round(((px - mon.left) / max(1, mon.width - 1)) * 1000)),
+                        int(round(((py - mon.top) / max(1, mon.height - 1)) * 1000)),
+                        button="left",
+                        down=True,
+                        monitor_index=mon.index,
+                    ),
+                    up_fn=lambda px, py: self.controller.mouse_button_hold(
+                        int(round(((px - mon.left) / max(1, mon.width - 1)) * 1000)),
+                        int(round(((py - mon.top) / max(1, mon.height - 1)) * 1000)),
+                        button="left",
+                        down=False,
+                        monitor_index=mon.index,
+                    ),
+                    cancel_event=lease.cancel_event if lease else None,
+                )
+            elif name == "list_windows":
+                parsed = ListWindowsArgs.model_validate(raw_args)
+                windows = [w.model_dump() for w in self.controller.list_windows(parsed)]
+                vol, muted = self.controller._get_audio_state()
+                data = {"windows": windows, "count": len(windows), "volume_percent": vol, "is_muted": muted}
+            elif name == "focus_window":
+                data = self.controller.focus_window(FocusWindowArgs.model_validate(raw_args))
+            elif name == "manage_window":
+                data = self.controller.manage_window(ManageWindowArgs.model_validate(raw_args))
+            elif name == "close_window":
+                data = self.controller.close_window(CloseWindowArgs.model_validate(raw_args))
+            elif name == "open_url":
+                data = self.controller.open_url(OpenUrlArgs.model_validate(raw_args))
+            elif name == "web_search":
+                data = self.controller.web_search(WebSearchArgs.model_validate(raw_args))
+            elif name == "launch_app":
+                data = self.controller.launch_app(LaunchAppArgs.model_validate(raw_args))
+            elif name == "inspect_ui":
+                data = self.controller.inspect_ui(InspectUiArgs.model_validate(raw_args))
+            elif name == "click_ui_element":
+                data = self.controller.click_ui_element(ClickUiElementArgs.model_validate(raw_args))
+            elif name == "get_cursor_info":
+                GetCursorInfoArgs.model_validate(raw_args)
+                data = self.controller.get_cursor_info()
+            elif name == "draw_on_screen":
+                data = self.controller.draw_on_screen(DrawOnScreenArgs.model_validate(raw_args))
+            elif name == "capture_screen":
+                parsed_cap = CaptureScreenArgs.model_validate(raw_args)
+                frame = self.screen.capture_jpeg(
+                    monitor_index=parsed_cap.monitor_index,
+                    max_width=parsed_cap.max_width,
+                    jpeg_quality=68,
+                    high_quality_resize=True,
+                    skip_if_unchanged=False,
+                )
+                active_title = self.controller._get_window_title(self.controller._get_active_hwnd())
+                cursor = self.controller.get_cursor_info()
+                image_b64 = frame.base64_jpeg
+                data = {
+                    "captured": True,
+                    "monitor_index": frame.monitor_index,
+                    "image_width": frame.width,
+                    "image_height": frame.height,
+                    "capture_ms": frame.capture_ms,
+                    "active_window": active_title or None,
+                    "cursor": cursor,
+                }
+            elif name == "mouse_click":
+                data = self.controller.mouse_click(MouseClickArgs.model_validate(raw_args))
+            elif name == "mouse_move_drag":
+                data = self.controller.mouse_move_drag(MouseMoveDragArgs.model_validate(raw_args))
+            elif name == "mouse_scroll":
+                data = self.controller.mouse_scroll(MouseScrollArgs.model_validate(raw_args))
+            elif name == "keyboard_type":
+                data = self.controller.keyboard_type(KeyboardTypeArgs.model_validate(raw_args))
+            elif name == "keyboard_hotkey":
+                data = self.controller.keyboard_hotkey(KeyboardHotkeyArgs.model_validate(raw_args))
+            elif name == "media_control":
+                data = self.controller.media_control(MediaControlArgs.model_validate(raw_args))
+            elif name == "clipboard_action":
+                data = self.controller.clipboard_action(ClipboardActionArgs.model_validate(raw_args))
+            elif name == "file_action":
+                data = self.controller.file_action(FileActionArgs.model_validate(raw_args))
+            elif name == "get_system_info":
+                GetSystemInfoArgs.model_validate(raw_args)
+                data = self.controller.get_system_info()
+            elif name == "run_command":
+                data = self.controller.run_command(RunCommandArgs.model_validate(raw_args))
+            elif name == "system_power":
+                data = self.controller.system_power(SystemPowerArgs.model_validate(raw_args))
+            else:
+                raise ValueError(f"Unknown tool '{name}'.")
+
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            ok_tool, err_tool = reduce_direct_tool_result(name, data)
+            if not ok_tool and err_tool:
+                self.record_tool_error(name, err_tool, elapsed)
+            res = ToolExecutionResult(
+                request_id=req.request_id,
+                tool_name=name,
+                ok=ok_tool,
+                execution_ms=elapsed,
+                data=data,
+                error=err_tool,
+                image_base64=image_b64,
+            )
+            if lease:
+                self.run_manager.finalize_lease(
+                    lease.run_id,
+                    status="succeeded" if ok_tool else "failed",
+                    terminal_result={"ok": ok_tool, "error": err_tool},
+                )
+            return res
+        except ValidationError as exc:
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            first_err = exc.errors()[0] if exc.errors() else {}
+            loc = ".".join(str(p) for p in first_err.get("loc", ()))
+            safe_msg = f"Invalid tool arguments{f' at {loc}' if loc else ''}: {first_err.get('msg', 'validation failed')}"
+            self.record_tool_error(name, safe_msg, elapsed)
+            if lease:
+                self.run_manager.finalize_lease(lease.run_id, status="failed", terminal_result={"ok": False, "error": safe_msg})
+            return ToolExecutionResult(request_id=req.request_id, tool_name=name, ok=False, execution_ms=elapsed, error=safe_msg)
+        except Exception as exc:
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            safe_msg = scrub_sensitive_text(str(exc), max_len=280)
+            self.record_tool_error(name, safe_msg, elapsed)
+            if lease:
+                self.run_manager.finalize_lease(lease.run_id, status="failed", terminal_result={"ok": False, "error": safe_msg})
+            return ToolExecutionResult(request_id=req.request_id, tool_name=name, ok=False, execution_ms=elapsed, error=safe_msg)
+
+
+runtime = BridgeRuntime()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    runtime.loop = asyncio.get_running_loop()
+    runtime.hotkeys.start()
+    runtime.arbiter.start()
+    try:
+        yield
+    finally:
+        runtime.run_manager.emergency_stop_global()
+        runtime.arbiter.stop()
+        runtime.browser_agent.close()
+        runtime.hotkeys.stop()
+        runtime.overlay.stop()
+
+
+app = FastAPI(title="Gemini Live — Windows Pill Bridge", version=BRIDGE_VERSION, lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^http://(127\.0\.0\.1|localhost)(:\d+)?$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Gemini-Api-Key", "X-Credential-Id", "X-Pill-Capability"],
+)
+
+
+def _require_http_auth(request: Request) -> None:
+    if not runtime.authorizer.check_host(request.headers.get("host")):
+        raise HTTPException(status_code=403, detail="Disallowed Host header.")
+    if not runtime.authorizer.check_capability(request.headers.get("x-pill-capability")):
+        raise HTTPException(status_code=401, detail="Missing or invalid bridge capability.")
+
+
+@app.get("/api/health")
+async def health(request: Request) -> dict[str, Any]:
+    if not runtime.authorizer.check_host(request.headers.get("host")):
+        raise HTTPException(status_code=403, detail="Disallowed Host header.")
+    monitors = await asyncio.to_thread(runtime.screen.list_monitors)
+    vol, muted = await asyncio.to_thread(runtime.controller._get_audio_state)
+    return {
+        "status": "ok",
+        "service": "gemini-live-windows-bridge",
+        "version": BRIDGE_VERSION,
+        "protocol_version": 2,
+        "monitors": [m.model_dump() for m in monitors],
+        "volume_percent": vol,
+        "is_muted": muted,
+        "hotkeys": runtime.hotkeys.registered_hotkeys,
+        "computer_use_models": list(COMPUTER_USE_MODEL_CASCADE),
+        "default_computer_use_model": DEFAULT_COMPUTER_USE_MODEL,
+        "agent_browser_available": probe_playwright_available()[0],
+        "emergency_stopped": runtime.run_manager.input_guard.is_emergency_stopped,
+        "credential": runtime.vault.status(),
+        "preferences": runtime.memory.get_preferences().model_dump(),
+        "memory_stats": runtime.memory.stats(),
+        "input_arbiter": {
+            "hooks_installed": runtime.arbiter.get_state().hooks_installed,
+            "preempted": runtime.arbiter.is_preempted,
+        },
+        "rea_tools": probe_re_tools().model_dump(),
+    }
+
+
+@app.get("/api/preferences")
+async def get_preferences(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    return {"preferences": runtime.memory.get_preferences().model_dump()}
+
+
+@app.post("/api/preferences")
+async def update_preferences(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Preferences payload must be a JSON object.")
+        updated = runtime.memory.update_preferences(body)
+        runtime.apply_preferences(updated)
+        await runtime.broadcast({"v": 2, "type": "preferences_updated", "preferences": updated.model_dump()})
+        return {"preferences": updated.model_dump()}
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=scrub_sensitive_text(str(exc), max_len=240)) from exc
+
+
+@app.get("/api/memory")
+async def list_memory(
+    request: Request,
+    category: str | None = None,
+    q: str | None = None,
+    app_process: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    _require_http_auth(request)
+    if q and q.strip():
+        items = runtime.memory.search(q, category=category, app_process=app_process, limit=limit, touch_hits=False)  # type: ignore[arg-type]
+    else:
+        items = runtime.memory.list_items(category=category, app_process=app_process, limit=limit)  # type: ignore[arg-type]
+    return {"items": [i.model_dump() for i in items], "stats": runtime.memory.stats()}
+
+
+@app.post("/api/memory")
+async def create_memory_item(payload: MemoryUpsertRequest, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    item, err = runtime.memory.upsert(payload)
+    if err is not None or item is None:
+        raise HTTPException(status_code=400, detail=err or "Rejected memory item.")
+    return {"item": item.model_dump(), "stats": runtime.memory.stats()}
+
+
+@app.delete("/api/memory/{item_id}")
+async def delete_memory_item(item_id: str, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    deleted = runtime.memory.forget(item_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Memory item not found.")
+    return {"deleted": True, "id": item_id, "stats": runtime.memory.stats()}
+
+
+@app.post("/api/memory/reset")
+async def reset_memory(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    scope: MemoryResetScope = "all"
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("scope") in ("all", "procedures", "app_cards", "facts"):
+            scope = body["scope"]
+    except Exception:
+        pass
+    deleted = runtime.memory.reset(scope)
+    return {"reset": True, "scope": scope, "deleted_count": deleted, "stats": runtime.memory.stats()}
+
+
+@app.get("/api/app-cards")
+async def list_app_cards(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    cards = runtime.memory.list_items(category="app_card", limit=50)
+    return {"app_cards": [c.model_dump() for c in cards], "count": len(cards)}
+
+
+@app.post("/api/app-cards/inspect")
+async def inspect_app_card_route(payload: InspectAppCapabilitiesArgs, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    report = await asyncio.to_thread(
+        runtime.app_inspector.inspect_app,
+        title_or_process=payload.title_or_process,
+        deep=payload.deep,
+        save_to_memory=payload.save_to_memory,
+    )
+    return {"report": report.model_dump(), "stats": runtime.memory.stats()}
+
+
+@app.get("/api/diagnostics/rea")
+async def rea_diagnostics(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    with runtime._err_lock:
+        recent = list(runtime._recent_errors)
+    return {
+        "tools": probe_re_tools().model_dump(),
+        "default_browser": runtime.controller.detect_default_browser(),
+        "input_arbiter": {
+            "hooks_installed": runtime.arbiter.get_state().hooks_installed,
+            "preempted": runtime.arbiter.is_preempted,
+        },
+        "memory_stats": runtime.memory.stats(),
+        "recent_errors": recent,
+    }
+
+
+@app.get("/api/workflows")
+async def list_workflows(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    return {"workflows": [w.model_dump() for w in runtime.workflows.list_all()]}
+
+
+@app.post("/api/workflows")
+async def create_workflow(payload: CreateWorkflowRequest, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    try:
+        created = runtime.workflows.create(payload)
+        return {"workflow": created.model_dump()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/workflows/{workflow_id}")
+async def delete_workflow(workflow_id: str, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    try:
+        deleted = runtime.workflows.delete(workflow_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Workflow not found.")
+        return {"deleted": True, "id": workflow_id}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/credentials")
+async def store_credential(payload: StoreCredentialRequest, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    try:
+        return await asyncio.to_thread(runtime.vault.store, payload.api_key, remember=payload.remember)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=scrub_sensitive_text(str(exc), max_len=200)) from exc
+
+
+@app.get("/api/credentials/status")
+async def credential_status(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    return runtime.vault.status()
+
+
+@app.delete("/api/credentials")
+async def forget_credential(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    return await asyncio.to_thread(runtime.vault.forget)
+
+
+@app.post("/api/emergency-stop")
+async def http_emergency_stop(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    fence = runtime.run_manager.emergency_stop_global()
+    status = await asyncio.to_thread(runtime.controller.emergency_stop)
+    await runtime.broadcast({"v": 2, "type": "hotkey", "action": "emergency_stop"})
+    return {**status, "fence": fence}
+
+
+@app.post("/api/emergency-stop/rearm")
+async def http_rearm_emergency_stop(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    runtime.controller.clear_emergency_stop()
+    return runtime.run_manager.rearm_emergency_stop()
+
+
+@app.post("/api/auth/ephemeral-token", response_model=EphemeralTokenResponse)
+async def create_ephemeral_token(
+    payload: EphemeralTokenRequest,
+    request: Request,
+    x_gemini_api_key: str | None = Header(default=None, alias="X-Gemini-Api-Key"),
+    x_credential_id: str | None = Header(default=None, alias="X-Credential-Id"),
+) -> EphemeralTokenResponse:
+    _require_http_auth(request)
+    resolved_key = runtime.vault.resolve(x_credential_id) or x_gemini_api_key
+    if not resolved_key or len(resolved_key.strip()) < 8:
+        raise HTTPException(status_code=400, detail="Valid API key or credential handle is required.")
+    try:
+        return await asyncio.to_thread(
+            mint_ephemeral_token,
+            resolved_key,
+            payload.model,
+            payload.expire_minutes,
+            payload.new_session_expire_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=scrub_sensitive_text(str(exc))) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=scrub_sensitive_text(str(exc))) from exc
+
+
+@app.post("/api/voices", response_model=VoicesResponse)
+async def list_voices(
+    request: Request,
+    x_gemini_api_key: str | None = Header(default=None, alias="X-Gemini-Api-Key"),
+    x_credential_id: str | None = Header(default=None, alias="X-Credential-Id"),
+) -> VoicesResponse:
+    _require_http_auth(request)
+    resolved_key = runtime.vault.resolve(x_credential_id) or x_gemini_api_key
+    if not resolved_key or len(resolved_key.strip()) < 8:
+        raise HTTPException(status_code=400, detail="Valid API key or credential handle is required.")
+    return await asyncio.to_thread(validate_key_and_list_voices, resolved_key)
+
+
+@app.websocket("/ws/control")
+async def control_websocket(websocket: WebSocket) -> None:
+    ok_auth, auth_reason = runtime.authorizer.authorize_ws(
+        host=websocket.headers.get("host"),
+        origin=websocket.headers.get("origin"),
+        capability=websocket.headers.get("x-pill-capability"),
+        query_params=dict(websocket.query_params),
+    )
+    if not ok_auth:
+        await websocket.close(code=1008, reason=auth_reason)
+        return
+
+    await websocket.accept()
+    owner_id = f"ws_{uuid.uuid4().hex[:12]}"
+    runtime.clients.add(websocket)
+    stream_task: asyncio.Task[None] | None = None
+    tool_tasks: set[asyncio.Task[None]] = set()
+    # Serialize mutating direct tools per WS owner so multi-tool Gemini turns execute cleanly
+    # in arrival order without colliding on RunManager's single desktop lease, while keeping
+    # cancel_computer_use, resume_preempt, emergency_stop, and read-only tools 100% non-blocking!
+    direct_mut_lock = asyncio.Lock()
+
+    async def _stop_stream() -> None:
+        nonlocal stream_task
+        if stream_task and not stream_task.done():
+            stream_task.cancel()
+            try:
+                await stream_task
+            except asyncio.CancelledError:
+                pass
+        stream_task = None
+
+    async def _stream_frames(cfg: ScreenStreamConfig) -> None:
+        interval = 1.0 / cfg.fps
+        first_frame = True
+        while True:
+            started = time.perf_counter()
+            try:
+                frame = await asyncio.to_thread(
+                    runtime.screen.capture_jpeg,
+                    cfg.monitor_index,
+                    cfg.max_width,
+                    cfg.jpeg_quality,
+                    False,
+                    False if first_frame else cfg.skip_if_unchanged,
+                )
+                first_frame = False
+                if not frame.unchanged:
+                    await websocket.send_json(
+                        {
+                            "v": 2,
+                            "type": "screen_frame",
+                            "data": frame.base64_jpeg,
+                            "width": frame.width,
+                            "height": frame.height,
+                            "monitor_index": frame.monitor_index,
+                            "capture_ms": frame.capture_ms,
+                        }
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await websocket.send_json({"v": 2, "type": "error", "message": f"Screen capture error: {scrub_sensitive_text(str(exc))}"})
+                return
+            elapsed = time.perf_counter() - started
+            await asyncio.sleep(max(0.05, interval - elapsed))
+
+    async def _run_tool_task(req: ToolExecutionRequest) -> None:
+        try:
+            if req.tool_name == "computer_use":
+                result = await asyncio.to_thread(
+                    runtime.execute_computer_use_sync, req, owner_id=owner_id, websocket=websocket
+                )
+            elif req.tool_name in MUTATING_TOOLS:
+                async with direct_mut_lock:
+                    result = await asyncio.to_thread(
+                        runtime.execute_tool_sync, req, owner_id=owner_id, websocket=websocket
+                    )
+            else:
+                result = await asyncio.to_thread(
+                    runtime.execute_tool_sync, req, owner_id=owner_id, websocket=websocket
+                )
+            payload = result.model_dump()
+            payload["v"] = 2
+            payload["type"] = "tool_result"
+            payload["destructive"] = is_destructive_tool(req.tool_name, req.args)
+            await websocket.send_json(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            safe_err = scrub_sensitive_text(str(exc), max_len=240)
+            runtime.record_tool_error(req.tool_name, f"ws_dispatch: {safe_err}")
+            try:
+                await websocket.send_json(
+                    {
+                        "v": 2,
+                        "type": "tool_result",
+                        "request_id": req.request_id,
+                        "tool_name": req.tool_name,
+                        "ok": False,
+                        "execution_ms": 0.0,
+                        "data": {"state": "failed", "ok": False, "completed": False},
+                        "error": safe_err or "Tool execution failed.",
+                    }
+                )
+            except Exception:
+                pass
+
+    try:
+        monitors = await asyncio.to_thread(runtime.screen.list_monitors)
+        vol, muted = await asyncio.to_thread(runtime.controller._get_audio_state)
+        await websocket.send_json(
+            {
+                "v": 2,
+                "type": "bridge_ready",
+                "version": BRIDGE_VERSION,
+                "protocol_version": 2,
+                "owner_id": owner_id,
+                "monitors": [m.model_dump() for m in monitors],
+                "volume_percent": vol,
+                "is_muted": muted,
+                "hotkeys": runtime.hotkeys.registered_hotkeys,
+                "computer_use_models": list(COMPUTER_USE_MODEL_CASCADE),
+                "default_computer_use_model": DEFAULT_COMPUTER_USE_MODEL,
+                "agent_browser_available": probe_playwright_available()[0],
+                "emergency_stopped": runtime.run_manager.input_guard.is_emergency_stopped,
+                "credential": runtime.vault.status(),
+                "preferences": runtime.memory.get_preferences().model_dump(),
+                "memory_stats": runtime.memory.stats(),
+                "input_arbiter": {
+                    "hooks_installed": runtime.arbiter.get_state().hooks_installed,
+                    "preempted": runtime.arbiter.is_preempted,
+                },
+                "rea_tools": probe_re_tools().model_dump(),
+            }
+        )
+
+        while True:
+            message = await websocket.receive_json()
+            msg_type = message.get("type")
+
+            if msg_type == "execute_tool":
+                try:
+                    req = ToolExecutionRequest.model_validate(
+                        {
+                            "request_id": message.get("request_id", ""),
+                            "tool_name": message.get("tool_name", ""),
+                            "args": message.get("args", {}),
+                            "live_call_id": message.get("live_call_id"),
+                            "credential_id": message.get("credential_id"),
+                            "api_key": message.get("api_key"),
+                            "safety_mode": message.get("safety_mode", "tiered"),
+                        }
+                    )
+                except ValidationError as exc:
+                    first = exc.errors()[0] if exc.errors() else {}
+                    await websocket.send_json(
+                        {
+                            "v": 2,
+                            "type": "tool_result",
+                            "request_id": str(message.get("request_id", "")),
+                            "tool_name": str(message.get("tool_name", "")),
+                            "ok": False,
+                            "execution_ms": 0.0,
+                            "data": {"state": "failed", "ok": False, "completed": False, "stopped_reason": "malformed_request"},
+                            "error": f"Malformed tool request: {first.get('msg', 'invalid payload')}",
+                        }
+                    )
+                    continue
+
+                # v1.0.0 Non-blocking WS dispatch: spawn ALL tool calls as background tasks so
+                # cancel_computer_use, resume_preempt, and emergency_stop are NEVER starved!
+                task = asyncio.create_task(_run_tool_task(req))
+                tool_tasks.add(task)
+                task.add_done_callback(tool_tasks.discard)
+
+            elif msg_type == "resume_preempt":
+                resumed = runtime.arbiter.resume(reason="user_clicked_resume")
+                await websocket.send_json({"v": 2, "type": "resume_preempt_ack", "resumed": resumed})
+
+            elif msg_type == "set_pill_text_focused":
+                runtime.arbiter.set_pill_text_focused(bool(message.get("focused", False)))
+
+            elif msg_type == "pause_run":
+                res_p = await asyncio.to_thread(runtime.browser_agent.pause)
+                await websocket.send_json({"v": 2, "type": "surface_control_ack", "action": "pause", **res_p})
+
+            elif msg_type == "resume_run":
+                res_r = await asyncio.to_thread(runtime.browser_agent.resume)
+                await websocket.send_json({"v": 2, "type": "surface_control_ack", "action": "resume", **res_r})
+
+            elif msg_type == "take_over":
+                res_t = await asyncio.to_thread(runtime.browser_agent.take_over)
+                await websocket.send_json({"v": 2, "type": "surface_control_ack", "action": "take_over", **res_t})
+
+            elif msg_type == "return_control":
+                res_rc = await asyncio.to_thread(runtime.browser_agent.return_control)
+                await websocket.send_json({"v": 2, "type": "surface_control_ack", "action": "return_control", **res_rc})
+
+            elif msg_type == "cancel_computer_use":
+                ok_c, reason_c = runtime.run_manager.cancel_run(
+                    owner_id,
+                    run_id=message.get("run_id"),
+                    request_id=message.get("request_id"),
+                    revision=message.get("revision"),
+                )
+                await websocket.send_json(
+                    {
+                        "v": 2,
+                        "type": "computer_use_cancel_ack",
+                        "run_id": message.get("run_id"),
+                        "accepted": ok_c,
+                        "reason": reason_c,
+                    }
+                )
+
+            elif msg_type == "computer_use_confirm_reply":
+                ok_r, reason_r = runtime.run_manager.resolve_confirmation(
+                    owner_id=owner_id,
+                    confirm_id=str(message.get("confirm_id", "")),
+                    approved=message.get("approved"),  # Strict boolean check enforced inside RunManager!
+                    run_id=message.get("run_id"),
+                    revision=message.get("revision"),
+                )
+                await websocket.send_json(
+                    {
+                        "v": 2,
+                        "type": "computer_use_confirm_ack",
+                        "confirm_id": str(message.get("confirm_id", "")),
+                        "resolved": ok_r,
+                        "reason": reason_r,
+                    }
+                )
+
+            elif msg_type == "steer_computer_use":
+                run_id_st = str(message.get("run_id", ""))
+                inst = str(message.get("instruction", "")).strip()
+                if not run_id_st or not inst or len(inst) > 1200:
+                    await websocket.send_json({"v": 2, "type": "error", "message": "Invalid steer_computer_use payload."})
+                    continue
+                new_rev, err_st = runtime.run_manager.bump_revision(
+                    owner_id, run_id_st, expected_revision=message.get("revision")
+                )
+                if new_rev is None:
+                    await websocket.send_json({"v": 2, "type": "error", "message": f"Steer rejected: {err_st}"})
+                    continue
+                runtime.push_steer(run_id_st, inst)
+                ev_st = runtime.events.append(
+                    run_id_st, {"type": "computer_use_steered", "state": "observing"}, revision=new_rev, clear_approval=True
+                )
+                await websocket.send_json(ev_st)
+
+            elif msg_type == "get_run":
+                rep = runtime.events.replay_or_snapshot(
+                    owner_id=owner_id,
+                    run_id=message.get("run_id"),
+                    request_id=message.get("request_id"),
+                    after_seq=int(message.get("after_seq", 0) or 0),
+                )
+                await websocket.send_json(rep)
+
+            elif msg_type == "start_screen_stream":
+                await _stop_stream()
+                try:
+                    cfg = ScreenStreamConfig.model_validate(message.get("config", {}))
+                except ValidationError as exc:
+                    await websocket.send_json({"v": 2, "type": "error", "message": f"Invalid stream config: {exc.errors()[0].get('msg', '')}"})
+                    continue
+                stream_task = asyncio.create_task(_stream_frames(cfg))
+                await websocket.send_json({"v": 2, "type": "screen_stream_status", "active": True, "config": cfg.model_dump()})
+
+            elif msg_type == "stop_screen_stream":
+                await _stop_stream()
+                await websocket.send_json({"v": 2, "type": "screen_stream_status", "active": False})
+
+            elif msg_type == "capture_screen":
+                try:
+                    cap_args = CaptureScreenArgs.model_validate(message.get("config", {}))
+                    frame = await asyncio.to_thread(
+                        runtime.screen.capture_jpeg, cap_args.monitor_index, cap_args.max_width, 68, True, False
+                    )
+                    await websocket.send_json(
+                        {
+                            "v": 2,
+                            "type": "screen_frame",
+                            "hd": True,
+                            "data": frame.base64_jpeg,
+                            "width": frame.width,
+                            "height": frame.height,
+                            "monitor_index": frame.monitor_index,
+                            "capture_ms": frame.capture_ms,
+                        }
+                    )
+                except Exception as exc:
+                    await websocket.send_json({"v": 2, "type": "error", "message": f"Capture error: {scrub_sensitive_text(str(exc))}"})
+
+            elif msg_type == "clear_overlay":
+                removed = runtime.overlay.clear()
+                await websocket.send_json({"v": 2, "type": "overlay_cleared", "removed": removed})
+
+            elif msg_type == "list_windows":
+                windows = await asyncio.to_thread(runtime.controller.list_windows, ListWindowsArgs(max_results=40))
+                vol, muted = await asyncio.to_thread(runtime.controller._get_audio_state)
+                await websocket.send_json(
+                    {
+                        "v": 2,
+                        "type": "windows_snapshot",
+                        "windows": [w.model_dump() for w in windows],
+                        "volume_percent": vol,
+                        "is_muted": muted,
+                    }
+                )
+
+            elif msg_type == "set_volume":
+                try:
+                    pct = max(0, min(100, int(message.get("volume_percent", 50))))
+                    new_vol, muted = await asyncio.to_thread(runtime.controller._set_audio_volume, pct)
+                    await websocket.send_json({"v": 2, "type": "volume_state", "volume_percent": new_vol, "is_muted": muted})
+                except Exception as exc:
+                    await websocket.send_json({"v": 2, "type": "error", "message": f"Volume error: {scrub_sensitive_text(str(exc))}"})
+
+            elif msg_type == "emergency_stop":
+                await _stop_stream()
+                fence = runtime.run_manager.emergency_stop_global()
+                status = await asyncio.to_thread(runtime.controller.emergency_stop)
+                await websocket.send_json({"v": 2, "type": "emergency_stop_ack", **status, "fence": fence})
+
+            elif msg_type == "rearm_emergency_stop" or msg_type == "clear_emergency_stop":
+                runtime.controller.clear_emergency_stop()
+                rearm = runtime.run_manager.rearm_emergency_stop()
+                await websocket.send_json({"v": 2, "type": "emergency_stop_cleared", **rearm})
+
+            elif msg_type == "ping":
+                await websocket.send_json({"v": 2, "type": "pong", "ts": message.get("ts")})
+
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await _stop_stream()
+        # Phase 1: Disconnect cancels ONLY THIS owner's work — never touches another client's run!
+        runtime.run_manager.cancel_owner_disconnect(owner_id)
+        for task in list(tool_tasks):
+            task.cancel()
+        runtime.clients.discard(websocket)
+
+
+if (FRONTEND_DIST_DIR / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST_DIR / "assets")), name="assets")
+if (FRONTEND_DIST_DIR / "worklets").is_dir():
+    app.mount("/worklets", StaticFiles(directory=str(FRONTEND_DIST_DIR / "worklets")), name="worklets")
+
+
+@app.get("/", include_in_schema=False)
+async def serve_spa_root():
+    index_path = FRONTEND_DIST_DIR / "index.html"
+    if index_path.is_file():
+        return FileResponse(str(index_path))
+    return {"status": "ok", "version": BRIDGE_VERSION}
+
+
+def run_server() -> None:
+    import uvicorn
+
+    uvicorn.run(app, host="127.0.0.1", port=8765, log_level="warning")
+
+
+if __name__ == "__main__":
+    run_server()

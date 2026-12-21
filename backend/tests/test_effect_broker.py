@@ -1,0 +1,55 @@
+"""Sol Delivery 1 & 2 tests: unified EffectBroker policy, confirmation, surface isolation, and typed reduction."""
+
+from __future__ import annotations
+
+from app.effect_broker import authorize_effect, reduce_direct_tool_result
+from app.surfaces.base import SurfaceBinding
+
+
+def test_independent_browser_surface_blocks_host_tools() -> None:
+    binding = SurfaceBinding(
+        surface_id="b1",
+        kind="browser",
+        isolation="independent",
+        owner_id="owner1",
+        instance_epoch=1,
+    )
+    for host_tool in ("mouse_click", "keyboard_type", "open_url", "clipboard_action", "run_command", "focus_window"):
+        dec = authorize_effect(tool_name=host_tool, args={}, surface_binding=binding)
+        assert dec.allowed is False
+        assert dec.status == "surface_violation"
+        assert dec.reason_code == "host_fallback_forbidden"
+
+
+def test_broker_enforces_confirmation_on_direct_tools_and_fails_closed_without_channel() -> None:
+    # Destructive direct tool without on_confirm channel MUST fail closed (denied)
+    d_no_chan = authorize_effect(tool_name="close_window", args={"title_or_process": "Notepad"}, safety_mode="tiered")
+    assert d_no_chan.allowed is False and d_no_chan.status == "denied"
+
+    # Explicit user denial -> denied
+    d_deny = authorize_effect(
+        tool_name="close_window",
+        args={"title_or_process": "Notepad"},
+        safety_mode="tiered",
+        on_confirm=lambda *_: False,
+    )
+    assert d_deny.allowed is False and d_deny.reason_code == "user_denied"
+
+    # Explicit user approval -> allowed
+    d_allow = authorize_effect(
+        tool_name="close_window",
+        args={"title_or_process": "Notepad"},
+        safety_mode="tiered",
+        on_confirm=lambda *_: True,
+    )
+    assert d_allow.allowed is True and d_allow.reason_code == "confirmed"
+
+
+def test_direct_tool_typed_result_reduction_never_hides_failures() -> None:
+    assert reduce_direct_tool_result("mouse_draw_strokes", {"status": "cancelled"})[0] is False
+    assert reduce_direct_tool_result("mouse_draw_strokes", {"status": "partial"})[0] is False
+    assert reduce_direct_tool_result("mouse_draw_strokes", {"status": "preview"})[0] is True
+    assert reduce_direct_tool_result("mouse_draw_strokes", {"status": "verified"})[0] is True
+    assert reduce_direct_tool_result("run_command", {"returncode": 1, "stdout": ""})[0] is False
+    assert reduce_direct_tool_result("run_command", {"returncode": 0, "stdout": "ok"})[0] is True
+    assert reduce_direct_tool_result("agent_steer", {"steered": False, "error": "stale_revision"})[0] is False

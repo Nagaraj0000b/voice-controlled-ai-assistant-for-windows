@@ -1,0 +1,1435 @@
+/**
+ * Root Floating Pill application (v0.3 daily driver).
+ * Defaults to `gemini-live-1`, shows live active tool verbs on the Pill bar,
+ * supports multi-browser URLs, taskbar/hover UIA, and click-through drawing.
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ApprovalStrip } from './components/ApprovalStrip';
+import { CommandSheet, type SheetTab } from './components/CommandSheet';
+import { PillBar } from './components/PillBar';
+import { LiveAudioEngine } from './lib/audioEngine';
+import {
+  WindowsBridgeClient,
+  type MonitorInfo,
+  type ScreenFrameEvent,
+  type VoicePreset,
+  type WindowInfo,
+} from './lib/bridgeClient';
+import {
+  GeminiLiveController,
+  type ConnectionState,
+  type ParsedToolCall,
+  type ReasoningLevel,
+  type VadSpeed,
+} from './lib/geminiLiveClient';
+import {
+  classifyToolRisk,
+  formatToolVerb,
+  requiresUserConfirmation,
+  validateToolArgs,
+  type SafetyMode,
+} from './lib/toolSchemas';
+import { RunStore } from './lib/runStore';
+import { CursorStore, type SurfaceBindingState, type VirtualCursorState } from './lib/cursorStore';
+import type {
+  CanonicalRunTrace,
+  FeedItem,
+  LatencyMetrics,
+  MemoryItem,
+  MemoryResetScope,
+  MemoryStats,
+  PendingApproval,
+  ReaToolStatus,
+  SessionTelemetry,
+  UserPreemptState,
+  UserPreferences,
+  WorkflowMacro,
+} from './types/app';
+
+const DEFAULT_PREFERENCES: UserPreferences = {
+  language_mode: 'auto',
+  preferred_language_code: 'en-US',
+  preferred_language_label: 'English (US)',
+  custom_instructions: '',
+  action_speed: 'balanced',
+  keep_focus_mode: 'automatic',
+  preferred_browser: 'default',
+  show_ghost_cursor: true,
+  overlay_bg_color: '#111827',
+  overlay_text_color: '#F9FAFB',
+  overlay_accent_color: '#22D3EE',
+  session_budget_usd: 0,
+};
+
+const DEFAULT_WORKFLOWS: WorkflowMacro[] = [
+  { id: 'builtin_summarize_screen', label: 'Summarize Screen', icon: 'scan', prompt: 'Summarize what is currently on my screen using quick_read_screen.', tool_shortcut: 'quick_read_screen', builtin: true },
+  { id: 'builtin_inspect_app', label: 'Inspect App UI', icon: 'zap', prompt: 'Inspect the active app capabilities and shortcuts using inspect_app_capabilities.', tool_shortcut: 'inspect_app_capabilities', builtin: true },
+  { id: 'builtin_organize_windows', label: 'Organize Windows', icon: 'layout', prompt: 'Organize my open windows side by side.', tool_shortcut: 'organize_windows', builtin: true },
+  { id: 'builtin_agent_browser', label: 'Agent Browser', icon: 'browser', prompt: 'Open Agent Browser view.', tool_shortcut: 'open_agent_tab', builtin: true },
+  { id: 'builtin_settings', label: 'Settings', icon: 'settings', prompt: 'Open Windows Settings using open_windows_setting.', tool_shortcut: 'open_windows_setting', builtin: true },
+];
+
+const EMPTY_TELEMETRY: SessionTelemetry = {
+  totalInputTokens: 0,
+  totalCachedTokens: 0,
+  totalOutputTokens: 0,
+  totalThinkingTokens: 0,
+  lastCaptureMs: null,
+  lastInferenceMs: null,
+  lastInjectMs: null,
+  lastModel: 'gemini-3.5-flash-lite',
+  lastThinkingLevel: 'low',
+  lastSource: null,
+  turns: 0,
+};
+
+const STORAGE_KEY_API = 'gemini_live_win_api_key';
+const STORAGE_KEY_REMEMBER = 'gemini_live_win_remember_key';
+const STORAGE_KEY_DOCK = 'gemini_live_win_dock';
+const STORAGE_KEY_MODEL = 'gemini_live_win_model';
+const STORAGE_KEY_CU_MODEL = 'gemini_live_win_cu_model_v2';
+
+const DEFAULT_VOICES: VoicePreset[] = [
+  { name: 'Puck', label: 'Puck', description: 'Crisp, conversational' },
+  { name: 'Zephyr', label: 'Zephyr', description: 'Bright, clear' },
+  { name: 'Kore', label: 'Kore', description: 'Calm, natural' },
+  { name: 'Charon', label: 'Charon', description: 'Steady, deep' },
+  { name: 'Fenrir', label: 'Fenrir', description: 'Warm, expressive' },
+  { name: 'Aoede', label: 'Aoede', description: 'Smooth, friendly' },
+  { name: 'Leda', label: 'Leda', description: 'Poised, articulate' },
+  { name: 'Orus', label: 'Orus', description: 'Direct, grounded' },
+];
+
+function nowTimeLabel(): string {
+  return new Date().toLocaleTimeString([], {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export function App() {
+  const isElectron = Boolean(window.pillBridge?.isElectron);
+
+  const [expanded, setExpanded] = useState(!isElectron);
+  const [activeTab, setActiveTab] = useState<SheetTab>('chat');
+  const [dockPosition, setDockPosition] = useState<'top' | 'bottom'>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_DOCK) === 'bottom' ? 'bottom' : 'top';
+    } catch {
+      return 'top';
+    }
+  });
+
+  const [rememberKey, setRememberKey] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_REMEMBER) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [apiKey, setApiKey] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_REMEMBER) === 'true'
+        ? localStorage.getItem(STORAGE_KEY_API) ?? ''
+        : '';
+    } catch {
+      return '';
+    }
+  });
+  const [useEphemeralTokens, setUseEphemeralTokens] = useState(true);
+  const [keyStatus, setKeyStatus] = useState<'idle' | 'verifying' | 'valid' | 'invalid'>('idle');
+  const [keyStatusMessage, setKeyStatusMessage] = useState('');
+
+  // Latest production Live model `gemini-live-1` (released Dec 16, 2026) default!
+  const [model, setModel] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_MODEL) || 'gemini-live-1';
+    } catch {
+      return 'gemini-live-1';
+    }
+  });
+  const [computerUseModel, setComputerUseModel] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_CU_MODEL) || 'gemini-3.5-flash-lite';
+    } catch {
+      return 'gemini-3.5-flash-lite';
+    }
+  });
+  const [cuProvider, setCuProvider] = useState<'generate' | 'generate_ref' | 'interactions' | 'vision'>('generate');
+  const [cuSpeedMode, setCuSpeedMode] = useState<'turbo' | 'balanced' | 'precise'>('turbo');
+  const [allowServerStorage, setAllowServerStorage] = useState(false);
+  const [credentialId, setCredentialId] = useState<string | null>(null);
+  const [telemetry, setTelemetry] = useState<SessionTelemetry>(EMPTY_TELEMETRY);
+  const [workflows, setWorkflows] = useState<WorkflowMacro[]>(DEFAULT_WORKFLOWS);
+  const [agentBrowserAvailable, setAgentBrowserAvailable] = useState(false);
+  const [surfaceState, setSurfaceState] = useState<SurfaceBindingState | null>(null);
+  const [cursorState, setCursorState] = useState<VirtualCursorState | null>(null);
+  const [agentPreviewBase64, setAgentPreviewBase64] = useState<string | null>(null);
+  const [agentPreviewFrameId, setAgentPreviewFrameId] = useState<string | null>(null);
+  const [agentLastEffect, setAgentLastEffect] = useState<string | null>(null);
+  const [reasoningLevel, setReasoningLevel] = useState<ReasoningLevel>('minimal');
+  const [vadSpeed, setVadSpeed] = useState<VadSpeed>('snap');
+  const [voices, setVoices] = useState<VoicePreset[]>(DEFAULT_VOICES);
+  const [selectedVoice, setSelectedVoice] = useState('Puck');
+  const [triggerMode, setTriggerMode] = useState<'vad' | 'ptt'>('vad');
+  const [enableGoogleSearch, setEnableGoogleSearch] = useState(false);
+
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [selectedMonitor, setSelectedMonitor] = useState(1);
+  const [screenStreamActive, setScreenStreamActive] = useState(false);
+  const [screenFps, setScreenFps] = useState(1);
+  const [proactiveVideo, setProactiveVideo] = useState(false);
+  const [latestFrameBase64, setLatestFrameBase64] = useState<string | null>(null);
+  const [uiaElements, setUiaElements] = useState<
+    Array<{ name: string; type: string; source?: string; x: number; y: number }>
+  >([]);
+  const [windows, setWindows] = useState<WindowInfo[]>([]);
+  const [volumePercent, setVolumePercent] = useState<number | null>(null);
+  const [isMuted, setIsMuted] = useState<boolean | null>(null);
+
+  const [safetyMode, setSafetyMode] = useState<SafetyMode>('tiered');
+  const [bridgeConnected, setBridgeConnected] = useState(false);
+  const [connectionState, setConnectionState] = useState<ConnectionState>('idle');
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [interactionStatus, setInteractionStatus] = useState('IDLE');
+  const [activeToolVerb, setActiveToolVerb] = useState<string | null>(null);
+  const [computerUseActive, setComputerUseActive] = useState(false);
+  const [emergencyStopped, setEmergencyStopped] = useState(false);
+  const [micMuted, setMicMuted] = useState(false);
+
+  const [metrics, setMetrics] = useState<LatencyMetrics>({
+    connectMs: null,
+    ttfaMs: null,
+    lastToolMs: null,
+    lastCaptureMs: null,
+    cachedTokens: null,
+    totalTokens: null,
+  });
+
+  const [feed, setFeed] = useState<FeedItem[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
+  const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([]);
+  const [memoryStats, setMemoryStats] = useState<MemoryStats>({ total: 0 });
+  const [reaTools, setReaTools] = useState<ReaToolStatus | null>(null);
+  const [preemptState, setPreemptState] = useState<UserPreemptState>({
+    preempted: false,
+    trigger: null,
+    requiresExplicitResume: false,
+  });
+  const [textDraft, setTextDraft] = useState('');
+  const [textInputFocusNonce, setTextInputFocusNonce] = useState(0);
+  const [budgetToast, setBudgetToast] = useState<{ pct: number; costUsd: number; needsConfirm: boolean } | null>(null);
+  const lastBudgetMilestoneRef = useRef(0);
+  const activeCuRunRef = useRef<{ runId: string; revision: number } | null>(null);
+  const preferencesRef = useRef(preferences);
+  preferencesRef.current = preferences;
+  const memoryItemsRef = useRef(memoryItems);
+  memoryItemsRef.current = memoryItems;
+
+  const micRmsRef = useRef(0);
+  const speakerRmsRef = useRef(0);
+  const isSpeakingRef = useRef(false);
+
+  const safetyModeRef = useRef(safetyMode);
+  safetyModeRef.current = safetyMode;
+  const micMutedRef = useRef(micMuted);
+  micMutedRef.current = micMuted;
+  const computerUseActiveRef = useRef(computerUseActive);
+  computerUseActiveRef.current = computerUseActive;
+  const cuSpeechHoldUntilRef = useRef(0);
+  const selectedMonitorRef = useRef(selectedMonitor);
+  selectedMonitorRef.current = selectedMonitor;
+  const screenFpsRef = useRef(screenFps);
+  screenFpsRef.current = screenFps;
+  const windowsRef = useRef(windows);
+  windowsRef.current = windows;
+  const volumeRef = useRef(volumePercent);
+  volumeRef.current = volumePercent;
+  const apiKeyRef = useRef(apiKey);
+  apiKeyRef.current = apiKey;
+  const computerUseModelRef = useRef(computerUseModel);
+  computerUseModelRef.current = computerUseModel;
+  const cuProviderRef = useRef(cuProvider);
+  cuProviderRef.current = cuProvider;
+  const cuSpeedModeRef = useRef(cuSpeedMode);
+  cuSpeedModeRef.current = cuSpeedMode;
+  const allowServerStorageRef = useRef(allowServerStorage);
+  allowServerStorageRef.current = allowServerStorage;
+  const credentialIdRef = useRef(credentialId);
+  credentialIdRef.current = credentialId;
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+
+  const runStoreRef = useRef<RunStore>(new RunStore());
+  const cursorStoreRef = useRef<CursorStore>(new CursorStore());
+  const approvalResolversRef = useRef<Map<string, (approved: boolean) => void>>(new Map());
+  const cancelledCallsRef = useRef<Set<string>>(new Set());
+
+  const bridgeRef = useRef<WindowsBridgeClient | null>(null);
+  const geminiRef = useRef<GeminiLiveController | null>(null);
+  const audioRef = useRef<LiveAudioEngine | null>(null);
+
+  useEffect(() => {
+    void window.pillBridge?.setExpanded(expanded);
+  }, [expanded]);
+
+  useEffect(() => {
+    void window.pillBridge?.setAlertMode(pendingApprovals.length > 0);
+  }, [pendingApprovals.length]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_DOCK, dockPosition);
+    } catch {}
+    void window.pillBridge?.setDock(dockPosition);
+  }, [dockPosition]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_MODEL, model);
+    } catch {}
+  }, [model]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_CU_MODEL, computerUseModel);
+    } catch {}
+  }, [computerUseModel]);
+
+  // Migrate key securely into backend DPAPI/memory vault and remove plaintext localStorage once verified
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_REMEMBER, String(rememberKey));
+    } catch {}
+    if (!bridgeConnected || !apiKey.trim() || apiKey.trim().length < 8) return;
+    const t = window.setTimeout(() => {
+      void bridgeRef.current
+        ?.storeCredential(apiKey.trim(), rememberKey)
+        .then((res) => {
+          setCredentialId(res.credential_id);
+          // Clear legacy plaintext localStorage entry once DPAPI vault save is verified!
+          if (res.remembered) {
+            try {
+              localStorage.removeItem(STORAGE_KEY_API);
+            } catch {}
+          }
+        })
+        .catch(() => undefined);
+    }, 350);
+    return () => window.clearTimeout(t);
+  }, [rememberKey, apiKey, bridgeConnected]);
+
+  const appendTranscriptChunk = useCallback((kind: 'user' | 'model', chunk: string) => {
+    setFeed((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.kind === kind) {
+        const next = [...prev];
+        next[next.length - 1] = { ...last, text: `${last.text}${chunk}`, timestamp: nowTimeLabel() };
+        return next;
+      }
+      return [
+        ...prev.slice(-120),
+        { id: `${kind}_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, kind, text: chunk, timestamp: nowTimeLabel() },
+      ];
+    });
+  }, []);
+
+  const appendSystemNotice = useCallback((text: string) => {
+    setFeed((prev) => [
+      ...prev.slice(-120),
+      { id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, kind: 'system', text, timestamp: nowTimeLabel() },
+    ]);
+  }, []);
+
+  const updateToolCard = useCallback((callId: string, patch: Partial<Extract<FeedItem, { kind: 'tool' }>>) => {
+    setFeed((prev) =>
+      prev.map((item) => (item.kind === 'tool' && item.callId === callId ? { ...item, ...patch } : item))
+    );
+  }, []);
+
+  const handleEmergencyStop = useCallback(() => {
+    setEmergencyStopped(true);
+    setActiveToolVerb(null);
+    setComputerUseActive(false);
+    bridgeRef.current?.cancelComputerUse();
+    bridgeRef.current?.triggerEmergencyStop();
+    setScreenStreamActive(false);
+
+    for (const [callId, resolve] of approvalResolversRef.current.entries()) {
+      cancelledCallsRef.current.add(callId);
+      resolve(false);
+    }
+    approvalResolversRef.current.clear();
+    setPendingApprovals([]);
+
+    audioRef.current?.flushPlayback();
+    void audioRef.current?.stop();
+    geminiRef.current?.disconnect();
+    setMicMuted(true);
+    micRmsRef.current = 0;
+    speakerRmsRef.current = 0;
+    isSpeakingRef.current = false;
+    appendSystemNotice('Emergency stop');
+  }, [appendSystemNotice]);
+
+  const handleToggleMute = useCallback(() => {
+    setMicMuted((prev) => {
+      const next = !prev;
+      audioRef.current?.setMuted(next);
+      if (next) geminiRef.current?.sendAudioStreamEnd();
+      return next;
+    });
+  }, []);
+
+  const handleToggleVoiceText = useCallback(() => {
+    setExpanded(true);
+    setActiveTab('chat');
+    setMicMuted((prev) => {
+      const next = !prev;
+      audioRef.current?.setMuted(next);
+      if (next) {
+        geminiRef.current?.sendAudioStreamEnd();
+        setTextInputFocusNonce((n) => n + 1);
+      }
+      return next;
+    });
+  }, []);
+
+  // Build compact memory snippet from top stored preferences/facts for Live context
+  const buildLiveMemorySnippet = useCallback((items: MemoryItem[]): string => {
+    if (!items.length) return '';
+    return items
+      .slice(0, 6)
+      .map((it) => `- (${it.category.toUpperCase()}${it.app_process ? ` [${it.app_process}]` : ''}) ${it.title}: ${it.content.slice(0, 180)}`)
+      .join('\n')
+      .slice(0, 1200);
+  }, []);
+
+  const refreshMemoryList = useCallback((q?: string) => {
+    void bridgeRef.current?.listMemory({ q, limit: 30 }).then((res) => {
+      setMemoryItems(res.items);
+      setMemoryStats(res.stats);
+    });
+  }, []);
+
+  const handleUpdatePreferences = useCallback(
+    (patch: Partial<UserPreferences>) => {
+      setPreferences((prev) => {
+        const merged = { ...prev, ...patch };
+        geminiRef.current?.refreshSessionContext({
+          languageMode: merged.language_mode,
+          preferredLanguageCode: merged.preferred_language_code,
+          preferredLanguageLabel: merged.preferred_language_label,
+          customInstructions: merged.custom_instructions,
+        });
+        return merged;
+      });
+      void bridgeRef.current
+        ?.updatePreferences(patch)
+        .then((saved) => setPreferences(saved))
+        .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+    },
+    [appendSystemNotice]
+  );
+
+  // Soft session budget milestones (10 / 25 / 50 / 75 / 90%) — non-blocking 20s toast + >=50% confirm option
+  useEffect(() => {
+    const budget = preferences.session_budget_usd;
+    if (!budget || budget <= 0) return;
+    const estCost =
+      (telemetry.totalInputTokens * 0.25 + telemetry.totalOutputTokens * 1.5 - telemetry.totalCachedTokens * 0.18) /
+      1_000_000;
+    const safeCost = Math.max(0, estCost);
+    const pct = Math.floor((safeCost / budget) * 100);
+    const milestones = [10, 25, 50, 75, 90];
+    const hit = [...milestones].reverse().find((m) => pct >= m && m > lastBudgetMilestoneRef.current);
+    if (hit) {
+      lastBudgetMilestoneRef.current = hit;
+      setBudgetToast({ pct: hit, costUsd: safeCost, needsConfirm: hit >= 50 });
+      const timer = window.setTimeout(() => setBudgetToast(null), 20_000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [
+    telemetry.totalInputTokens,
+    telemetry.totalOutputTokens,
+    telemetry.totalCachedTokens,
+    preferences.session_budget_usd,
+  ]);
+
+  // Browser-mode Ctrl+D fallback when not running inside Electron
+  useEffect(() => {
+    if (isElectron) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        handleToggleVoiceText();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isElectron, handleToggleVoiceText]);
+
+  const dispatchSingleToolCall = useCallback(
+    async (call: ParsedToolCall) => {
+      const ts = nowTimeLabel();
+      const validation = validateToolArgs(call.name, call.args);
+      if (!validation.ok) {
+        setFeed((prev) => [
+          ...prev.slice(-120),
+          {
+            id: `tool_${call.id}`,
+            kind: 'tool',
+            callId: call.id,
+            toolName: call.name,
+            args: call.args,
+            risk: 'safe',
+            status: 'error',
+            summary: validation.error,
+            timestamp: ts,
+          },
+        ]);
+        geminiRef.current?.sendToolResponse(call.id, call.name, { ok: false, error: validation.error });
+        return;
+      }
+
+      const safeArgs = validation.data;
+      const risk = classifyToolRisk(call.name, safeArgs);
+      const needsConfirm = requiresUserConfirmation(safetyModeRef.current, call.name, safeArgs);
+
+      setFeed((prev) => [
+        ...prev.slice(-120),
+        {
+          id: `tool_${call.id}`,
+          kind: 'tool',
+          callId: call.id,
+          toolName: call.name,
+          args: safeArgs,
+          risk,
+          status: needsConfirm ? 'pending_approval' : 'running',
+          timestamp: ts,
+        },
+      ]);
+
+      if (needsConfirm) {
+        setActiveToolVerb(`Confirm ${call.name.replace(/_/g, ' ')}`);
+        setPendingApprovals((prev) => [
+          ...prev,
+          { callId: call.id, toolName: call.name, args: safeArgs, risk, createdAt: Date.now() },
+        ]);
+
+        const approved = await new Promise<boolean>((resolve) => {
+          const timer = window.setTimeout(() => {
+            if (approvalResolversRef.current.has(call.id)) {
+              approvalResolversRef.current.delete(call.id);
+              resolve(false);
+            }
+          }, 30000);
+          approvalResolversRef.current.set(call.id, (decision) => {
+            window.clearTimeout(timer);
+            resolve(decision);
+          });
+        });
+
+        setPendingApprovals((prev) => prev.filter((p) => p.callId !== call.id));
+
+        if (cancelledCallsRef.current.has(call.id)) {
+          cancelledCallsRef.current.delete(call.id);
+          setActiveToolVerb(null);
+          updateToolCard(call.id, { status: 'cancelled', summary: 'Cancelled' });
+          return;
+        }
+        if (!approved) {
+          setActiveToolVerb(null);
+          updateToolCard(call.id, { status: 'denied', summary: 'Denied' });
+          geminiRef.current?.sendToolResponse(call.id, call.name, { ok: false, error: 'Denied by user.' });
+          return;
+        }
+        updateToolCard(call.id, { status: 'running' });
+      }
+
+      if (cancelledCallsRef.current.has(call.id)) {
+        cancelledCallsRef.current.delete(call.id);
+        setActiveToolVerb(null);
+        updateToolCard(call.id, { status: 'cancelled', summary: 'Cancelled' });
+        return;
+      }
+
+      setActiveToolVerb(formatToolVerb(call.name, safeArgs));
+
+      const isComputerUse = call.name === 'computer_use';
+      const requestId = `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      runStoreRef.current.registerCall(requestId, call.id);
+
+      let wasExpandedBeforeCU = false;
+      if (isComputerUse) {
+        setComputerUseActive(true);
+        if (isElectron && expandedRef.current) {
+          wasExpandedBeforeCU = true;
+          setExpanded(false);
+        }
+      }
+
+      try {
+        const execArgs = isComputerUse
+          ? {
+              ...safeArgs,
+              monitor_index: safeArgs.monitor_index ?? selectedMonitorRef.current,
+              model: safeArgs.model ?? computerUseModelRef.current,
+              provider: safeArgs.provider ?? cuProviderRef.current,
+              speed_mode: safeArgs.speed_mode ?? cuSpeedModeRef.current,
+              action_speed: safeArgs.action_speed ?? preferencesRef.current.action_speed,
+              allow_server_storage: safeArgs.allow_server_storage ?? allowServerStorageRef.current,
+            }
+          : call.name === 'draw_in_canvas'
+            ? { ...safeArgs, monitor_index: safeArgs.monitor_index ?? selectedMonitorRef.current }
+            : safeArgs;
+
+        const res = await bridgeRef.current!.executeTool(call.name, execArgs, {
+          requestId,
+          liveCallId: call.id,
+          timeoutMs:
+            isComputerUse
+              ? 155000
+              : call.name === 'browser_task' || call.name === 'draw_in_canvas'
+                ? 120000
+                : 20000,
+          credentialId: credentialIdRef.current,
+          apiKey: credentialIdRef.current ? undefined : apiKeyRef.current,
+          safetyMode: safetyModeRef.current,
+        });
+        if (isComputerUse) {
+          setComputerUseActive(false);
+          activeCuRunRef.current = null;
+          setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+          if (wasExpandedBeforeCU) setExpanded(true);
+        }
+        if (call.name === 'memory_manage' || call.name === 'inspect_app_capabilities') {
+          refreshMemoryList();
+        }
+        setActiveToolVerb(null);
+
+        if (cancelledCallsRef.current.has(call.id)) {
+          cancelledCallsRef.current.delete(call.id);
+          return;
+        }
+        setMetrics((m) => ({ ...m, lastToolMs: res.execution_ms }));
+
+        if (res.image_base64 && !isComputerUse) {
+          setLatestFrameBase64(res.image_base64);
+          geminiRef.current?.sendVideoFrame(res.image_base64);
+        }
+
+        if (call.name === 'inspect_ui' && Array.isArray(res.data.elements)) {
+          setUiaElements(
+            res.data.elements as Array<{ name: string; type: string; source?: string; x: number; y: number }>
+          );
+        }
+
+        const canonicalTrace: CanonicalRunTrace | undefined = isComputerUse
+          ? RunStore.normalizeOutcome(res.ok, res.data, res.error)
+          : undefined;
+
+        const term = isComputerUse && canonicalTrace
+          ? runStoreRef.current.applyTerminal(requestId, canonicalTrace)
+          : { applied: true, shouldNotifyLive: true, run: null };
+
+        const canonicalOk = canonicalTrace ? canonicalTrace.ok : res.ok;
+        const cardStatus: Extract<FeedItem, { kind: 'tool' }>['status'] = canonicalTrace
+          ? canonicalTrace.state === 'succeeded'
+            ? 'completed'
+            : canonicalTrace.state === 'needs_user'
+              ? 'needs_user'
+              : canonicalTrace.state === 'partial'
+                ? 'partial'
+                : canonicalTrace.state === 'denied'
+                  ? 'denied'
+                  : canonicalTrace.state === 'cancelled'
+                    ? 'cancelled'
+                    : 'error'
+          : res.ok
+            ? 'completed'
+            : 'error';
+        const cardSummary = canonicalTrace ? canonicalTrace.summary : res.ok ? undefined : res.error ?? 'Failed';
+
+        if (isComputerUse && !canonicalOk && isElectron) {
+          setExpanded(true);
+        }
+
+        updateToolCard(call.id, {
+          status: cardStatus,
+          executionMs: res.execution_ms,
+          summary: cardSummary,
+          trace: canonicalTrace,
+        });
+
+        if (term.shouldNotifyLive) {
+          if (isComputerUse && canonicalTrace) {
+            geminiRef.current?.sendToolResponse(call.id, call.name, {
+              ok: canonicalTrace.ok,
+              state: canonicalTrace.state,
+              completed: canonicalTrace.completed,
+              summary: canonicalTrace.summary,
+              last_verified: canonicalTrace.lastVerified ?? null,
+              stopped_reason: canonicalTrace.stoppedReason ?? null,
+              ...(canonicalTrace.ok ? {} : { error: res.error || canonicalTrace.summary }),
+            });
+          } else {
+            geminiRef.current?.sendToolResponse(call.id, call.name, {
+              ok: canonicalOk,
+              result: res.data,
+              ...(res.error ? { error: res.error } : {}),
+            });
+          }
+        }
+
+        if (
+          [
+            'computer_use',
+            'focus_window',
+            'manage_window',
+            'close_window',
+            'launch_app',
+            'open_url',
+            'web_search',
+            'media_control',
+          ].includes(call.name)
+        ) {
+          window.setTimeout(() => bridgeRef.current?.requestWindowsSnapshot(), 200);
+        }
+      } catch (err) {
+        if (isComputerUse) {
+          setComputerUseActive(false);
+          activeCuRunRef.current = null;
+          setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+          if (wasExpandedBeforeCU) setExpanded(true);
+        }
+        if (call.name === 'memory_manage' || call.name === 'inspect_app_capabilities') {
+          refreshMemoryList();
+        }
+        setActiveToolVerb(null);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errTrace = isComputerUse
+          ? RunStore.normalizeOutcome(false, { state: 'failed', stopped_reason: 'client_error', summary: errMsg }, errMsg)
+          : undefined;
+        const term = isComputerUse && errTrace
+          ? runStoreRef.current.applyTerminal(requestId, errTrace)
+          : { shouldNotifyLive: true };
+        updateToolCard(call.id, { status: 'error', summary: errMsg, trace: errTrace });
+        if (term.shouldNotifyLive) {
+          geminiRef.current?.sendToolResponse(call.id, call.name, { ok: false, error: errMsg });
+        }
+      }
+    },
+    [isElectron, updateToolCard]
+  );
+
+  useEffect(() => {
+    if (!window.pillBridge) return;
+    const unsubKey = window.pillBridge.onHotkey((action) => {
+      if (action === 'emergency_stop') handleEmergencyStop();
+      if (action === 'toggle_mic') handleToggleMute();
+      if (action === 'toggle_voice_text') handleToggleVoiceText();
+    });
+    const unsubState = window.pillBridge.onState((state) => {
+      if (typeof state.expanded === 'boolean') setExpanded(state.expanded);
+    });
+    return () => {
+      unsubKey();
+      unsubState();
+    };
+  }, [handleEmergencyStop, handleToggleMute, handleToggleVoiceText]);
+
+  useEffect(() => {
+    const bridge = new WindowsBridgeClient({
+      onConnectionChange: (connected) => {
+        setBridgeConnected(connected);
+        if (!connected) setScreenStreamActive(false);
+      },
+      onReady: (mons, _hotkeys, vol, muted, meta) => {
+        setMonitors(mons);
+        if (vol !== null) setVolumePercent(vol);
+        if (muted !== null) setIsMuted(muted);
+        if (meta?.emergencyStopped !== undefined) setEmergencyStopped(meta.emergencyStopped);
+        if (meta?.credentialId) setCredentialId(meta.credentialId);
+        if (meta?.agentBrowserAvailable !== undefined) setAgentBrowserAvailable(meta.agentBrowserAvailable);
+        if (meta?.preferences) setPreferences(meta.preferences);
+        if (meta?.memoryStats) setMemoryStats(meta.memoryStats);
+        if (meta?.reaTools) setReaTools(meta.reaTools);
+        void bridge.listWorkflows().then((list) => {
+          if (list.length > 0) setWorkflows(list);
+        });
+        void bridge.listMemory({ limit: 30 }).then((res) => {
+          setMemoryItems(res.items);
+          setMemoryStats(res.stats);
+        });
+      },
+      onUserPreempted: (trigger, requiresExplicitResume) => {
+        setPreemptState({ preempted: true, trigger, requiresExplicitResume });
+      },
+      onUserResumed: () => {
+        setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+      },
+      onDoubleEscStop: () => {
+        setComputerUseActive(false);
+        activeCuRunRef.current = null;
+        setActiveToolVerb(null);
+        setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+        appendSystemNotice('Stopped active task (Esc × 2) · voice stays live');
+      },
+      onPreferencesUpdated: (prefs) => {
+        setPreferences(prefs);
+      },
+      onSurfaceBound: (ev) => {
+        const next = cursorStoreRef.current.applySurfaceBound(ev);
+        setSurfaceState(next);
+        setCursorState(cursorStoreRef.current.getCursor());
+      },
+      onCursorUpdate: (ev) => {
+        if (cursorStoreRef.current.applyCursorUpdate(ev)) {
+          setCursorState(cursorStoreRef.current.getCursor());
+        }
+      },
+      onSurfaceFrame: (ev) => {
+        if (cursorStoreRef.current.applyPreviewFrame(ev.surface_id, ev.epoch, ev.frame_id, ev.data)) {
+          const fr = cursorStoreRef.current.getPreviewFrame();
+          setAgentPreviewBase64(fr.base64);
+          setAgentPreviewFrameId(fr.frameId);
+        }
+      },
+      onEffectObserved: (ev) => {
+        setAgentLastEffect(ev.detail || `${ev.predicate}: ${ev.result}`);
+      },
+      onTelemetryUpdate: (ev) => {
+        setTelemetry((prev) => ({
+          totalInputTokens: prev.totalInputTokens + (ev.input_tokens ?? 0),
+          totalCachedTokens: prev.totalCachedTokens + (ev.cached_tokens ?? 0),
+          totalOutputTokens: prev.totalOutputTokens + (ev.output_tokens ?? 0),
+          totalThinkingTokens: prev.totalThinkingTokens + (ev.thinking_tokens ?? 0),
+          lastCaptureMs: ev.capture_ms ?? prev.lastCaptureMs,
+          lastInferenceMs: ev.inference_ms ?? prev.lastInferenceMs,
+          lastInjectMs: ev.inject_ms ?? prev.lastInjectMs,
+          lastModel: ev.model ?? prev.lastModel,
+          lastThinkingLevel: ev.thinking_level ?? prev.lastThinkingLevel,
+          lastSource: ev.source ?? prev.lastSource,
+          turns: prev.turns + 1,
+        }));
+      },
+      onComputerUseAccepted: (ev) => {
+        activeCuRunRef.current = { runId: ev.run_id, revision: ev.revision };
+        runStoreRef.current.applyAccepted({ v: 2, type: 'computer_use_accepted', ...ev });
+      },
+      onHeartbeat: (runId, rev, seq, elapsedMs) => {
+        runStoreRef.current.applyHeartbeat({ v: 2, type: 'run_heartbeat', run_id: runId, revision: rev, seq, elapsed_ms: elapsedMs });
+      },
+      onScreenFrame: (frame: ScreenFrameEvent) => {
+        setLatestFrameBase64(frame.data);
+        setMetrics((m) => ({ ...m, lastCaptureMs: frame.capture_ms }));
+        geminiRef.current?.sendVideoFrame(frame.data);
+      },
+      onWindowsSnapshot: (wins, vol, muted) => {
+        setWindows(wins);
+        if (vol !== null) setVolumePercent(vol);
+        if (muted !== null) setIsMuted(muted);
+      },
+      onVolumeState: (vol, muted) => {
+        setVolumePercent(vol);
+        setIsMuted(muted);
+      },
+      onGlobalHotkey: (action) => {
+        // Emergency Stop is exclusively owned by Python bridge and MUST ALWAYS be handled even in Electron!
+        if (action === 'emergency_stop') {
+          handleEmergencyStop();
+          return;
+        }
+        if (window.pillBridge?.isElectron) return;
+        if (action === 'toggle_mic') handleToggleMute();
+      },
+      onComputerUseProgress: (progress) => {
+        const prefix = `CU ${progress.step}/${progress.max_steps}`;
+        setActiveToolVerb(`${prefix} · ${progress.intent || progress.action || 'Working…'}`);
+      },
+      onComputerUseConfirm: (confirm) => {
+        const cid = confirm.confirm_id;
+        setActiveToolVerb(`Confirm: ${confirm.action}`);
+        setPendingApprovals((prev) => [
+          ...prev,
+          {
+            callId: cid,
+            toolName: `computer_use:${confirm.action}`,
+            args: { reason: confirm.explanation, ...confirm.args },
+            risk: 'destructive',
+            createdAt: Date.now(),
+          },
+        ]);
+        approvalResolversRef.current.set(cid, (approved) => {
+          setPendingApprovals((prev) => prev.filter((p) => p.callId !== cid));
+          bridgeRef.current?.replyComputerUseConfirm(cid, approved, confirm.run_id, confirm.revision);
+        });
+      },
+      onError: (msg) => appendSystemNotice(msg),
+    });
+    bridgeRef.current = bridge;
+    bridge.connect();
+
+    const audio = new LiveAudioEngine({
+      onMicChunk: (b64, rms) => {
+        micRmsRef.current = rms;
+        if (micMutedRef.current) return;
+        // While Computer Use is actively operating the desktop, gate quiet room noise/clicks
+        // so accidental 1-word transcripts ("Vale.") don't trigger Live toolCallCancellation,
+        // while intentional spoken interruptions (rms >= 0.028) still pass through cleanly.
+        if (computerUseActiveRef.current) {
+          const now = Date.now();
+          if (rms >= 0.028) {
+            cuSpeechHoldUntilRef.current = now + 550;
+          } else if (now > cuSpeechHoldUntilRef.current) {
+            return;
+          }
+        }
+        geminiRef.current?.sendAudioChunk(b64, rms);
+      },
+      onSpeakerLevel: (rms, speaking) => {
+        speakerRmsRef.current = rms;
+        isSpeakingRef.current = speaking;
+      },
+    });
+    audioRef.current = audio;
+
+    const gemini = new GeminiLiveController({
+      onStateChange: (state, detail) => {
+        setConnectionState(state);
+        setConnectionError(state === 'error' ? detail ?? 'Session error' : null);
+        if (state === 'idle' || state === 'error') {
+          setInteractionStatus('IDLE');
+          setActiveToolVerb(null);
+        }
+      },
+      onAudioOutput: (b64) => audioRef.current?.enqueuePlayback(b64),
+      onInterrupted: () => {
+        audioRef.current?.flushPlayback();
+        isSpeakingRef.current = false;
+        speakerRmsRef.current = 0;
+      },
+      onInputTranscript: (text) => appendTranscriptChunk('user', text),
+      onOutputTranscript: (text) => appendTranscriptChunk('model', text),
+      onInteractionStatus: (status) => setInteractionStatus(status),
+      onToolCalls: (calls) => {
+        for (const call of calls) void dispatchSingleToolCall(call);
+      },
+      onToolCallsCancelled: (ids) => {
+        bridgeRef.current?.cancelComputerUse({ reason: 'live_cancelled' });
+        setComputerUseActive(false);
+        for (const id of ids) {
+          runStoreRef.current.markCancelledByLive(id);
+          cancelledCallsRef.current.add(id);
+          const resolver = approvalResolversRef.current.get(id);
+          if (resolver) {
+            approvalResolversRef.current.delete(id);
+            resolver(false);
+          }
+          updateToolCard(id, { status: 'cancelled', summary: 'Cancelled' });
+        }
+        setActiveToolVerb(null);
+        setPendingApprovals((prev) => prev.filter((p) => !ids.includes(p.callId)));
+      },
+      onLatencyUpdate: (patch) => {
+        setMetrics((prev) => ({
+          ...prev,
+          connectMs: patch.connectMs ?? prev.connectMs,
+          ttfaMs: patch.ttfaMs ?? prev.ttfaMs,
+          cachedTokens: patch.cachedTokens ?? prev.cachedTokens,
+          totalTokens: patch.totalTokens ?? prev.totalTokens,
+        }));
+      },
+      onSystemNotice: (notice) => appendSystemNotice(notice),
+    });
+    geminiRef.current = gemini;
+
+    const winTimer = window.setInterval(() => {
+      if (bridge.isConnected()) bridge.requestWindowsSnapshot();
+    }, 3500);
+
+    const onUnload = () => {
+      gemini.disconnect();
+      bridge.disconnect();
+    };
+    window.addEventListener('beforeunload', onUnload);
+
+    return () => {
+      window.removeEventListener('beforeunload', onUnload);
+      window.clearInterval(winTimer);
+      gemini.disconnect();
+      void audio.stop();
+      bridge.disconnect();
+    };
+  }, [appendSystemNotice, appendTranscriptChunk, dispatchSingleToolCall, handleEmergencyStop, handleToggleMute, updateToolCard]);
+
+  const handleVerifyKey = async () => {
+    if (!apiKey.trim() && !credentialIdRef.current) return;
+    if (!bridgeConnected) {
+      setKeyStatus('invalid');
+      setKeyStatusMessage('Bridge offline');
+      return;
+    }
+    setKeyStatus('verifying');
+    setKeyStatusMessage('Checking…');
+    try {
+      const res = await bridgeRef.current!.verifyKeyAndFetchVoices(apiKey, credentialIdRef.current);
+      setVoices(res.voices.length > 0 ? res.voices : DEFAULT_VOICES);
+      setKeyStatus(res.valid ? 'valid' : 'invalid');
+      setKeyStatusMessage(res.valid ? `Valid · ${res.voices.length} voices` : res.message);
+    } catch (err) {
+      setKeyStatus('invalid');
+      setKeyStatusMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStartSession = async () => {
+    if (!apiKey.trim() && !credentialId) {
+      setExpanded(true);
+      setActiveTab('setup');
+      return;
+    }
+    // Phase 1: Do NOT silently clear emergency stop on Play — require explicit Re-Arm!
+    setConnectionError(null);
+    runStoreRef.current.bumpSessionEpoch();
+
+    const startMuted = triggerMode === 'ptt';
+    setMicMuted(startMuted);
+
+    const activeWin = windowsRef.current.find((w) => w.is_active);
+    const openTitles = windowsRef.current
+      .slice(0, 6)
+      .map((w) => `${w.title} (${w.process_name})`)
+      .join(', ');
+    const desktopCtx = [
+      activeWin ? `Active: "${activeWin.title}" (${activeWin.process_name})` : 'No active window',
+      openTitles ? `Open: [${openTitles}]` : null,
+      volumeRef.current !== null ? `Volume: ${volumeRef.current}%` : null,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
+    // Expiry-aware token supplier (no silent raw-key downgrade when ephemeral auth is enabled!)
+    let cachedToken: { token: string; expiresAtMs: number } | null = null;
+    const supplyCredential = async (): Promise<string> => {
+      if (!useEphemeralTokens) {
+        return apiKeyRef.current.trim();
+      }
+      if (!bridgeRef.current?.isConnected()) {
+        throw new Error('Local bridge is offline; cannot mint ephemeral token.');
+      }
+      if (cachedToken && Date.now() + 30_000 < cachedToken.expiresAtMs) {
+        return cachedToken.token;
+      }
+      const minted = await bridgeRef.current.mintEphemeralToken(
+        apiKeyRef.current,
+        model,
+        credentialIdRef.current
+      );
+      const parsedExp = Date.parse(minted.expires_at);
+      cachedToken = {
+        token: minted.token,
+        expiresAtMs: Number.isFinite(parsedExp) ? parsedExp : Date.now() + 25 * 60 * 1000,
+      };
+      return minted.token;
+    };
+
+    try {
+      await Promise.all([audioRef.current!.start(startMuted), supplyCredential()]);
+
+      await geminiRef.current!.connect({
+        getCredential: supplyCredential,
+        model,
+        voiceName: selectedVoice,
+        reasoningLevel,
+        vadSpeed,
+        proactiveVideo,
+        activeMonitorIndex: selectedMonitor,
+        enableGoogleSearch,
+        initialDesktopContext: desktopCtx,
+        languageMode: preferencesRef.current.language_mode,
+        preferredLanguageCode: preferencesRef.current.preferred_language_code,
+        preferredLanguageLabel: preferencesRef.current.preferred_language_label,
+        customInstructions: preferencesRef.current.custom_instructions,
+        memoryContext: buildLiveMemorySnippet(memoryItemsRef.current),
+      });
+
+      appendSystemNotice(`${model} · ${reasoningLevel === 'minimal' ? 'fast' : reasoningLevel} · ${vadSpeed}`);
+    } catch (err) {
+      await audioRef.current?.stop();
+      setConnectionError(err instanceof Error ? err.message : String(err));
+      setConnectionState('error');
+      setExpanded(true);
+      setActiveTab('chat');
+    }
+  };
+
+  const handleStopSession = () => {
+    // Phase 1: Stopping voice also cleanly stops any active Computer Use run!
+    bridgeRef.current?.cancelComputerUse({ reason: 'session_stopped' });
+    setComputerUseActive(false);
+    if (screenStreamActive) {
+      bridgeRef.current?.stopScreenStream();
+      setScreenStreamActive(false);
+    }
+    setActiveToolVerb(null);
+    geminiRef.current?.disconnect();
+    void audioRef.current?.stop();
+    micRmsRef.current = 0;
+    speakerRmsRef.current = 0;
+    isSpeakingRef.current = false;
+  };
+
+  const handleStartStop = () => {
+    if (connectionState === 'live' || connectionState === 'resuming') handleStopSession();
+    else void handleStartSession();
+  };
+
+  const handleToggleVision = () => {
+    if (!bridgeConnected) return;
+    if (screenStreamActive) {
+      bridgeRef.current?.stopScreenStream();
+      setScreenStreamActive(false);
+    } else {
+      bridgeRef.current?.startScreenStream(selectedMonitor, screenFps);
+      setScreenStreamActive(true);
+    }
+  };
+
+  const handleInspectUi = async () => {
+    if (!bridgeConnected) return;
+    try {
+      const res = await bridgeRef.current!.executeTool('inspect_ui', { scope: 'all', max_elements: 45 });
+      setMetrics((m) => ({ ...m, lastToolMs: res.execution_ms }));
+      if (Array.isArray(res.data.elements)) {
+        setUiaElements(
+          res.data.elements as Array<{ name: string; type: string; source?: string; x: number; y: number }>
+        );
+      }
+    } catch (err) {
+      appendSystemNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleApproveAction = (callId: string) => {
+    const r = approvalResolversRef.current.get(callId);
+    if (r) {
+      approvalResolversRef.current.delete(callId);
+      r(true);
+    }
+  };
+
+  const handleDenyAction = (callId: string) => {
+    const r = approvalResolversRef.current.get(callId);
+    if (r) {
+      approvalResolversRef.current.delete(callId);
+      r(false);
+    }
+  };
+
+  const activeApproval = pendingApprovals[0] ?? null;
+  const alignClass = dockPosition === 'bottom' ? 'flex-col-reverse justify-start' : 'flex-col justify-start';
+
+  return (
+    <div
+      className={`flex h-full w-full items-center gap-2 p-3 ${alignClass} ${
+        isElectron ? '' : 'min-h-screen justify-center bg-[#09090b]'
+      }`}
+    >
+      <PillBar
+        connectionState={connectionState}
+        interactionStatus={interactionStatus}
+        activeToolVerb={activeToolVerb}
+        computerUseActive={computerUseActive}
+        preemptState={preemptState}
+        bridgeConnected={bridgeConnected}
+        hasApiKey={Boolean(apiKey.trim() || credentialId)}
+        micMuted={micMuted}
+        isSpeakingRef={isSpeakingRef}
+        micRmsRef={micRmsRef}
+        speakerRmsRef={speakerRmsRef}
+        ttfaMs={metrics.ttfaMs}
+        lastToolMs={metrics.lastToolMs}
+        screenStreamActive={screenStreamActive}
+        expanded={expanded}
+        emergencyStopped={emergencyStopped}
+        onStartStop={handleStartStop}
+        onToggleMute={handleToggleMute}
+        onToggleVision={handleToggleVision}
+        onToggleExpand={() => setExpanded((e) => !e)}
+        onOpenSetup={() => {
+          setExpanded(true);
+          setActiveTab('setup');
+        }}
+        onCancelComputerUse={() => {
+          bridgeRef.current?.cancelComputerUse();
+          setComputerUseActive(false);
+          activeCuRunRef.current = null;
+          setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+          setActiveToolVerb(null);
+        }}
+        onResumePreempt={() => {
+          bridgeRef.current?.resumePreempt();
+          setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+        }}
+        onRearmEmergencyStop={() => {
+          bridgeRef.current?.rearmEmergencyStop();
+          setEmergencyStopped(false);
+        }}
+        onHidePill={isElectron ? () => void window.pillBridge?.hide() : undefined}
+      />
+
+      {activeApproval && !expanded && (
+        <ApprovalStrip approval={activeApproval} onApprove={handleApproveAction} onDeny={handleDenyAction} />
+      )}
+
+      {expanded && (
+        <div className="flex flex-col items-center gap-2">
+          {activeApproval && (
+            <ApprovalStrip approval={activeApproval} onApprove={handleApproveAction} onDeny={handleDenyAction} />
+          )}
+          <CommandSheet
+            activeTab={activeTab}
+            onTabChange={setActiveTab}
+            connectionState={connectionState}
+            connectionError={connectionError}
+            bridgeConnected={bridgeConnected}
+            metrics={metrics}
+            feed={feed}
+            onClearFeed={() => setFeed([])}
+            textDraft={textDraft}
+            onTextDraftChange={setTextDraft}
+            onTextFocusChange={(focused) => bridgeRef.current?.setPillTextFocused(focused)}
+            textInputFocusNonce={textInputFocusNonce}
+            computerUseActive={computerUseActive}
+            budgetToast={budgetToast}
+            onDismissBudgetToast={() => setBudgetToast(null)}
+            onPauseForBudget={() => {
+              setBudgetToast(null);
+              bridgeRef.current?.cancelComputerUse({ reason: 'budget_pause' });
+              setComputerUseActive(false);
+              appendSystemNotice('Paused task at session budget checkpoint.');
+            }}
+            onSendText={(txt) => {
+              appendTranscriptChunk('user', txt);
+              if (computerUseActive && activeCuRunRef.current) {
+                const { runId, revision } = activeCuRunRef.current;
+                bridgeRef.current?.steerComputerUse(runId, revision, txt);
+                activeCuRunRef.current = { runId, revision: revision + 1 };
+                appendSystemNotice('Sent live steering update to active task.');
+                return;
+              }
+              geminiRef.current?.sendText(txt);
+            }}
+            windows={windows}
+            volumePercent={volumePercent}
+            isMuted={isMuted}
+            onVolumeChange={(pct) => {
+              setVolumePercent(pct);
+              setIsMuted(pct === 0);
+              bridgeRef.current?.setVolume(pct);
+            }}
+            onRefreshWindows={() => bridgeRef.current?.requestWindowsSnapshot()}
+            onFocusWindow={(hwnd) => {
+              void bridgeRef.current?.executeTool('focus_window', { hwnd }).then(() => {
+                bridgeRef.current?.requestWindowsSnapshot();
+              });
+            }}
+            onSnapWindow={(hwnd, action) => {
+              void bridgeRef.current?.executeTool('manage_window', { hwnd, action }).then(() => {
+                bridgeRef.current?.requestWindowsSnapshot();
+              });
+            }}
+            onCloseWindow={(hwnd) => {
+              void bridgeRef.current?.executeTool('close_window', { hwnd }).then(() => {
+                bridgeRef.current?.requestWindowsSnapshot();
+              });
+            }}
+            monitors={monitors}
+            selectedMonitor={selectedMonitor}
+            onSelectMonitor={(idx) => {
+              setSelectedMonitor(idx);
+              geminiRef.current?.updateMonitorContext(idx);
+              if (screenStreamActive) bridgeRef.current?.startScreenStream(idx, screenFpsRef.current);
+            }}
+            screenStreamActive={screenStreamActive}
+            onToggleScreenStream={handleToggleVision}
+            screenFps={screenFps}
+            onScreenFpsChange={(fps) => {
+              setScreenFps(fps);
+              if (screenStreamActive) bridgeRef.current?.startScreenStream(selectedMonitorRef.current, fps);
+            }}
+            proactiveVideo={proactiveVideo}
+            onProactiveVideoChange={setProactiveVideo}
+            onCaptureScreen={() => bridgeRef.current?.captureScreen(selectedMonitor)}
+            onInspectUi={() => void handleInspectUi()}
+            onClearOverlay={() => bridgeRef.current?.clearOverlay()}
+            uiaElements={uiaElements}
+            latestFrameBase64={latestFrameBase64}
+            apiKey={apiKey}
+            onApiKeyChange={setApiKey}
+            rememberKey={rememberKey}
+            onRememberKeyChange={setRememberKey}
+            useEphemeralTokens={useEphemeralTokens}
+            onUseEphemeralTokensChange={setUseEphemeralTokens}
+            keyStatus={keyStatus}
+            keyStatusMessage={keyStatusMessage}
+            onVerifyKey={() => void handleVerifyKey()}
+            model={model}
+            onModelChange={setModel}
+            computerUseModel={computerUseModel}
+            onComputerUseModelChange={setComputerUseModel}
+            cuProvider={cuProvider}
+            onCuProviderChange={setCuProvider}
+            cuSpeedMode={cuSpeedMode}
+            onCuSpeedModeChange={setCuSpeedMode}
+            allowServerStorage={allowServerStorage}
+            onAllowServerStorageChange={setAllowServerStorage}
+            telemetry={telemetry}
+            workflows={workflows}
+            onRunWorkflow={(wf) => {
+              if (wf.tool_shortcut === 'open_agent_tab') {
+                setActiveTab('agent');
+                return;
+              }
+              if (wf.tool_shortcut === 'organize_windows') {
+                void bridgeRef.current?.executeTool('organize_windows', { layout: 'side_by_side' });
+                return;
+              }
+              if (wf.tool_shortcut === 'open_windows_setting') {
+                void bridgeRef.current?.executeTool('open_windows_setting', { page: 'home' });
+                return;
+              }
+              if (wf.tool_shortcut === 'inspect_app_capabilities') {
+                void bridgeRef.current
+                  ?.inspectAppCard(undefined, false)
+                  .then((res) => {
+                    setMemoryStats(res.stats);
+                    refreshMemoryList();
+                    const proc = String(res.report.process_name ?? 'app');
+                    const stack = String(res.report.ui_stack ?? 'unknown');
+                    appendSystemNotice(`Mapped App Card: ${proc} (${stack})`);
+                  })
+                  .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+                return;
+              }
+              if (connectionState === 'live' || connectionState === 'resuming') {
+                appendTranscriptChunk('user', wf.prompt);
+                geminiRef.current?.sendText(wf.prompt);
+              } else {
+                appendSystemNotice(`Start Live session to run "${wf.label}".`);
+              }
+            }}
+            onCreateWorkflow={(input) => {
+              void bridgeRef.current?.createWorkflow(input).then((created) => {
+                setWorkflows((prev) => [...prev, created]);
+              }).catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            onDeleteWorkflow={(id) => {
+              void bridgeRef.current?.deleteWorkflow(id).then(() => {
+                setWorkflows((prev) => prev.filter((w) => w.id !== id));
+              });
+            }}
+            agentBrowserAvailable={agentBrowserAvailable}
+            surfaceState={surfaceState}
+            cursorState={cursorState}
+            agentPreviewBase64={agentPreviewBase64}
+            agentPreviewFrameId={agentPreviewFrameId}
+            agentLastEffect={agentLastEffect}
+            onAgentPause={() => {
+              bridgeRef.current?.pauseRun();
+              cursorStoreRef.current.setPaused(true, false);
+              setSurfaceState(cursorStoreRef.current.getSurface());
+              setCursorState(cursorStoreRef.current.getCursor());
+            }}
+            onAgentResume={() => {
+              bridgeRef.current?.resumeRun();
+              cursorStoreRef.current.setPaused(false, false);
+              setSurfaceState(cursorStoreRef.current.getSurface());
+            }}
+            onAgentTakeOver={() => {
+              bridgeRef.current?.takeOverSurface();
+              cursorStoreRef.current.setPaused(true, true);
+              setSurfaceState(cursorStoreRef.current.getSurface());
+              setCursorState(cursorStoreRef.current.getCursor());
+            }}
+            onAgentReturnControl={() => {
+              bridgeRef.current?.returnSurfaceControl();
+              cursorStoreRef.current.setPaused(false, false);
+              setSurfaceState(cursorStoreRef.current.getSurface());
+            }}
+            onAgentStop={() => {
+              bridgeRef.current?.cancelComputerUse({ reason: 'agent_view_stop' });
+              cursorStoreRef.current.reset();
+              setSurfaceState(null);
+              setCursorState(null);
+            }}
+            emergencyStopped={emergencyStopped}
+            onRearmEmergencyStop={() => {
+              bridgeRef.current?.rearmEmergencyStop();
+              setEmergencyStopped(false);
+            }}
+            voices={voices}
+            selectedVoice={selectedVoice}
+            onSelectVoice={setSelectedVoice}
+            reasoningLevel={reasoningLevel}
+            onReasoningLevelChange={setReasoningLevel}
+            vadSpeed={vadSpeed}
+            onVadSpeedChange={setVadSpeed}
+            triggerMode={triggerMode}
+            onTriggerModeChange={setTriggerMode}
+            safetyMode={safetyMode}
+            onSafetyModeChange={setSafetyMode}
+            enableGoogleSearch={enableGoogleSearch}
+            onEnableGoogleSearchChange={setEnableGoogleSearch}
+            dockPosition={dockPosition}
+            onDockPositionChange={setDockPosition}
+            preferences={preferences}
+            onUpdatePreferences={handleUpdatePreferences}
+            memoryItems={memoryItems}
+            memoryStats={memoryStats}
+            reaTools={reaTools}
+            onRefreshMemory={refreshMemoryList}
+            onDeleteMemoryItem={(id) => {
+              void bridgeRef.current?.deleteMemory(id).then((st) => {
+                if (st) setMemoryStats(st);
+                setMemoryItems((prev) => prev.filter((item) => item.id !== id));
+              });
+            }}
+            onResetMemory={(scope: MemoryResetScope) => {
+              void bridgeRef.current
+                ?.resetMemory(scope)
+                .then((res) => {
+                  setMemoryStats(res.stats);
+                  refreshMemoryList();
+                  appendSystemNotice(`Reset memory (${scope}): removed ${res.deleted_count} item(s).`);
+                })
+                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            onInspectActiveApp={() => {
+              void bridgeRef.current
+                ?.inspectAppCard(undefined, true)
+                .then((res) => {
+                  setMemoryStats(res.stats);
+                  refreshMemoryList();
+                  appendSystemNotice(
+                    `Saved App Card for ${String(res.report.process_name ?? 'active app')} (${String(res.report.ui_stack ?? 'unknown')})`
+                  );
+                })
+                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            onEmergencyStop={handleEmergencyStop}
+            onQuit={() => void window.pillBridge?.quit()}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

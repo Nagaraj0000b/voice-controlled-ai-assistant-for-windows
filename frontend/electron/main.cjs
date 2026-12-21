@@ -1,0 +1,534 @@
+/**
+ * Electron main process for the Gemini Live floating Pill desktop app.
+ *
+ * Architecture:
+ * - Single-origin serving: spawns the local Python FastAPI/Win32 bridge hidden
+ *   on 127.0.0.1:8765 (if not already running) and loads the built Pill UI from
+ *   the same origin for zero CORS overhead and instant cold start.
+ * - Frameless, transparent, always-on-top Pill window morphing cleanly between
+ *   compact Pill (348×68 px with shadow margin) and expanded Command Sheet
+ *   (436×600 px) while preserving edge anchoring (top-center or bottom-center).
+ * - Disables renderer/background throttling so AudioWorklet mic/speaker streams
+ *   never stall when the user works in other fullscreen/maximized apps.
+ * - Native globalShortcut + System Tray + clean child process tree teardown.
+ */
+
+const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, session, nativeImage } = require('electron');
+const { spawn } = require('node:child_process');
+const http = require('node:http');
+const path = require('node:path');
+const fs = require('node:fs');
+const zlib = require('node:zlib');
+
+const net = require('node:net');
+const crypto = require('node:crypto');
+
+// Dedicated userData path & disable flaky Windows GPU shader disk-cache lock
+app.setPath('userData', path.join(app.getPath('appData'), 'gemini-live-pill'));
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+// Prevent Chromium from throttling AudioWorklets when the Pill loses focus
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+const REQUIRED_BRIDGE_VERSION = '1.0.0';
+const LAUNCH_CAPABILITY = crypto.randomBytes(32).toString('base64url');
+let bridgePort = 8765;
+let bridgeUrl = `http://127.0.0.1:${bridgePort}`;
+const DEV_URL = 'http://localhost:5173';
+const IS_DEV = process.env.NODE_ENV === 'development';
+
+const PILL_SIZE = { width: 380, height: 84 };        // includes soft drop-shadow padding
+const ALERT_SIZE = { width: 428, height: 120 };      // compact destructive approval bar
+const EXPANDED_SIZE = { width: 484, height: 648 };   // full 5-tab Command Sheet with clean shadow margin
+
+let mainWindow = null;
+let tray = null;
+let backendProc = null;
+let isExpanded = false;
+let isAlertMode = false;
+let dockPosition = 'top'; // 'top' | 'bottom'
+let userMoved = false;
+let anchorX = null;
+let anchorTopY = null;
+let anchorBottomY = null;
+let quitting = false;
+
+// Ensure only one floating Pill runs at a time
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
+/**
+ * Create a crisp 16×16 dark pill tray icon PNG in memory (no external asset needed).
+ */
+function buildTrayIcon() {
+  const size = 16;
+  const raw = Buffer.alloc((size * 4 + 1) * size);
+  for (let y = 0; y < size; y++) {
+    const rowStart = y * (size * 4 + 1);
+    raw[rowStart] = 0; // PNG filter byte
+    for (let x = 0; x < size; x++) {
+      const px = rowStart + 1 + x * 4;
+      const dx = x - 7.5;
+      const dy = y - 7.5;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= 6.2 && dist >= 4.2) {
+        // White outer ring
+        raw[px] = 244; raw[px + 1] = 244; raw[px + 2] = 245; raw[px + 3] = 255;
+      } else if (dist < 4.2) {
+        // Matte obsidian inner dot
+        raw[px] = 34; raw[px + 1] = 197; raw[px + 2] = 94; raw[px + 3] = 255;
+      } else {
+        raw[px] = 0; raw[px + 1] = 0; raw[px + 2] = 0; raw[px + 3] = 0;
+      }
+    }
+  }
+
+  function crc32(buf) {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      c ^= buf[i];
+      for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  function chunk(type, data) {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, 'ascii');
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([len, typeBuf, data, crcBuf]);
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const png = Buffer.concat([
+    sig,
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+  return nativeImage.createFromBuffer(png);
+}
+
+function httpCheckJson(port, urlPath, method = 'GET') {
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: urlPath,
+        method,
+        timeout: 1000,
+        headers: {
+          'X-Pill-Capability': LAUNCH_CAPABILITY,
+          Origin: `http://127.0.0.1:${port}`,
+        },
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          if (res.statusCode !== 200) return resolve(null);
+          try { resolve(JSON.parse(body)); } catch { resolve({}); }
+        });
+      }
+    );
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.end();
+  });
+}
+
+function isPortFree(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => srv.close(() => resolve(true)));
+    srv.listen(port, '127.0.0.1');
+  });
+}
+
+async function resolvePortAndBridge() {
+  // Reuse an already-running v0.2.0 bridge on 8765 if present
+  const existing = await httpCheckJson(8765, '/api/health');
+  if (existing && existing.version === REQUIRED_BRIDGE_VERSION) {
+    bridgePort = 8765;
+    bridgeUrl = `http://127.0.0.1:${bridgePort}`;
+    return true;
+  }
+  // Pick 8765 if free, otherwise next free loopback port (avoids stale v0.1 collisions!)
+  for (let p = 8765; p <= 8795; p++) {
+    if (await isPortFree(p)) {
+      bridgePort = p;
+      bridgeUrl = `http://127.0.0.1:${bridgePort}`;
+      return false;
+    }
+  }
+  return false;
+}
+
+async function waitForBackend(timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const h = await httpCheckJson(bridgePort, '/api/health');
+    if (h && h.version === REQUIRED_BRIDGE_VERSION) return true;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return false;
+}
+
+function startBackendIfNeeded() {
+  const backendDir = path.resolve(__dirname, '..', '..', 'backend');
+  const pythonExe = path.join(backendDir, '.venv', 'Scripts', 'python.exe');
+  if (!fs.existsSync(pythonExe)) {
+    console.error('[Pill] Backend venv python not found:', pythonExe);
+    return;
+  }
+
+  backendProc = spawn(
+    pythonExe,
+    ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(bridgePort), '--log-level', 'warning'],
+    {
+      cwd: backendDir,
+      windowsHide: true,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        PILL_BRIDGE_CAPABILITY: LAUNCH_CAPABILITY,
+        PILL_BRIDGE_PORT: String(bridgePort),
+        PILL_DESKTOP_MODE: '1',
+      },
+    }
+  );
+  backendProc.on('exit', () => {
+    backendProc = null;
+  });
+}
+
+function stopBackend() {
+  if (!backendProc || backendProc.killed) return;
+  const pid = backendProc.pid;
+  backendProc = null;
+  if (pid && process.platform === 'win32') {
+    spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+  } else if (pid) {
+    try { process.kill(pid, 'SIGTERM'); } catch {}
+  }
+}
+
+function computeTargetBounds() {
+  const display = screen.getPrimaryDisplay();
+  const wa = display.workArea;
+  const size = isExpanded ? EXPANDED_SIZE : isAlertMode ? ALERT_SIZE : PILL_SIZE;
+
+  let centerX = userMoved && anchorX !== null ? anchorX : Math.round(wa.x + wa.width / 2);
+  let x = Math.round(centerX - size.width / 2);
+  x = Math.max(wa.x + 8, Math.min(wa.x + wa.width - size.width - 8, x));
+
+  let y;
+  if (dockPosition === 'bottom') {
+    const bottomEdge = userMoved && anchorBottomY !== null ? anchorBottomY : wa.y + wa.height - 14;
+    y = Math.round(bottomEdge - size.height);
+  } else {
+    const topEdge = userMoved && anchorTopY !== null ? anchorTopY : wa.y + 10;
+    y = Math.round(topEdge);
+  }
+  y = Math.max(wa.y, Math.min(wa.y + wa.height - size.height, y));
+
+  return { x, y, width: size.width, height: size.height };
+}
+
+function applyWindowSize() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const bounds = computeTargetBounds();
+  mainWindow.setBounds(bounds, false);
+}
+
+function resetPillPosition() {
+  userMoved = false;
+  anchorX = null;
+  anchorTopY = null;
+  anchorBottomY = null;
+  applyWindowSize();
+  if (mainWindow) mainWindow.show();
+}
+
+function sendToRenderer(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function createWindow() {
+  const bounds = computeTargetBounds();
+
+  mainWindow = new BrowserWindow({
+    ...bounds,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    skipTaskbar: false,
+    hasShadow: false,
+    show: false,
+    title: 'Gemini Live',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+      spellcheck: false,
+    },
+  });
+
+  // Stay cleanly above maximized Chrome/VS Code/apps on Windows 11
+  mainWindow.setAlwaysOnTop(true, 'screen-saver');
+
+  // Exclude the floating Pill from screen capture & Computer Use screenshots (WDA_EXCLUDEFROMCAPTURE)
+  // unless PILL_ALLOW_CAPTURE=1 is explicitly set for local UI screenshot verification.
+  if (process.env.PILL_ALLOW_CAPTURE !== '1') {
+    try {
+      mainWindow.setContentProtection(true);
+    } catch {}
+  }
+
+  // In-Pill Ctrl+D shortcut: cleanly toggles Voice <-> Typing mode without hijacking global browser/IDE Ctrl+D
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (
+      input.type === 'keyDown' &&
+      input.control &&
+      !input.shift &&
+      !input.alt &&
+      !input.meta &&
+      String(input.key || '').toLowerCase() === 'd'
+    ) {
+      event.preventDefault();
+      sendToRenderer('pill:hotkey', 'toggle_voice_text');
+    }
+  });
+
+  // Exact-origin audio-only permission grant (clipboard handled on demand, no prefix matching!)
+  const allowedOrigin = new URL(IS_DEV ? DEV_URL : bridgeUrl).origin;
+  session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+    try {
+      const reqOrigin = new URL(details.requestingUrl || wc.getURL() || '').origin;
+      const isAudioOnly =
+        permission === 'media' &&
+        (!Array.isArray(details.mediaTypes) || details.mediaTypes.every((t) => t === 'audio'));
+      if (reqOrigin === allowedOrigin && (isAudioOnly || permission === 'clipboard-sanitized-write')) {
+        return callback(true);
+      }
+    } catch {}
+    return callback(false);
+  });
+
+  // Inject launch capability header strictly for exact local bridge origin (never in URLs!)
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: [`http://127.0.0.1:${bridgePort}/*`, `ws://127.0.0.1:${bridgePort}/*`] },
+    (details, callback) => {
+      details.requestHeaders['X-Pill-Capability'] = LAUNCH_CAPABILITY;
+      callback({ requestHeaders: details.requestHeaders });
+    }
+  );
+
+  // Enforce restrictive CSP and disable external navigation/popups
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, navUrl) => {
+    try {
+      if (new URL(navUrl).origin !== allowedOrigin) event.preventDefault();
+    } catch {
+      event.preventDefault();
+    }
+  });
+
+  // Remember user-dragged position for anchored expansion/collapse
+  let moveTimer = null;
+  mainWindow.on('move', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (moveTimer) clearTimeout(moveTimer);
+    moveTimer = setTimeout(() => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      const b = mainWindow.getBounds();
+      userMoved = true;
+      anchorX = Math.round(b.x + b.width / 2);
+      anchorTopY = b.y;
+      anchorBottomY = b.y + b.height;
+    }, 120);
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow.show();
+  });
+
+  mainWindow.on('close', (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      mainWindow.hide();
+    }
+  });
+
+  const targetUrl = IS_DEV ? DEV_URL : bridgeUrl;
+  mainWindow.loadURL(targetUrl);
+}
+
+function createTray() {
+  tray = new Tray(buildTrayIcon());
+  tray.setToolTip('Gemini Live — Windows Control Pill');
+  const menu = Menu.buildFromTemplate([
+    { label: 'Show / Hide Pill  (Ctrl+Shift+L)', click: () => toggleVisibility() },
+    { label: 'Toggle Expand', click: () => { isExpanded = !isExpanded; applyWindowSize(); sendToRenderer('pill:state', { expanded: isExpanded }); } },
+    { label: 'Reset Position', click: () => resetPillPosition() },
+    { type: 'separator' },
+    { label: 'Emergency Stop  (Ctrl+Alt+Bksp)', click: () => triggerEmergencyStop() },
+    { type: 'separator' },
+    { label: 'Quit', click: () => { quitting = true; app.quit(); } },
+  ]);
+  tray.setContextMenu(menu);
+  tray.on('click', () => toggleVisibility());
+}
+
+function toggleVisibility() {
+  if (!mainWindow) return;
+  if (mainWindow.isVisible()) {
+    mainWindow.hide();
+  } else {
+    mainWindow.show();
+    mainWindow.focus();
+  }
+}
+
+function triggerEmergencyStop() {
+  void httpCheckJson(bridgePort, '/api/emergency-stop', 'POST');
+  sendToRenderer('pill:hotkey', 'emergency_stop');
+}
+
+function registerGlobalHotkeys() {
+  // Exclusive hotkey ownership: Electron owns Mic + Panel; Python bridge exclusively owns Emergency Stop!
+  const micOk = globalShortcut.register('CommandOrControl+Shift+Space', () => {
+    sendToRenderer('pill:hotkey', 'toggle_mic');
+  });
+  const panelOk = globalShortcut.register('CommandOrControl+Shift+L', () => {
+    if (!mainWindow) return;
+    if (!mainWindow.isVisible()) {
+      mainWindow.show();
+      mainWindow.focus();
+      return;
+    }
+    isExpanded = !isExpanded;
+    applyWindowSize();
+    sendToRenderer('pill:state', { expanded: isExpanded });
+    if (isExpanded) mainWindow.focus();
+  });
+  if (!micOk || !panelOk) {
+    console.warn('[Pill] Global hotkey registration partial:', { micOk, panelOk });
+  }
+}
+
+function isTrustedIpcSender(event) {
+  try {
+    const allowedOrigin = new URL(IS_DEV ? DEV_URL : bridgeUrl).origin;
+    const senderUrl = event.senderFrame?.url || event.sender?.getURL() || '';
+    return new URL(senderUrl).origin === allowedOrigin;
+  } catch {
+    return false;
+  }
+}
+
+function registerIpc() {
+  ipcMain.handle('pill:set-expanded', (event, expanded) => {
+    if (!isTrustedIpcSender(event)) return { expanded: isExpanded };
+    isExpanded = Boolean(expanded);
+    applyWindowSize();
+    return { expanded: isExpanded };
+  });
+
+  ipcMain.handle('pill:set-alert-mode', (event, alert) => {
+    if (!isTrustedIpcSender(event)) return { alert: isAlertMode };
+    isAlertMode = Boolean(alert);
+    if (!isExpanded) applyWindowSize();
+    return { alert: isAlertMode };
+  });
+
+  ipcMain.handle('pill:set-dock', (event, pos) => {
+    if (!isTrustedIpcSender(event)) return { dock: dockPosition };
+    dockPosition = pos === 'bottom' ? 'bottom' : 'top';
+    userMoved = false;
+    anchorX = null;
+    anchorTopY = null;
+    anchorBottomY = null;
+    applyWindowSize();
+    return { dock: dockPosition };
+  });
+
+  ipcMain.handle('pill:move-by', (event, dx, dy) => {
+    if (!isTrustedIpcSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    const b = mainWindow.getBounds();
+    const nx = Math.round(b.x + Number(dx || 0));
+    const ny = Math.round(b.y + Number(dy || 0));
+    mainWindow.setPosition(nx, ny, false);
+    userMoved = true;
+    anchorX = Math.round(nx + b.width / 2);
+    anchorTopY = ny;
+    anchorBottomY = ny + b.height;
+  });
+
+  ipcMain.handle('pill:hide', (event) => {
+    if (!isTrustedIpcSender(event)) return;
+    mainWindow?.hide();
+  });
+
+  ipcMain.handle('pill:quit', (event) => {
+    if (!isTrustedIpcSender(event)) return;
+    quitting = true;
+    app.quit();
+  });
+
+  ipcMain.handle('pill:reset-position', (event) => {
+    if (!isTrustedIpcSender(event)) return;
+    resetPillPosition();
+  });
+}
+
+app.whenReady().then(async () => {
+  const alreadyUp = await resolvePortAndBridge();
+  if (!alreadyUp) {
+    startBackendIfNeeded();
+    await waitForBackend(15000);
+  }
+  registerIpc();
+  createWindow();
+  createTray();
+  registerGlobalHotkeys();
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+  stopBackend();
+});
+
+app.on('window-all-closed', () => {
+  if (quitting) {
+    stopBackend();
+    app.quit();
+  }
+});

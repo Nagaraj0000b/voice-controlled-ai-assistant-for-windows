@@ -1,0 +1,21 @@
+{
+  "name": "elephant_12_stroke_reference",
+  "frame_id": "bench_frame_1",
+  "canvas_id": "bench_canvas_1",
+  "speed_px_s": 800,
+  "dry_run": false,
+  "strokes": [
+    { "id": "body_back", "start": {"x": 3600, "y": 4200}, "segments": [{"kind": "C", "c1": {"x": 4800, "y": 2400}, "c2": {"x": 7200, "y": 2600}, "end": {"x": 7600, "y": 4800}}] },
+    { "id": "body_belly", "start": {"x": 4200, "y": 6200}, "segments": [{"kind": "C", "c1": {"x": 5000, "y": 6500}, "c2": {"x": 6200, "y": 6500}, "end": {"x": 6800, "y": 6200}}] },
+    { "id": "head_dome", "start": {"x": 3600, "y": 4200}, "segments": [{"kind": "C", "c1": {"x": 3100, "y": 3000}, "c2": {"x": 2000, "y": 3400}, "end": {"x": 2000, "y": 4700}}] },
+    { "id": "trunk_outer", "start": {"x": 2000, "y": 4700}, "segments": [{"kind": "C", "c1": {"x": 1500, "y": 5600}, "c2": {"x": 1400, "y": 7200}, "end": {"x": 2100, "y": 7700}}] },
+    { "id": "trunk_inner", "start": {"x": 2100, "y": 7700}, "segments": [{"kind": "C", "c1": {"x": 2500, "y": 7200}, "c2": {"x": 2400, "y": 6000}, "end": {"x": 2800, "y": 5500}}] },
+    { "id": "ear_flap", "start": {"x": 3400, "y": 4100}, "segments": [{"kind": "C", "c1": {"x": 4200, "y": 3900}, "c2": {"x": 4300, "y": 5600}, "end": {"x": 3400, "y": 5700}}] },
+    { "id": "tusk", "start": {"x": 2500, "y": 5400}, "segments": [{"kind": "C", "c1": {"x": 2100, "y": 5900}, "c2": {"x": 1900, "y": 6100}, "end": {"x": 1650, "y": 5850}}] },
+    { "id": "eye", "start": {"x": 2650, "y": 4300}, "segments": [{"kind": "L", "end": {"x": 2750, "y": 4300}}, {"kind": "L", "end": {"x": 2750, "y": 4400}}, {"kind": "L", "end": {"x": 2650, "y": 4400}}, {"kind": "L", "end": {"x": 2650, "y": 4300}}] },
+    { "id": "leg_front_l", "start": {"x": 3600, "y": 5900}, "segments": [{"kind": "L", "end": {"x": 3600, "y": 8200}}, {"kind": "L", "end": {"x": 4200, "y": 8200}}, {"kind": "L", "end": {"x": 4200, "y": 6200}}] },
+    { "id": "leg_front_r", "start": {"x": 4400, "y": 6250}, "segments": [{"kind": "L", "end": {"x": 4400, "y": 8100}}, {"kind": "L", "end": {"x": 4950, "y": 8100}}, {"kind": "L", "end": {"x": 4950, "y": 6350}}] },
+    { "id": "leg_back_l", "start": {"x": 6800, "y": 6200}, "segments": [{"kind": "L", "end": {"x": 6800, "y": 8200}}, {"kind": "L", "end": {"x": 7450, "y": 8200}}, {"kind": "L", "end": {"x": 7600, "y": 4800}}] },
+    { "id": "tail", "start": {"x": 7600, "y": 4800}, "segments": [{"kind": "C", "c1": {"x": 8150, "y": 5000}, "c2": {"x": 8300, "y": 5800}, "end": {"x": 8100, "y": 6400}}] }
+  ]
+}

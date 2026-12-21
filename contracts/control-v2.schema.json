@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localhost/contracts/control-v2.schema.json",
+  "title": "Gemini Live Windows Control Protocol v2",
+  "type": "object",
+  "oneOf": [
+    {
+      "title": "execute_tool",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "request_id", "tool_name", "args"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "execute_tool" },
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "live_call_id": { "type": ["string", "null"], "maxLength": 128 },
+        "tool_name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "credential_id": { "type": ["string", "null"], "maxLength": 128 },
+        "args": { "type": "object" }
+      }
+    },
+    {
+      "title": "computer_use_accepted",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "request_id", "run_id", "task_id", "seq", "revision", "deadline_ms"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "computer_use_accepted" },
+        "request_id": { "type": "string" },
+        "run_id": { "type": "string" },
+        "task_id": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "deadline_ms": { "type": "integer", "minimum": 1000 }
+      }
+    },
+    {
+      "title": "computer_use_progress",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "request_id", "run_id", "seq", "revision", "phase", "turn", "action_index", "max_steps", "elapsed_ms", "detail"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "computer_use_progress" },
+        "request_id": { "type": "string" },
+        "run_id": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "phase": { "type": "string" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "action_index": { "type": "integer", "minimum": 0 },
+        "max_steps": { "type": "integer", "minimum": 1 },
+        "action": { "type": ["string", "null"] },
+        "effect": { "enum": ["none", "issued", "verified", "unknown"] },
+        "elapsed_ms": { "type": "number", "minimum": 0 },
+        "detail": { "type": "string" }
+      }
+    },
+    {
+      "title": "computer_use_confirm",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "request_id", "run_id", "seq", "revision", "confirm_id", "action_id", "action", "target", "effect_preview", "expires_in_ms"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "computer_use_confirm" },
+        "request_id": { "type": "string" },
+        "run_id": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "confirm_id": { "type": "string" },
+        "action_id": { "type": "string" },
+        "action": { "type": "string" },
+        "target": { "type": "string" },
+        "effect_preview": { "type": "string" },
+        "expires_in_ms": { "type": "integer", "minimum": 1000 }
+      }
+    },
+    {
+      "title": "computer_use_confirm_reply",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "run_id", "revision", "confirm_id", "approved"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "computer_use_confirm_reply" },
+        "run_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "confirm_id": { "type": "string" },
+        "approved": { "type": "boolean" }
+      }
+    },
+    {
+      "title": "cancel_computer_use",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "reason"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "cancel_computer_use" },
+        "request_id": { "type": ["string", "null"] },
+        "run_id": { "type": ["string", "null"] },
+        "revision": { "type": ["integer", "null"] },
+        "reason": { "type": "string" }
+      }
+    },
+    {
+      "title": "steer_computer_use",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "run_id", "revision", "instruction"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "steer_computer_use" },
+        "run_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "instruction": { "type": "string", "minLength": 1, "maxLength": 1200 }
+      }
+    },
+    {
+      "title": "get_run",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "get_run" },
+        "request_id": { "type": ["string", "null"] },
+        "run_id": { "type": ["string", "null"] },
+        "after_seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "title": "run_heartbeat",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "run_id", "revision", "seq", "elapsed_ms"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "run_heartbeat" },
+        "run_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "seq": { "type": "integer", "minimum": 1 },
+        "elapsed_ms": { "type": "number", "minimum": 0 }
+      }
+    },
+    {
+      "title": "tool_result",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "request_id", "tool_name", "ok", "execution_ms", "data"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "tool_result" },
+        "request_id": { "type": "string" },
+        "run_id": { "type": ["string", "null"] },
+        "seq": { "type": "integer", "minimum": 0 },
+        "revision": { "type": "integer", "minimum": 0 },
+        "tool_name": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "execution_ms": { "type": "number", "minimum": 0 },
+        "error": { "type": ["string", "null"] },
+        "data": { "type": "object" }
+      }
+    }
+  ]
+}

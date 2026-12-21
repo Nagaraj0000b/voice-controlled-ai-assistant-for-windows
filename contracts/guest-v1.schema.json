@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gemini-live-windows.local/contracts/guest-v1.schema.json",
+  "title": "Gemini Live Windows Pill — Optional Agent PC Guest Worker Protocol (guest_v1)",
+  "type": "object",
+  "required": ["v", "type", "worker_id", "session_id", "seq", "hmac"],
+  "properties": {
+    "v": { "const": 1 },
+    "type": {
+      "enum": [
+        "hello",
+        "capabilities",
+        "observe",
+        "prepare",
+        "execute",
+        "receipt",
+        "verify",
+        "revoke",
+        "stopped",
+        "heartbeat"
+      ]
+    },
+    "worker_id": { "type": "string", "minLength": 4, "maxLength": 64 },
+    "session_id": { "type": "string", "minLength": 4, "maxLength": 64 },
+    "run_id": { "type": ["string", "null"] },
+    "revision": { "type": "integer", "minimum": 1 },
+    "seq": { "type": "integer", "minimum": 1 },
+    "action_id": { "type": ["string", "null"] },
+    "lease_ttl_ms": { "type": "integer", "minimum": 250, "maximum": 2000 },
+    "hmac": { "type": "string", "minLength": 32 }
+  }
+}

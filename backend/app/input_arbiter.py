@@ -1,0 +1,437 @@
+"""Skydive-grade Windows hardware input preemption & double-Esc kill switch (v1.0.0).
+
+Architecture:
+- Installs low-level Win32 hooks (`WH_MOUSE_LL` + `WH_KEYBOARD_LL`) on a dedicated
+  background message-pump thread (zero Administrator privileges required).
+- Strictly filters out agent-synthesized `SendInput` events via `LLMHF_INJECTED` (`0x01`) /
+  `LLMHF_LOWER_IL_INJECTED` (`0x02`) and `LLKHF_INJECTED` (`0x10`) /
+  `LLKHF_LOWER_IL_INJECTED` (`0x02`) so the agent never preempts itself!
+- Human-Input Priority:
+  - Any physical mouse move exceeding `mouse_jitter_px` (`12 px`) or physical mouse click
+    while an agent run is active immediately transitions to `preempted` (`physical_mouse`)
+    and starts a configurable idle cooldown (`2000 ms`, extended while the user keeps moving).
+  - Any physical non-Esc keystroke during an active run transitions to `preempted`
+    (`physical_keyboard`, requiring explicit Resume so the agent never steals typing!).
+- Double-`Esc` (`<= 1000 ms`) Global Kill Switch:
+  - Two physical `VK_ESCAPE` key-downs within `1000 ms` fire `on_double_esc()` to stop the
+    active task immediately without closing the Pill or killing voice!
+  - Honors Skydive's text-field draft caveat: single `Esc` while the Pill text box is
+    focused does NOT abort; double-`Esc` while an agent run is active ALWAYS stops!
+- Pure-Python state machine methods (`process_mouse_event`, `process_key_event`) are fully
+  unit-testable offline without installing live OS hooks.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import math
+import os
+import threading
+import time
+from typing import Callable, Literal
+
+PreemptTrigger = Literal["physical_mouse", "physical_keyboard"]
+
+WH_KEYBOARD_LL = 13
+WH_MOUSE_LL = 14
+HC_ACTION = 0
+
+WM_QUIT = 0x0012
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_RBUTTONDOWN = 0x0204
+WM_MBUTTONDOWN = 0x0207
+WM_MOUSEWHEEL = 0x020A
+
+VK_ESCAPE = 0x1B
+
+# Win32 low-level hook injection flags
+LLMHF_INJECTED = 0x00000001
+LLMHF_LOWER_IL_INJECTED = 0x00000002
+LLKHF_INJECTED = 0x00000010
+LLKHF_LOWER_IL_INJECTED = 0x00000002
+
+
+class _MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("pt", wintypes.POINT),
+        ("mouseData", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = ctypes.c_void_p
+user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = ctypes.c_ssize_t
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = wintypes.BOOL
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+
+@dataclass
+class PreemptionState:
+    """Snapshot of the current physical-user preemption state."""
+
+    preempted: bool = False
+    trigger: PreemptTrigger | None = None
+    requires_explicit_resume: bool = False
+    cooldown_remaining_ms: int = 0
+    agent_active: bool = False
+    hooks_installed: bool = False
+
+
+class InputArbiter:
+    """Real-time hardware input arbiter enforcing human-input priority & double-Esc stop."""
+
+    def __init__(
+        self,
+        *,
+        on_preempt: Callable[[PreemptTrigger], None] | None = None,
+        on_resume: Callable[[str], None] | None = None,
+        on_double_esc: Callable[[], None] | None = None,
+        mouse_jitter_px: int = 12,
+        mouse_cooldown_ms: int = 2000,
+        double_esc_window_ms: int = 1000,
+        auto_resume_mouse: bool = True,
+    ) -> None:
+        self._on_preempt = on_preempt
+        self._on_resume = on_resume
+        self._on_double_esc = on_double_esc
+        self._mouse_jitter_px = max(2, int(mouse_jitter_px))
+        self._mouse_cooldown_s = max(0.3, mouse_cooldown_ms / 1000.0)
+        self._double_esc_window_s = max(0.25, double_esc_window_ms / 1000.0)
+        self._auto_resume_mouse = auto_resume_mouse
+
+        self._lock = threading.Lock()
+        self._resume_event = threading.Event()
+        self._resume_event.set()  # Not preempted initially
+
+        self._agent_active = False
+        self._pill_text_focused = False
+        self._preempted = False
+        self._trigger: PreemptTrigger | None = None
+        self._requires_explicit_resume = False
+        self._last_physical_input_mono = 0.0
+        self._anchor_mouse: tuple[int, int] | None = None
+        self._last_esc_mono = 0.0
+
+        self._thread: threading.Thread | None = None
+        self._thread_id: int | None = None
+        self._ready = threading.Event()
+        self._hooks_installed = False
+        # Keep ctypes callback references alive for the thread's lifetime
+        self._mouse_proc_ref: Any = None
+        self._kbd_proc_ref: Any = None
+
+    # ------------------------------------------------------------------
+    # State Control API
+    # ------------------------------------------------------------------
+
+    def set_agent_active(self, active: bool) -> None:
+        """Enable or disable preemption tracking for an active desktop mutation run."""
+        with self._lock:
+            self._agent_active = bool(active)
+            self._anchor_mouse = None
+            if not active:
+                self._preempted = False
+                self._trigger = None
+                self._requires_explicit_resume = False
+                self._resume_event.set()
+
+    def set_pill_text_focused(self, focused: bool) -> None:
+        """Track whether the user is actively typing in the Pill draft text box."""
+        with self._lock:
+            self._pill_text_focused = bool(focused)
+
+    def resume(self, reason: str = "user_clicked_resume") -> bool:
+        """Explicitly clear preemption so the paused agent can continue."""
+        cb = None
+        with self._lock:
+            was = self._preempted
+            self._preempted = False
+            self._trigger = None
+            self._requires_explicit_resume = False
+            self._anchor_mouse = None
+            self._resume_event.set()
+            if was:
+                cb = self._on_resume
+        if cb:
+            try:
+                cb(reason)
+            except Exception:
+                pass
+        return was
+
+    def get_state(self, now_mono: float | None = None) -> PreemptionState:
+        """Return a thread-safe snapshot of current preemption state."""
+        now = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            rem_ms = 0
+            if self._preempted and not self._requires_explicit_resume and self._auto_resume_mouse:
+                rem = max(0.0, (self._last_physical_input_mono + self._mouse_cooldown_s) - now)
+                rem_ms = int(round(rem * 1000.0))
+            return PreemptionState(
+                preempted=self._preempted,
+                trigger=self._trigger,
+                requires_explicit_resume=self._requires_explicit_resume,
+                cooldown_remaining_ms=rem_ms,
+                agent_active=self._agent_active,
+                hooks_installed=self._hooks_installed,
+            )
+
+    @property
+    def is_preempted(self) -> bool:
+        """Return True if the human user currently owns physical input."""
+        with self._lock:
+            if not self._preempted:
+                return False
+            if self._auto_resume_mouse and not self._requires_explicit_resume:
+                if time.monotonic() >= self._last_physical_input_mono + self._mouse_cooldown_s:
+                    self._preempted = False
+                    self._trigger = None
+                    self._anchor_mouse = None
+                    self._resume_event.set()
+                    return False
+            return True
+
+    def wait_if_preempted(
+        self,
+        cancel_event: threading.Event | None = None,
+        *,
+        max_wait_s: float = 30.0,
+    ) -> Literal["ready", "cancelled", "timed_out"]:
+        """Cooperatively pause the agent until mouse cooldown elapses, user clicks Resume, or run cancels."""
+        deadline = time.monotonic() + max(0.1, max_wait_s)
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled"
+            if not self.is_preempted:
+                return "ready"
+            if time.monotonic() >= deadline:
+                return "timed_out"
+            self._resume_event.wait(timeout=0.05)
+
+    # ------------------------------------------------------------------
+    # Pure-Python Deterministic Hook Event Logic (100% Unit-Testable)
+    # ------------------------------------------------------------------
+
+    def process_mouse_event(
+        self,
+        *,
+        msg: int,
+        x: int,
+        y: int,
+        flags: int,
+        now_mono: float | None = None,
+    ) -> str | None:
+        """Process one low-level mouse event; ignores injected events and applies jitter filtering."""
+        if flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED):
+            return None  # Agent's own SendInput — never self-preempt!
+
+        now = time.monotonic() if now_mono is None else now_mono
+        fire_preempt = False
+
+        with self._lock:
+            if not self._agent_active:
+                self._anchor_mouse = None
+                return None
+
+            is_click = msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL)
+            if is_click:
+                self._last_physical_input_mono = now
+                if not self._preempted:
+                    self._preempted = True
+                    self._trigger = "physical_mouse"
+                    self._requires_explicit_resume = False
+                    self._resume_event.clear()
+                    fire_preempt = True
+            elif msg == WM_MOUSEMOVE:
+                if self._anchor_mouse is None:
+                    self._anchor_mouse = (x, y)
+                    return None
+                dist = math.hypot(x - self._anchor_mouse[0], y - self._anchor_mouse[1])
+                if dist < self._mouse_jitter_px:
+                    return None
+                self._anchor_mouse = (x, y)
+                self._last_physical_input_mono = now
+                if not self._preempted:
+                    self._preempted = True
+                    self._trigger = "physical_mouse"
+                    self._requires_explicit_resume = False
+                    self._resume_event.clear()
+                    fire_preempt = True
+
+        if fire_preempt:
+            if self._on_preempt:
+                try:
+                    self._on_preempt("physical_mouse")
+                except Exception:
+                    pass
+            return "preempted:physical_mouse"
+        return None
+
+    def process_key_event(
+        self,
+        *,
+        msg: int,
+        vk_code: int,
+        flags: int,
+        now_mono: float | None = None,
+    ) -> str | None:
+        """Process one low-level keyboard event for double-Esc kill switch & human typing preemption."""
+        if msg not in (WM_KEYDOWN, WM_SYSKEYDOWN):
+            return None
+        if flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED):
+            return None  # Agent's own SendInput — never self-trigger!
+
+        now = time.monotonic() if now_mono is None else now_mono
+
+        # 1. Double-Esc within 1000 ms -> Instant Stop!
+        if vk_code == VK_ESCAPE:
+            fire_kill = False
+            with self._lock:
+                # Honor Skydive's draft caveat when idle inside Pill text box
+                if not self._agent_active and self._pill_text_focused:
+                    self._last_esc_mono = 0.0
+                    return None
+                if self._last_esc_mono > 0.0 and (now - self._last_esc_mono) <= self._double_esc_window_s:
+                    self._last_esc_mono = 0.0
+                    fire_kill = True
+                else:
+                    self._last_esc_mono = now
+            if fire_kill:
+                if self._on_double_esc:
+                    try:
+                        self._on_double_esc()
+                    except Exception:
+                        pass
+                return "double_esc_stop"
+            return None
+
+        # 2. Physical non-Esc keystroke during active agent run -> yield keyboard immediately!
+        fire_preempt = False
+        with self._lock:
+            self._last_esc_mono = 0.0
+            if not self._agent_active:
+                return None
+            # If user is typing follow-up steering in the Pill text box, don't trap them in a preemption modal
+            if self._pill_text_focused:
+                return None
+            self._last_physical_input_mono = now
+            if not self._preempted or self._trigger != "physical_keyboard":
+                self._preempted = True
+                self._trigger = "physical_keyboard"
+                self._requires_explicit_resume = True
+                self._resume_event.clear()
+                fire_preempt = True
+
+        if fire_preempt:
+            if self._on_preempt:
+                try:
+                    self._on_preempt("physical_keyboard")
+                except Exception:
+                    pass
+            return "preempted:physical_keyboard"
+        return None
+
+    # ------------------------------------------------------------------
+    # Win32 Low-Level Hook Thread Lifecycle
+    # ------------------------------------------------------------------
+
+    def start(self) -> bool:
+        """Start the Win32 `WH_MOUSE_LL` + `WH_KEYBOARD_LL` hook thread (skipped in pytest unless forced)."""
+        if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("PILL_FORCE_HOOKS") != "1":
+            return False
+        if self._thread and self._thread.is_alive():
+            return self._hooks_installed
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run_hook_loop, name="win32-input-arbiter", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=1.0)
+        return self._hooks_installed
+
+    def stop(self) -> None:
+        """Unregister hooks and exit the background Win32 message-pump thread cleanly."""
+        if self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+        self._thread_id = None
+        self._hooks_installed = False
+
+    def _run_hook_loop(self) -> None:
+        self._thread_id = int(kernel32.GetCurrentThreadId())
+
+        def _mouse_cb(code: int, wparam: int, lparam: int) -> int:
+            if code == HC_ACTION and lparam:
+                try:
+                    info = ctypes.cast(lparam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                    self.process_mouse_event(
+                        msg=int(wparam),
+                        x=int(info.pt.x),
+                        y=int(info.pt.y),
+                        flags=int(info.flags),
+                    )
+                except Exception:
+                    pass
+            return int(user32.CallNextHookEx(None, code, wparam, lparam))
+
+        def _kbd_cb(code: int, wparam: int, lparam: int) -> int:
+            if code == HC_ACTION and lparam:
+                try:
+                    info = ctypes.cast(lparam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                    self.process_key_event(
+                        msg=int(wparam),
+                        vk_code=int(info.vkCode),
+                        flags=int(info.flags),
+                    )
+                except Exception:
+                    pass
+            return int(user32.CallNextHookEx(None, code, wparam, lparam))
+
+        self._mouse_proc_ref = HOOKPROC(_mouse_cb)
+        self._kbd_proc_ref = HOOKPROC(_kbd_cb)
+
+        h_mouse = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_proc_ref, None, 0)
+        h_kbd = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_proc_ref, None, 0)
+        self._hooks_installed = bool(h_mouse and h_kbd)
+        self._ready.set()
+
+        msg = wintypes.MSG()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+        finally:
+            if h_mouse:
+                user32.UnhookWindowsHookEx(h_mouse)
+            if h_kbd:
+                user32.UnhookWindowsHookEx(h_kbd)
+            self._hooks_installed = False

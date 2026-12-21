@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gemini-live-windows.local/contracts/surface-events.schema.json",
+  "title": "Gemini Live Windows Pill — Surface & Virtual Cursor Event Contract (surface_v1)",
+  "type": "object",
+  "oneOf": [
+    {
+      "title": "surface_bound",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "run_id", "revision", "seq", "surface_id", "kind", "isolation", "epoch", "input_space", "width", "height"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "surface_bound" },
+        "run_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "seq": { "type": "integer", "minimum": 1 },
+        "surface_id": { "type": "string" },
+        "kind": { "enum": ["browser", "host_background", "host_assisted", "guest"] },
+        "isolation": { "enum": ["independent", "background", "assisted"] },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "input_space": { "enum": ["css", "physical_px"] },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 }
+      }
+    },
+    {
+      "title": "cursor_update",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "run_id", "revision", "surface_id", "epoch", "frame_id", "cursor_seq", "action_id", "space", "x", "y", "phase", "buttons"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "cursor_update" },
+        "run_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "surface_id": { "type": "string" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "frame_id": { "type": "string" },
+        "cursor_seq": { "type": "integer", "minimum": 1 },
+        "action_id": { "type": ["string", "null"] },
+        "space": { "enum": ["css", "physical_px"] },
+        "x": { "type": "integer" },
+        "y": { "type": "integer" },
+        "phase": { "enum": ["idle", "targeting", "moving", "pressed", "dragging", "released", "paused", "hidden"] },
+        "buttons": { "type": "array", "items": { "enum": ["left", "right", "middle"] } },
+        "semantic_label": { "type": "string" }
+      }
+    },
+    {
+      "title": "effect_observed",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "run_id", "revision", "seq", "surface_id", "epoch", "action_id", "frame_id", "predicate", "result", "evidence_id"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "const": "effect_observed" },
+        "run_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "seq": { "type": "integer", "minimum": 1 },
+        "surface_id": { "type": "string" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "action_id": { "type": "string" },
+        "frame_id": { "type": "string" },
+        "predicate": { "type": "string" },
+        "result": { "enum": ["verified", "contradicted", "unknown", "already_satisfied"] },
+        "evidence_id": { "type": "string" }
+      }
+    },
+    {
+      "title": "surface_control_command",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "run_id", "revision"],
+      "properties": {
+        "v": { "const": 2 },
+        "type": { "enum": ["pause_run", "resume_run", "take_over", "return_control"] },
+        "run_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 1 }
+      }
+    }
+  ]
+}

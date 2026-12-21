@@ -1,0 +1,481 @@
+"""Native Windows UI Automation inspector: active window, taskbar, desktop & hover cursor.
+
+Supports:
+- `scope="active_window"`: interactive controls in the active (or named) app window.
+- `scope="taskbar"`: Start button, Search, pinned/running taskbar apps, system tray, clock (`Shell_TrayWnd` + secondary taskbars).
+- `scope="desktop"`: Desktop icons (`Progman` / `WorkerW`).
+- `scope="all"`: Active window + Taskbar combined.
+- `element_from_point(px, py)`: <3 ms discovery of the EXACT element under the user's cursor!
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import threading
+import time
+from typing import Any
+
+from .desktop_session import attach_thread_to_input_desktop
+from .schemas import MonitorInfo
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+user32.EnumChildWindows.restype = wintypes.BOOL
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+
+INTERACTIVE_CONTROL_TYPES: dict[int, str] = {
+    50000: "button",
+    50002: "checkbox",
+    50003: "combobox",
+    50004: "input",
+    50005: "link",
+    50007: "listitem",
+    50011: "menuitem",
+    50013: "radiobutton",
+    50019: "tab",
+    50024: "treeitem",
+    50025: "custom",
+    50031: "splitbutton",
+}
+
+UIA_INVOKE_PATTERN_ID = 10000
+UIA_VALUE_PATTERN_ID = 10002
+UIA_SCROLL_PATTERN_ID = 10004
+UIA_TOGGLE_PATTERN_ID = 10015
+UIA_SELECTION_ITEM_PATTERN_ID = 10010
+TREE_SCOPE_DESCENDANTS = 4
+UIA_CONTROL_TYPE_PROPERTY_ID = 30003
+UIA_IS_OFFSCREEN_PROPERTY_ID = 30022
+UIA_IS_ENABLED_PROPERTY_ID = 30010
+
+
+class UIAutomationEngine:
+    """Thread-safe Windows UI Automation engine backed by `CUIAutomation`."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+        self._mod_lock = threading.Lock()
+        self._uia_mod: Any = None
+
+    def _get_uia(self) -> tuple[Any, Any]:
+        import comtypes
+        import comtypes.client
+
+        attach_thread_to_input_desktop()
+        if self._uia_mod is None:
+            with self._mod_lock:
+                if self._uia_mod is None:
+                    comtypes.CoInitialize()
+                    self._uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+
+        uia = getattr(self._local, "uia", None)
+        if uia is None:
+            comtypes.CoInitialize()
+            uia = comtypes.client.CreateObject(
+                self._uia_mod.CUIAutomation._reg_clsid_,
+                interface=self._uia_mod.IUIAutomation,
+            )
+            self._local.uia = uia
+        return self._uia_mod, uia
+
+    def _build_interactive_condition(self, uia: Any) -> Any:
+        type_conds = [
+            uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, ct_id)
+            for ct_id in INTERACTIVE_CONTROL_TYPES
+            if ct_id != 50025
+        ]
+        combined = type_conds[0]
+        for cond in type_conds[1:]:
+            combined = uia.CreateOrCondition(combined, cond)
+        onscreen = uia.CreatePropertyCondition(UIA_IS_OFFSCREEN_PROPERTY_ID, False)
+        enabled = uia.CreatePropertyCondition(UIA_IS_ENABLED_PROPERTY_ID, True)
+        return uia.CreateAndCondition(uia.CreateAndCondition(combined, onscreen), enabled)
+
+    def _normalize_rect(
+        self, rect: Any, monitor: MonitorInfo, allow_edge_margin: int = 12
+    ) -> tuple[int, int, int, int] | None:
+        left, top, right, bottom = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+        w = right - left
+        h = bottom - top
+        if w <= 2 or h <= 2:
+            return None
+        cx_px = left + w / 2.0
+        cy_px = top + h / 2.0
+        if not (
+            monitor.left - allow_edge_margin <= cx_px <= monitor.left + monitor.width + allow_edge_margin
+            and monitor.top - allow_edge_margin <= cy_px <= monitor.top + monitor.height + allow_edge_margin
+        ):
+            return None
+        cx = max(0, min(1000, int(round(((cx_px - monitor.left) / max(1, monitor.width)) * 1000))))
+        cy = max(0, min(1000, int(round(((cy_px - monitor.top) / max(1, monitor.height)) * 1000))))
+        nw = max(1, int(round((w / max(1, monitor.width)) * 1000)))
+        nh = max(1, int(round((h / max(1, monitor.height)) * 1000)))
+        return cx, cy, nw, nh
+
+    def get_taskbar_hwnds(self) -> list[int]:
+        """Return Win32 + Windows 11 XAML Island bridge handles for all taskbars.
+
+        Why:
+            On Windows 11, Start, Search, pinned/running app icons, and System Tray
+            buttons live inside `Windows.UI.Composition.DesktopWindowContentBridge`
+            child windows under `Shell_TrayWnd`. Including those child bridges exposes
+            every clickable taskbar item via UI Automation.
+        """
+        attach_thread_to_input_desktop()
+        roots: list[int] = []
+        primary = user32.FindWindowW("Shell_TrayWnd", None)
+        if primary:
+            roots.append(int(primary))
+        sec = user32.FindWindowExW(None, None, "Shell_SecondaryTrayWnd", None)
+        while sec:
+            roots.append(int(sec))
+            sec = user32.FindWindowExW(None, sec, "Shell_SecondaryTrayWnd", None)
+
+        results: list[int] = []
+        seen: set[int] = set()
+        for root in roots:
+            bridges: list[int] = []
+
+            @WNDENUMPROC
+            def _child_cb(ch: int, _lp: int) -> bool:
+                cls_buf = ctypes.create_unicode_buffer(128)
+                user32.GetClassNameW(ch, cls_buf, 128)
+                if cls_buf.value == "Windows.UI.Composition.DesktopWindowContentBridge":
+                    bridges.append(int(ch))
+                return True
+
+            user32.EnumChildWindows(root, _child_cb, 0)
+            for h in [*bridges, root]:
+                if h not in seen:
+                    seen.add(h)
+                    results.append(h)
+        return results
+
+    def get_desktop_hwnd(self) -> int | None:
+        """Return the Windows desktop icon container HWND (`Progman` / `WorkerW`)."""
+        attach_thread_to_input_desktop()
+        progman = user32.FindWindowW("Progman", None)
+        if progman:
+            defview = user32.FindWindowExW(progman, None, "SHELLDLL_DefView", None)
+            if defview:
+                return int(defview)
+        worker = user32.FindWindowExW(None, None, "WorkerW", None)
+        while worker:
+            defview = user32.FindWindowExW(worker, None, "SHELLDLL_DefView", None)
+            if defview:
+                return int(defview)
+            worker = user32.FindWindowExW(None, worker, "WorkerW", None)
+        return int(progman) if progman else None
+
+    def element_from_point(self, px: int, py: int, monitor: MonitorInfo) -> dict[str, Any] | None:
+        """Inspect the exact UI control currently beneath pixel coordinates `(px, py)`."""
+        _mod, uia = self._get_uia()
+        try:
+            pt = wintypes.POINT(px, py)
+            el = uia.ElementFromPoint(pt)
+            if not el:
+                return None
+            name = (el.CurrentName or "").strip()
+            ct_id = int(el.CurrentControlType)
+            ct_name = INTERACTIVE_CONTROL_TYPES.get(ct_id, f"type_{ct_id}")
+            norm = self._normalize_rect(el.CurrentBoundingRectangle, monitor)
+            return {
+                "name": name or "(unnamed)",
+                "type": ct_name,
+                "x": norm[0] if norm else None,
+                "y": norm[1] if norm else None,
+                "w": norm[2] if norm else None,
+                "h": norm[3] if norm else None,
+            }
+        except Exception:
+            return None
+
+    def inspect_hwnds(
+        self,
+        hwnds: list[tuple[str, int]],
+        monitor: MonitorInfo,
+        filter_query: str | None = None,
+        max_elements: int = 50,
+        deadline_ms: float = 450.0,
+        include_metadata: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Enumerate visible interactive controls across one or more `(source_label, hwnd)` roots."""
+        started = time.perf_counter()
+        _mod, uia = self._get_uia()
+        cond = self._build_interactive_condition(uia)
+        needle = filter_query.strip().lower() if filter_query else None
+        results: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str, int, int]] = set()
+
+        for source_label, hwnd in hwnds:
+            if not hwnd or (time.perf_counter() - started) * 1000.0 > deadline_ms:
+                break
+            try:
+                root = uia.ElementFromHandle(hwnd)
+                collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond) if root else None
+            except Exception:
+                continue
+            if not collection:
+                continue
+
+            total = min(int(collection.Length), 350)
+            for idx in range(total):
+                if (time.perf_counter() - started) * 1000.0 > deadline_ms:
+                    break
+                try:
+                    el = collection.GetElement(idx)
+                    raw_name = (el.CurrentName or "").strip()
+                    if not raw_name or len(raw_name) > 96:
+                        continue
+                    if needle and needle not in raw_name.lower():
+                        continue
+                    ct_id = int(el.CurrentControlType)
+                    ct_name = INTERACTIVE_CONTROL_TYPES.get(ct_id, "control")
+                    # Windows 11 auto-hide taskbar slides ~55px off the screen edge until hovered
+                    margin = 100 if source_label == "taskbar" else 12
+                    norm = self._normalize_rect(el.CurrentBoundingRectangle, monitor, allow_edge_margin=margin)
+                    if norm is None:
+                        continue
+                    cx, cy, nw, nh = norm
+                    dedupe = (raw_name.lower(), ct_name, cx // 4, cy // 4)
+                    if dedupe in seen_keys:
+                        continue
+                    seen_keys.add(dedupe)
+                    entry: dict[str, Any] = {
+                        "name": raw_name,
+                        "type": ct_name,
+                        "source": source_label,
+                        "x": cx,
+                        "y": cy,
+                        "w": nw,
+                        "h": nh,
+                    }
+                    if include_metadata:
+                        auto_id = (getattr(el, "CurrentAutomationId", "") or "").strip()
+                        accel = (getattr(el, "CurrentAcceleratorKey", "") or "").strip()
+                        access = (getattr(el, "CurrentAccessKey", "") or "").strip()
+                        if auto_id:
+                            entry["automation_id"] = auto_id[:64]
+                        if accel:
+                            entry["accelerator_key"] = accel[:40]
+                        if access:
+                            entry["access_key"] = access[:32]
+                        pats: list[str] = []
+                        for pid, pname in (
+                            (UIA_INVOKE_PATTERN_ID, "invoke"),
+                            (UIA_VALUE_PATTERN_ID, "value"),
+                            (UIA_TOGGLE_PATTERN_ID, "toggle"),
+                            (UIA_SELECTION_ITEM_PATTERN_ID, "select"),
+                            (UIA_SCROLL_PATTERN_ID, "scroll"),
+                        ):
+                            try:
+                                if el.GetCurrentPattern(pid):
+                                    pats.append(pname)
+                            except Exception:
+                                pass
+                        if pats:
+                            entry["patterns"] = pats
+                    results.append(entry)
+                    if len(results) >= max_elements:
+                        return results
+                except Exception:
+                    continue
+
+        return results
+
+    def find_and_activate_in_hwnds(
+        self,
+        hwnds: list[tuple[str, int]],
+        name_query: str,
+        control_type: str | None = None,
+        monitor: MonitorInfo | None = None,
+        prefer_direct_invoke: bool = True,
+    ) -> dict[str, Any] | None:
+        """Locate a control across one or more HWNDs (window, taskbar, desktop) and activate it."""
+        mod, uia = self._get_uia()
+        cond = self._build_interactive_condition(uia)
+        needle = name_query.strip().lower()
+        ct_filter = control_type.strip().lower() if control_type else None
+        exact_match: Any = None
+        partial_match: Any = None
+
+        for source_label, hwnd in hwnds:
+            if not hwnd:
+                continue
+            try:
+                root = uia.ElementFromHandle(hwnd)
+                collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond) if root else None
+            except Exception:
+                continue
+            if not collection:
+                continue
+
+            total = min(int(collection.Length), 400)
+            for idx in range(total):
+                try:
+                    el = collection.GetElement(idx)
+                    raw_name = (el.CurrentName or "").strip()
+                    if not raw_name:
+                        continue
+                    el_type = INTERACTIVE_CONTROL_TYPES.get(int(el.CurrentControlType), "control")
+                    if ct_filter and el_type != ct_filter:
+                        continue
+                    low = raw_name.lower()
+                    if low == needle:
+                        exact_match = (el, raw_name, el_type, source_label)
+                        break
+                    if needle in low and partial_match is None:
+                        partial_match = (el, raw_name, el_type, source_label)
+                except Exception:
+                    continue
+            if exact_match is not None:
+                break
+
+        chosen = exact_match or partial_match
+        if chosen is None:
+            return None
+
+        el, el_name, el_type, source_label = chosen
+        rect = el.CurrentBoundingRectangle
+        cx_px = int(round((int(rect.left) + int(rect.right)) / 2.0))
+        cy_px = int(round((int(rect.top) + int(rect.bottom)) / 2.0))
+
+        invoked = False
+        method = "coordinates"
+        if prefer_direct_invoke:
+            for pattern_id, iface_name, action_name, method_label in (
+                (UIA_INVOKE_PATTERN_ID, "IUIAutomationInvokePattern", "Invoke", "uia_invoke"),
+                (UIA_TOGGLE_PATTERN_ID, "IUIAutomationTogglePattern", "Toggle", "uia_toggle"),
+                (UIA_SELECTION_ITEM_PATTERN_ID, "IUIAutomationSelectionItemPattern", "Select", "uia_select"),
+            ):
+                try:
+                    raw_pat = el.GetCurrentPattern(pattern_id)
+                    if raw_pat:
+                        iface = getattr(mod, iface_name, None)
+                        if iface is not None:
+                            pat = raw_pat.QueryInterface(iface)
+                            getattr(pat, action_name)()
+                            invoked = True
+                            method = method_label
+                            break
+                except Exception:
+                    continue
+
+        norm_x = norm_y = None
+        if monitor is not None:
+            norm_x = max(0, min(1000, int(round(((cx_px - monitor.left) / max(1, monitor.width)) * 1000))))
+            norm_y = max(0, min(1000, int(round(((cy_px - monitor.top) / max(1, monitor.height)) * 1000))))
+
+        return {
+            "found": True,
+            "name": el_name,
+            "type": el_type,
+            "source": source_label,
+            "invoked": invoked,
+            "method": method,
+            "pixel_x": cx_px,
+            "pixel_y": cy_px,
+            "norm_x": norm_x,
+            "norm_y": norm_y,
+        }
+
+    def set_value_in_hwnds(
+        self,
+        hwnds: list[tuple[str, int]],
+        name_query: str,
+        value: str,
+        *,
+        automation_id: str | None = None,
+        monitor: MonitorInfo | None = None,
+    ) -> dict[str, Any] | None:
+        """Set text directly on an input/combobox via UIA `ValuePattern.SetValue` (<15ms, zero click race)."""
+        mod, uia = self._get_uia()
+        cond = self._build_interactive_condition(uia)
+        needle = name_query.strip().lower()
+        aid_needle = (automation_id or "").strip().lower()
+        exact_match: Any = None
+        partial_match: Any = None
+
+        for source_label, hwnd in hwnds:
+            if not hwnd:
+                continue
+            try:
+                root = uia.ElementFromHandle(hwnd)
+                collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond) if root else None
+            except Exception:
+                continue
+            if not collection:
+                continue
+
+            total = min(int(collection.Length), 400)
+            for idx in range(total):
+                try:
+                    el = collection.GetElement(idx)
+                    raw_name = (el.CurrentName or "").strip()
+                    el_aid = (getattr(el, "CurrentAutomationId", "") or "").strip()
+                    el_type = INTERACTIVE_CONTROL_TYPES.get(int(el.CurrentControlType), "control")
+                    if aid_needle and el_aid.lower() == aid_needle:
+                        exact_match = (el, raw_name or el_aid, el_type, source_label)
+                        break
+                    if not raw_name:
+                        continue
+                    low = raw_name.lower()
+                    if low == needle:
+                        exact_match = (el, raw_name, el_type, source_label)
+                        break
+                    if needle in low and partial_match is None:
+                        partial_match = (el, raw_name, el_type, source_label)
+                except Exception:
+                    continue
+            if exact_match is not None:
+                break
+
+        chosen = exact_match or partial_match
+        if chosen is None:
+            return None
+
+        el, el_name, el_type, source_label = chosen
+        rect = el.CurrentBoundingRectangle
+        cx_px = int(round((int(rect.left) + int(rect.right)) / 2.0))
+        cy_px = int(round((int(rect.top) + int(rect.bottom)) / 2.0))
+        set_ok = False
+        readback = ""
+        try:
+            raw_pat = el.GetCurrentPattern(UIA_VALUE_PATTERN_ID)
+            iface = getattr(mod, "IUIAutomationValuePattern", None)
+            if raw_pat and iface is not None:
+                pat = raw_pat.QueryInterface(iface)
+                try:
+                    el.SetFocus()
+                except Exception:
+                    pass
+                pat.SetValue(value)
+                readback = str(getattr(pat, "CurrentValue", "") or "")
+                set_ok = True
+        except Exception:
+            set_ok = False
+
+        norm_x = norm_y = None
+        if monitor is not None:
+            norm_x = max(0, min(1000, int(round(((cx_px - monitor.left) / max(1, monitor.width)) * 1000))))
+            norm_y = max(0, min(1000, int(round(((cy_px - monitor.top) / max(1, monitor.height)) * 1000))))
+
+        return {
+            "found": True,
+            "value_set": set_ok,
+            "verified": set_ok and (not readback or value in readback),
+            "name": el_name,
+            "type": el_type,
+            "source": source_label,
+            "pixel_x": cx_px,
+            "pixel_y": cy_px,
+            "norm_x": norm_x,
+            "norm_y": norm_y,
+        }

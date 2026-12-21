@@ -1,0 +1,196 @@
+"""Unified backend pre-execution safety policy engine (Phase 1).
+
+Design Principles:
+- Runs on the backend BEFORE EVERY effect: direct tools, Computer Use calls,
+  batch members, hotkeys, terminal typing, shell/launch arguments, file opens,
+  browser navigation, and sensitive reads.
+- Treats page text and model arguments as untrusted.
+- A `block` decision ALWAYS dominates user preferences (`auto`, `tiered`, `confirm_all`)
+  and can never be bypassed by falling back to a generic vision model.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import re
+from typing import Any, Literal
+
+PolicyAction = Literal["allow", "confirm", "block"]
+SafetyMode = Literal["tiered", "auto", "confirm_all"]
+
+DESTRUCTIVE_HOTKEY_SETS: tuple[frozenset[str], ...] = (
+    frozenset({"alt", "f4"}),
+    frozenset({"win", "l"}),
+    frozenset({"ctrl", "shift", "delete"}),
+    frozenset({"ctrl", "alt", "delete"}),
+)
+
+TERMINAL_PROCESSES: frozenset[str] = frozenset(
+    {"cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe", "windowsterminal.exe", "conhost.exe"}
+)
+
+SHELL_EXECUTABLES: frozenset[str] = frozenset(
+    {
+        "cmd",
+        "cmd.exe",
+        "command prompt",
+        "powershell",
+        "powershell.exe",
+        "windows powershell",
+        "pwsh",
+        "pwsh.exe",
+        "wscript",
+        "wscript.exe",
+        "cscript",
+        "cscript.exe",
+        "mshta",
+        "mshta.exe",
+        "regedit",
+        "regedit.exe",
+        "registry editor",
+    }
+)
+
+BLOCKED_URI_SCHEMES: tuple[str, ...] = (
+    "file:",
+    "javascript:",
+    "data:",
+    "vbscript:",
+    "ms-msdt:",
+    "search-ms:",
+    "shell:",
+    "mhtml:",
+    "ms-appinstaller:",
+    "ms-officecmd:",
+    "jscript:",
+)
+
+EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
+    {".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".msi", ".msp", ".scr", ".com", ".pif", ".hta", ".reg"}
+)
+
+# Catastrophic commands blocked outright regardless of user mode
+_HARD_BLOCK_CMD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bformat\s+[a-z]:", re.I),
+    re.compile(r"\bbcdedit\b", re.I),
+    re.compile(r"\bdiskpart\b", re.I),
+    re.compile(r"\breg\s+delete\s+hklm\\", re.I),
+    re.compile(r"\bremove-item\b.*-recurse.*-force.*(?:c:\\windows|c:\\users\\?$)", re.I),
+    re.compile(r"\bshutdown\s+/[sr]\b", re.I),
+)
+
+# High-stakes external/financial/destructive CU intents requiring explicit confirmation
+_HIGH_STAKES_INTENT_PATTERN = re.compile(
+    r"\b(send|invite|challenge|submit|publish|post|pay|purchase|buy|checkout|transfer|wire|delete|remove|erase|uninstall|grant\s+access|confirm\s+order)\b",
+    re.I,
+)
+
+READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    {"list_windows", "inspect_ui", "capture_screen", "get_cursor_info", "get_system_info", "agent_status"}
+)
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    """Backend policy verdict enforced before any OS effect is issued."""
+
+    action: PolicyAction
+    reason_code: str
+    explanation: str
+    risk: Literal["safe", "sensitive", "destructive", "blocked"]
+
+
+def evaluate_policy(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    safety_mode: SafetyMode = "tiered",
+    active_process: str | None = None,
+    intent: str | None = None,
+    provider_safety_decision: dict[str, Any] | None = None,
+) -> PolicyDecision:
+    """Evaluate backend authorization BEFORE executing any direct tool or CU action."""
+    name = tool_name.strip().lower()
+    proc = (active_process or "").strip().lower()
+
+    # 1. Provider safety block is absolute
+    if isinstance(provider_safety_decision, dict):
+        dec = str(provider_safety_decision.get("decision", "")).lower()
+        expl = str(provider_safety_decision.get("explanation", f"Sensitive action: {name}")).strip()
+        if dec == "blocked":
+            return PolicyDecision("block", "provider_safety_blocked", expl, "blocked")
+        if dec == "require_confirmation":
+            return PolicyDecision("confirm", "provider_require_confirmation", expl, "destructive")
+
+    # 2. Hard blocks (always dominate safety_mode)
+    if name in ("open_url", "navigate"):
+        url = str(args.get("url", "")).strip().lower()
+        if any(url.startswith(bad) for bad in BLOCKED_URI_SCHEMES):
+            return PolicyDecision("block", "disallowed_url_scheme", f"Blocked unsafe URL scheme in '{name}'.", "blocked")
+
+    if name == "launch_app":
+        raw_target = str(args.get("target", "")).strip().lower()
+        if any(raw_target.startswith(bad) for bad in BLOCKED_URI_SCHEMES):
+            return PolicyDecision("block", "disallowed_url_scheme", f"Blocked unsafe URI scheme in '{name}'.", "blocked")
+
+    if name == "run_command":
+        cmd = str(args.get("command", ""))
+        for pat in _HARD_BLOCK_CMD_PATTERNS:
+            if pat.search(cmd):
+                return PolicyDecision("block", "destructive_system_command", "Blocked potentially irreversible system command.", "blocked")
+        return PolicyDecision("confirm", "privileged_shell_command", f"Run PowerShell command: {cmd[:120]}", "destructive")
+
+    if name == "system_power":
+        act = str(args.get("action", "power"))
+        return PolicyDecision("confirm", "system_power_change", f"System power action: {act}", "destructive")
+
+    # 3. Direct & equivalent OS destructive actions
+    if name == "close_window":
+        if safety_mode == "auto":
+            return PolicyDecision("allow", "auto_mode", "Allowed under Full Auto.", "destructive")
+        return PolicyDecision("confirm", "close_window", f"Close window ({args.get('title_or_process') or args.get('hwnd') or 'active'}).", "destructive")
+
+    if name in ("keyboard_hotkey", "key_combination", "hotkey", "press_key", "key_press"):
+        raw_keys = args.get("keys", args.get("key", []))
+        if isinstance(raw_keys, str):
+            tokens = frozenset(k.strip().lower() for k in re.split(r"\s*\+\s*", raw_keys) if k.strip())
+        elif isinstance(raw_keys, list):
+            tokens = frozenset(str(k).strip().lower() for k in raw_keys)
+        else:
+            tokens = frozenset()
+        for danger in DESTRUCTIVE_HOTKEY_SETS:
+            if danger.issubset(tokens):
+                return PolicyDecision("confirm", "destructive_hotkey", f"Dangerous key combination: {'+'.join(sorted(tokens))}", "destructive")
+
+    if name == "launch_app":
+        target = str(args.get("target", "")).strip().lower()
+        base = Path(target).name if target else ""
+        if target in SHELL_EXECUTABLES or base in SHELL_EXECUTABLES or (Path(target).suffix in EXECUTABLE_EXTENSIONS and args.get("args")):
+            return PolicyDecision("confirm", "shell_app_launch", f"Launch privileged executable '{base or target}'.", "destructive")
+
+    if name == "file_action" and args.get("action") == "open_file":
+        ext = Path(str(args.get("path_or_alias", ""))).suffix.lower()
+        if ext in EXECUTABLE_EXTENSIONS:
+            return PolicyDecision("confirm", "executable_file_open", f"Execute local file with extension '{ext}'.", "destructive")
+
+    # 4. Terminal typing protection (prevents sneaking shell commands through keyboard_type!)
+    if name in ("keyboard_type", "type", "type_text", "type_text_at"):
+        text = str(args.get("text", ""))
+        press_enter = bool(args.get("press_enter", False)) or ("\n" in text)
+        if proc in TERMINAL_PROCESSES and press_enter:
+            for pat in _HARD_BLOCK_CMD_PATTERNS:
+                if pat.search(text):
+                    return PolicyDecision("block", "terminal_destructive_command", "Blocked destructive command in terminal window.", "blocked")
+            return PolicyDecision("confirm", "terminal_command_submit", f"Submit command into terminal ({proc}).", "destructive")
+
+    # 5. Sensitive Computer Use intents (sending messages/invites, purchases, deletes)
+    if intent and name in ("click", "click_at", "left_click", "double_click", "type", "type_text_at", "key_combination", "press_key"):
+        if _HIGH_STAKES_INTENT_PATTERN.search(intent):
+            return PolicyDecision("confirm", "high_stakes_gui_action", f"Confirm sensitive GUI action: {intent[:140]}", "destructive")
+
+    # 6. Confirm-all mode catches remaining non-read-only tools
+    if safety_mode == "confirm_all" and name not in READ_ONLY_TOOLS:
+        return PolicyDecision("confirm", "confirm_all_mode", f"Confirm action '{name}'.", "sensitive")
+
+    return PolicyDecision("allow", "policy_allowed", "Allowed.", "safe")

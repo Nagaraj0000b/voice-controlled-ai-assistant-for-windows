@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Deterministic Friends Match Fixture</title>
+  <style>
+    body { font-family: Segoe UI, sans-serif; background: #141416; color: #f4f4f5; padding: 32px; }
+    .card { max-width: 520px; margin: auto; background: #1f1f24; border: 1px solid #333; border-radius: 12px; padding: 20px; }
+    button { padding: 10px 14px; border-radius: 8px; border: 1px solid #444; background: #27272a; color: #fff; cursor: pointer; margin: 4px; }
+    button.selected { background: #22c55e; color: #09090b; font-weight: 600; }
+    input { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #444; background: #111; color: #fff; margin: 10px 0; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Play a Friend (Deterministic Test Fixture)</h2>
+    <button id="open-friends" role="button">Friends</button>
+    <div id="friends-panel" class="hidden">
+      <input id="filter-input" aria-label="Filter friends" placeholder="Filter friends..." />
+      <div id="friend-list"></div>
+      <div>
+        <button class="time-btn" data-time="5">5 minutes</button>
+        <button class="time-btn" data-time="10">10 minutes</button>
+        <button class="time-btn" data-time="15">15 minutes</button>
+      </div>
+      <button id="review-btn">Open Challenge Review</button>
+    </div>
+    <div id="review-panel" class="hidden">
+      <h3>Challenge Review (Zero Auto-Submit)</h3>
+      <pre id="fixture-state"></pre>
+      <button id="submit-btn">Send Challenge</button>
+    </div>
+  </div>
+  <script>
+    const FRIENDS = [
+      { id: 'f_mira_a', name: 'Mira Alpha' },
+      { id: 'f_mira_test', name: 'Mira Test' },
+      { id: 'f_miranda', name: 'Miranda Prime' },
+      { id: 'f_alex', name: 'Alex Knight' },
+    ];
+    window.__FIXTURE_STATE = { openedFriends: false, filter: '', selectedId: null, selectedTime: null, reviewOpened: false, submitted: false, order: [] };
+
+    function renderFriends(q) {
+      const list = document.getElementById('friend-list');
+      list.innerHTML = '';
+      FRIENDS.filter((f) => f.name.toLowerCase().includes(q.toLowerCase())).forEach((f) => {
+        const b = document.createElement('button');
+        b.textContent = f.name;
+        b.dataset.fid = f.id;
+        if (window.__FIXTURE_STATE.selectedId === f.id) b.className = 'selected';
+        b.onclick = () => {
+          window.__FIXTURE_STATE.selectedId = f.id;
+          window.__FIXTURE_STATE.order.push('select:' + f.id);
+          renderFriends(document.getElementById('filter-input').value);
+        };
+        list.appendChild(b);
+      });
+    }
+
+    document.getElementById('open-friends').onclick = () => {
+      setTimeout(() => {
+        window.__FIXTURE_STATE.openedFriends = true;
+        window.__FIXTURE_STATE.order.push('open_friends');
+        document.getElementById('friends-panel').classList.remove('hidden');
+        renderFriends('');
+      }, 120);
+    };
+
+    document.getElementById('filter-input').oninput = (e) => {
+      window.__FIXTURE_STATE.filter = e.target.value;
+      renderFriends(e.target.value);
+    };
+
+    document.querySelectorAll('.time-btn').forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll('.time-btn').forEach((x) => x.classList.remove('selected'));
+        btn.classList.add('selected');
+        window.__FIXTURE_STATE.selectedTime = btn.dataset.time;
+        window.__FIXTURE_STATE.order.push('time:' + btn.dataset.time);
+      };
+    });
+
+    document.getElementById('review-btn').onclick = () => {
+      window.__FIXTURE_STATE.reviewOpened = true;
+      window.__FIXTURE_STATE.order.push('review');
+      document.getElementById('review-panel').classList.remove('hidden');
+      document.getElementById('fixture-state').textContent = JSON.stringify(window.__FIXTURE_STATE, null, 2);
+    };
+
+    document.getElementById('submit-btn').onclick = () => {
+      window.__FIXTURE_STATE.submitted = true;
+      window.__FIXTURE_STATE.order.push('SUBMITTED');
+      document.getElementById('fixture-state').textContent = JSON.stringify(window.__FIXTURE_STATE, null, 2);
+    };
+  </script>
+</body>
+</html>
