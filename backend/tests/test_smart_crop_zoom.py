@@ -125,3 +125,37 @@ def test_unverified_click_triggers_2x_zoom_retry_preserving_png(monkeypatch) -> 
     assert observed_results
     assert observed_results[0].get("viewport_zoomed") is True
     assert "2x zoomed crop" in str(observed_results[0].get("viewport_note", ""))
+
+
+def test_window_crop_freshness_check_and_policy_use_same_physical_viewport(monkeypatch) -> None:
+    from app.win32_controller import Win32Controller
+
+    clear_route_health_cache()
+    mon = MonitorInfo(index=1, left=0, top=0, width=1920, height=1080, is_primary=True)
+    crop = RectPx(200, 150, 600, 400)
+    image = Image.new("RGB", (600, 400), (40, 40, 40))
+    ctrl = Win32Controller()
+    ctrl.screen = MagicMock()
+    ctrl.screen.capture_jpeg = None
+    ctrl.screen.get_monitor.return_value = mon
+    ctrl.screen.capture_rect_rgb.return_value = image
+    ctrl.screen.capture_rect_png_bytes.return_value = (_png_bytes((40, 40, 40), image.size), image, 600, 400, 1.0)
+    ctrl._get_active_hwnd = MagicMock(return_value=0)
+    ctrl._get_window_title = MagicMock(return_value="Fixture")
+    ctrl.inspect_ui = MagicMock(return_value={"elements": []})
+    ctrl.uia.element_from_point = MagicMock(return_value={"name": "Fixture option"})
+    ctrl.independent_pointer_action = MagicMock(return_value={"independent": True, "verified": True})
+    ctrl.overlay = MagicMock()
+    agent = ComputerUseAgent(ctrl)
+    monkeypatch.setattr(agent, "_get_window_rect", lambda _hwnd: crop)
+    provider = MagicMock(route_name="generate_cu", api_version="v1")
+    provider.start.return_value = ProviderTurn(provider="generate_cu", model="gemini-3.5-flash-lite", opaque_cursor=None,
+        status="requires_action", calls=[ProviderCall(ordinal=0, provider_id="c1", name="click", args={"x": 500, "y": 500})])
+    provider.advance.return_value = ProviderTurn(provider="generate_cu", model="gemini-3.5-flash-lite", opaque_cursor=None,
+        status="completed", public_text="Done", calls=[])
+    monkeypatch.setattr("app.computer_use_agent.create_provider", lambda *_a, **_kw: provider)
+    agent.run(goal="Click fixture option", api_key="test-fixture-key", capture_scope="window")
+    ctrl.screen.capture_rect_rgb.assert_called()
+    ctrl.screen.capture_rgb_image.assert_not_called()
+    ctrl.uia.element_from_point.assert_called_once_with(500, 350, mon)
+    ctrl.independent_pointer_action.assert_called_once_with(mon, 500, 350, operation="click")

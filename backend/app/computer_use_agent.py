@@ -379,7 +379,7 @@ class ComputerUseAgent:
                 elems = uia.get("elements") or []
                 if elems:
                     compact = ", ".join(
-                        f"{e.get('name', '')} [{e.get('type', '')}]@({e.get('x')},{e.get('y')})"
+                        f"{e.get('name', '')} [{e.get('type', '')}]"
                         for e in elems[:14]
                         if e.get("name")
                     )
@@ -798,6 +798,11 @@ class ComputerUseAgent:
             capture_scope=capture_scope,
         )
         active_source_rect = base_source_rect
+
+        def capture_source_rgb() -> Image.Image:
+            if active_source_rect == full_monitor_rect:
+                return self.controller.screen.capture_rgb_image(monitor_index=monitor.index, max_width=1280)
+            return self.controller.screen.capture_rect_rgb(active_source_rect, monitor=monitor, max_width=1280)
         zoom_active = False
 
         # Parallel Turn-0 capture + UIA inspection saves ~60-150ms immediately
@@ -920,7 +925,8 @@ class ComputerUseAgent:
                 # sent to the provider or persisted during inference.
                 if isinstance(self.controller, Win32Controller) and time.monotonic() >= next_sample:
                     try:
-                        samples["image"] = self.controller.screen.capture_rgb_image(monitor_index=monitor.index, max_width=1280)
+                        samples["image"] = capture_source_rgb()
+                        samples["rect"] = active_source_rect
                         samples["hwnd"] = self.controller._get_active_hwnd()
                         samples["time"] = time.monotonic()
                     except Exception:
@@ -1177,7 +1183,7 @@ class ComputerUseAgent:
                                 pending=pending_action,
                             )
                         # User yielded control back — re-capture fresh screen and skip remaining pre-preempt batch actions!
-                        raw_img, prev_rgb, img_w, img_h, last_cap_ms = self._capture_frame(monitor.index)
+                        raw_img, prev_rgb, img_w, img_h, last_cap_ms = self._capture_frame(monitor.index, crop_rect=active_source_rect, monitor=monitor)
                         observed_hwnd = self.controller._get_active_hwnd()
                         batch_aborted_stale = True
                         pending_results.append(
@@ -1236,7 +1242,7 @@ class ComputerUseAgent:
                     policy_intent = intent
                     if isinstance(self.controller, Win32Controller):
                         try:
-                            candidate = validate_desktop_action(fn_name, fn_args, RectPx(monitor.left, monitor.top, monitor.width, monitor.height))
+                            candidate = validate_desktop_action(fn_name, fn_args, active_source_rect)
                             if candidate.pixel_x is not None and candidate.pixel_y is not None and candidate.kind in ("click", "type"):
                                 target = self.controller.uia.element_from_point(candidate.pixel_x, candidate.pixel_y, monitor)
                                 if target and target.get("name"):
@@ -1283,21 +1289,27 @@ class ComputerUseAgent:
                         capture_started = time.perf_counter()
                         sample_time = float(samples.get("time", 0))
                         can_reuse = (not approved_for_call and c_idx == 0 and time.monotonic() - sample_time <= 0.08
+                                     and samples.get("rect") == active_source_rect
                                      and samples.get("hwnd") == self.controller._get_active_hwnd()
                                      and not (arbiter is not None and arbiter.is_preempted))
-                        fresh_rgb = samples["image"] if can_reuse else self.controller.screen.capture_rgb_image(monitor_index=monitor.index, max_width=1280)
+                        fresh_rgb = samples["image"] if can_reuse else capture_source_rgb()
                         samples.clear()
-                        roi = self._action_roi(fn_name, fn_args, monitor, prev_rgb) if prev_rgb is not None else None
-                        target_changed = bool(roi is None and self.controller._get_active_hwnd() != batch_start_hwnd)
+                        roi = self._action_roi(fn_name, fn_args, monitor, prev_rgb, source_rect=active_source_rect) if prev_rgb is not None else None
+                        target_changed = bool((roi is None or active_source_rect != full_monitor_rect) and self.controller._get_active_hwnd() != batch_start_hwnd)
                         if prev_rgb is None or fresh_rgb is None or prev_rgb.size != fresh_rgb.size:
                             target_changed = True
                         else:
                             check_rect = roi or RectPx(0, 0, prev_rgb.width, prev_rgb.height)
                             target_changed = target_changed or verify_roi_change(
                                 prev_rgb, fresh_rgb, check_rect, min_changed_ratio=0.02,
-                                mask_rects=(RectPx(0, 0, prev_rgb.width, min(68, prev_rgb.height)),),
+                                mask_rects=(RectPx(0, 0, prev_rgb.width, min(68, prev_rgb.height)),) if roi is None and active_source_rect == full_monitor_rect else (),
                             ).changed
                         if target_changed:
+                            if active_source_rect != full_monitor_rect and self.controller._get_active_hwnd() != batch_start_hwnd:
+                                active_source_rect = full_monitor_rect
+                                base_source_rect = full_monitor_rect
+                                zoom_active = False
+                                fresh_rgb = capture_source_rgb()
                             buf = io.BytesIO()
                             fresh_rgb.save(buf, format="PNG", compress_level=1)
                             raw_img, prev_rgb, img_w, img_h = buf.getvalue(), fresh_rgb, fresh_rgb.width, fresh_rgb.height
@@ -1306,7 +1318,7 @@ class ComputerUseAgent:
                             batch_aborted_stale = True
                             pending_results.append(ProviderResult(
                                 ordinal=c_idx, provider_id=call.provider_id, name=fn_name,
-                                status="skipped_stale", effect="none", observed={"status": "skipped_stale", "reason": "target_changed_while_pending"},
+                                status="skipped_stale", effect="none", observed={"status": "skipped_stale", "reason": "target_changed_while_pending", "viewport_note": f"Coordinates now map to the current {active_source_rect.width}x{active_source_rect.height} physical viewport."},
                                 post_jpeg=raw_img, approved_for_this_call=False, evidence_id=None,
                             ))
                             continue
@@ -1450,9 +1462,11 @@ class ComputerUseAgent:
                         evidence = "completed_locally"
 
                     # Pillar 3: Auto-widen on foreground window switch, or 2x Click Zoom on unverified click!
-                    hwnd_switched = bool(initial_hwnd and after_hwnd and after_hwnd != initial_hwnd)
+                    hwnd_switched = bool(active_hwnd and after_hwnd and after_hwnd != active_hwnd)
                     if hwnd_switched and active_source_rect != full_monitor_rect:
                         active_source_rect = full_monitor_rect
+                        base_source_rect = full_monitor_rect
+                        batch_aborted_stale = True
                         zoom_active = False
                         raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(
                             monitor.index, crop_rect=active_source_rect, monitor=monitor
@@ -1460,6 +1474,7 @@ class ComputerUseAgent:
                         action_res["viewport_widened"] = "full_monitor"
                     elif act_status == "verified" and zoom_active:
                         active_source_rect = base_source_rect
+                        batch_aborted_stale = True
                         zoom_active = False
                         raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(
                             monitor.index, crop_rect=active_source_rect, monitor=monitor
