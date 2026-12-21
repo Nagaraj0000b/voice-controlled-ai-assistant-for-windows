@@ -1,0 +1,131 @@
+"""Tests for v1.2.0 Deterministic One-Voice Routines (SQLite CRUD, Zero-Secret Gate, Runner & CU Fallback)."""
+
+from __future__ import annotations
+
+import threading
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+
+from app.main import app, runtime
+from app.memory_store import MemoryStore, RoutineStep, RoutineUpsertRequest
+from app.outcomes import ComputerUseOutcome
+from app.routine_runner import RoutineRunner
+
+
+def test_routine_crud_trigger_search_and_zero_secret_gate(tmp_path) -> None:
+    """Routines persist in SQLite WAL+FTS5, resolve fuzzy voice triggers, and reject secrets."""
+    store = MemoryStore(db_path=tmp_path / "memory.sqlite3")
+
+    # Zero-Secret Gate must reject API keys or passwords inside routine steps
+    bad, err = store.upsert_routine(
+        RoutineUpsertRequest(
+            name="Bad Routine",
+            steps=[RoutineStep(kind="keyboard_type", args={"text": "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz12345"})],
+        )
+    )
+    assert bad is None and err is not None and "secret" in err.lower()
+
+    # Save valid routine
+    saved, err2 = store.upsert_routine(
+        RoutineUpsertRequest(
+            name="Morning Setup",
+            trigger_phrases=["start my day", "morning workflow"],
+            steps=[
+                RoutineStep(kind="open_url", args={"url": "https://github.com", "same_tab": False}, label="Open GitHub"),
+                RoutineStep(kind="launch_app", args={"target": "notepad"}, label="Open Notepad"),
+            ],
+        )
+    )
+    assert err2 is None and saved is not None
+    assert len(saved.steps) == 2
+
+    # Fuzzy trigger lookup matches both name and spoken trigger phrase
+    found1 = store.find_routine_by_trigger("morning workflow")
+    assert found1 is not None and found1.id == saved.id
+    found2 = store.find_routine_by_trigger("Morning Setup")
+    assert found2 is not None and found2.id == saved.id
+
+    store.record_routine_run(saved.id)
+    reloaded = store.get_routine(saved.id)
+    assert reloaded is not None and reloaded.run_count == 1
+
+    assert store.delete_routine(saved.id) is True
+    assert store.get_routine(saved.id) is None
+
+
+def test_routine_runner_executes_deterministically_and_falls_back_to_cu(tmp_path) -> None:
+    """RoutineRunner runs Win32 steps in <1s and triggers gemini-3.5-flash-lite CU only on step miss."""
+    store = MemoryStore(db_path=tmp_path / "memory.sqlite3")
+    routine, _ = store.upsert_routine(
+        RoutineUpsertRequest(
+            name="Quick Dev",
+            steps=[
+                RoutineStep(kind="open_url", args={"url": "https://youtube.com", "same_tab": True}, delay_ms=0, label="Open YT"),
+                RoutineStep(
+                    kind="click_ui_element",
+                    args={"name": "Missing Button", "scope": "active_window"},
+                    delay_ms=0,
+                    label="Click Button",
+                    fallback_goal="Click the Subscribe button",
+                ),
+            ],
+        )
+    )
+    assert routine is not None
+
+    ctrl = MagicMock()
+    ctrl._abort_event = threading.Event()
+    ctrl.open_url.return_value = {"opened": True, "url": "https://youtube.com"}
+    ctrl.click_ui_element.side_effect = ValueError("UIA element not found")
+
+    cu = MagicMock()
+    cu.run.return_value = ComputerUseOutcome(
+        run_id="r_fb_1",
+        state="succeeded",
+        summary="Clicked Subscribe via CU fallback.",
+        model="gemini-3.5-flash-lite",
+        mode="generate_cu",
+        turns=1,
+        proposed_calls=1,
+        issued_mutations=1,
+        verified_actions=1,
+        model_attempts=1,
+    )
+
+    runner = RoutineRunner(controller=ctrl, memory=store, computer_use=cu)
+    res = runner.run(routine, api_key="AIzaSyTestKey1234567890")
+    assert res["ok"] is True
+    assert res["state"] == "succeeded"
+    assert res["completed_steps"] == 2
+    assert res["fallback_used"] == 1
+    ctrl.open_url.assert_called_once()
+    cu.run.assert_called_once()
+
+
+def test_routines_rest_api_round_trip() -> None:
+    """Verify GET/POST/DELETE `/api/routines` endpoints validate and persist cleanly."""
+    with TestClient(app) as client:
+        r_post = client.post(
+            "/api/routines",
+            json={
+                "name": "UnitTest Routine",
+                "trigger_phrases": ["unit test routine"],
+                "steps": [{"kind": "wait", "args": {"ms": 10}, "delay_ms": 0, "label": "Tiny wait"}],
+            },
+        )
+        assert r_post.status_code == 200
+        rid = r_post.json()["routine"]["id"]
+
+        try:
+            r_list = client.get("/api/routines")
+            assert r_list.status_code == 200
+            assert any(r["id"] == rid for r in r_list.json()["routines"])
+
+            r_run = client.post(f"/api/routines/{rid}/run")
+            assert r_run.status_code == 200
+            assert r_run.json()["ok"] is True
+        finally:
+            r_del = client.delete(f"/api/routines/{rid}")
+            assert r_del.status_code == 200 and r_del.json()["deleted"] is True
+            _ = runtime

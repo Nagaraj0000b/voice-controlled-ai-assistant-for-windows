@@ -9,11 +9,11 @@ import {
 } from './toolSchemas';
 
 describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', () => {
-  it('declares all 39 tools including v1.0 memory, REA app inspector, uia_set_value, overlay theme, and v1.1 browser companion', () => {
+  it('declares all 40 tools including v1.0 memory, REA app inspector, uia_set_value, overlay theme, v1.1 browser companion, and v1.2 routines', () => {
     const blocking = buildToolDeclarations('BLOCKING');
     const nonBlocking = buildToolDeclarations('NON_BLOCKING');
     const omitted = buildToolDeclarations('OMIT');
-    expect(blocking.length).toBe(39);
+    expect(blocking.length).toBe(40);
     expect(blocking[0].name).toBe('draw_in_canvas');
     expect(blocking.every((d) => d.behavior === 'BLOCKING')).toBe(true);
     expect(nonBlocking.every((d) => d.behavior === 'NON_BLOCKING')).toBe(true);
@@ -24,6 +24,7 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
       'browser_tabs',
       'browser_read_page',
       'browser_act',
+      'routine_manage',
       'memory_manage',
       'inspect_app_capabilities',
       'uia_set_value',

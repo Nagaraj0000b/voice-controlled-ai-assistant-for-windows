@@ -64,6 +64,8 @@ from .memory_store import (
     MemoryResetScope,
     MemoryStore,
     MemoryUpsertRequest,
+    RoutineStep,
+    RoutineUpsertRequest,
     UserPreferences,
 )
 from .outcomes import extract_provider_diagnostic, scrub_sensitive_text
@@ -71,6 +73,7 @@ from .policy import evaluate_policy
 from .privacy_shield import PrivacyShield, PrivacyShieldConfig
 from .quick_reader import quick_read
 from .rea_bridge import ReaBridge, probe_re_tools
+from .routine_runner import RoutineRunner
 from .run_manager import MUTATING_TOOLS, RunManager, compute_digest
 from .surfaces import SurfaceRegistry
 from .schemas import (
@@ -110,6 +113,7 @@ from .schemas import (
     OpenWindowsSettingArgs,
     OrganizeWindowsArgs,
     QuickReadScreenArgs,
+    RoutineManageArgs,
     RunCommandArgs,
     ScreenStreamConfig,
     SetOverlayThemeArgs,
@@ -129,7 +133,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.1.0"
+BRIDGE_VERSION = "1.2.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -171,6 +175,13 @@ class BridgeRuntime:
         self.browser_agent = AgentBrowserController()
         self.browser_agent.set_emitter(self._emit_async_event)
         self.computer_use = ComputerUseAgent(self.controller, ledger=self.run_manager.ledger)
+        self.routine_runner = RoutineRunner(
+            controller=self.controller,
+            memory=self.memory,
+            browser_ext=self.browser_ext,
+            computer_use=self.computer_use,
+            arbiter=self.arbiter,
+        )
         self.clients: set[WebSocket] = set()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.hotkeys = GlobalHotkeyManager(on_hotkey=self._handle_global_hotkey)
@@ -535,6 +546,7 @@ class BridgeRuntime:
                 safety_mode=req.safety_mode,
                 speed_mode=parsed.speed_mode,
                 action_speed=parsed.action_speed or prefs.action_speed,
+                capture_scope=parsed.capture_scope,
                 memory_context=memory_ctx,
                 arbiter=self.arbiter,
                 monitor_index=parsed.monitor_index,
@@ -1027,6 +1039,44 @@ class BridgeRuntime:
                             safety_mode=req.safety_mode,
                             on_confirm=_managed_confirm,
                         )
+            elif name == "routine_manage":
+                parsed_rm = RoutineManageArgs.model_validate(raw_args)
+                if parsed_rm.action == "list":
+                    items = self.memory.list_routines(limit=50)
+                    data = {"routines": [r.model_dump() for r in items], "count": len(items)}
+                elif parsed_rm.action == "save":
+                    if not parsed_rm.name or not parsed_rm.steps:
+                        raise ValueError("Both 'name' and at least one step in 'steps' are required for routine_manage(action='save').")
+                    validated_steps = [RoutineStep.model_validate(s) for s in parsed_rm.steps]
+                    saved_r, err_r = self.memory.upsert_routine(
+                        RoutineUpsertRequest(
+                            id=parsed_rm.id,
+                            name=parsed_rm.name,
+                            trigger_phrases=parsed_rm.trigger_phrases,
+                            steps=validated_steps,
+                            icon=parsed_rm.icon,
+                        )
+                    )
+                    if err_r or saved_r is None:
+                        raise ValueError(err_r or "Routine save rejected.")
+                    data = {"saved": True, "routine": saved_r.model_dump()}
+                elif parsed_rm.action == "delete":
+                    target_r = parsed_rm.id or parsed_rm.name or ""
+                    if not target_r.strip():
+                        raise ValueError("Provide 'id' or 'name' to delete a routine.")
+                    data = {"deleted": self.memory.delete_routine(target_r), "target": target_r}
+                else:  # run
+                    target_q = parsed_rm.id or parsed_rm.name or ""
+                    found_r = self.memory.find_routine_by_trigger(target_q)
+                    if found_r is None:
+                        raise ValueError(f"No routine matching '{target_q}' found.")
+                    rt_key = self._resolve_api_key(req)
+                    data = self.routine_runner.run(
+                        found_r,
+                        api_key=rt_key,
+                        safety_mode=req.safety_mode,
+                        cancel_event=lease.cancel_event if lease else None,
+                    )
             elif name == "memory_manage":
                 parsed_mm = MemoryManageArgs.model_validate(raw_args)
                 if parsed_mm.action == "save":
@@ -1504,6 +1554,44 @@ async def reset_memory(request: Request) -> dict[str, Any]:
         pass
     deleted = runtime.memory.reset(scope)
     return {"reset": True, "scope": scope, "deleted_count": deleted, "stats": runtime.memory.stats()}
+
+
+@app.get("/api/routines")
+async def list_routines_api(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    items = runtime.memory.list_routines(limit=50)
+    return {"routines": [r.model_dump() for r in items], "count": len(items)}
+
+
+@app.post("/api/routines")
+async def upsert_routine_api(payload: RoutineUpsertRequest, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    saved, err = runtime.memory.upsert_routine(payload)
+    if err or saved is None:
+        raise HTTPException(status_code=400, detail=err or "Routine rejected.")
+    return {"routine": saved.model_dump()}
+
+
+@app.delete("/api/routines/{routine_id}")
+async def delete_routine_api(routine_id: str, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    deleted = runtime.memory.delete_routine(routine_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Routine not found.")
+    return {"deleted": True, "id": routine_id}
+
+
+@app.post("/api/routines/{routine_id}/run")
+async def run_routine_api(routine_id: str, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    found = runtime.memory.find_routine_by_trigger(routine_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Routine not found.")
+    api_key = request.headers.get("x-gemini-api-key")
+    cred_id = request.headers.get("x-credential-id")
+    resolved_key = runtime.vault.resolve(cred_id) if cred_id else (api_key or (runtime.vault.resolve(runtime.vault._default_id) if runtime.vault._default_id else None))
+    result = await asyncio.to_thread(runtime.routine_runner.run, found, api_key=resolved_key)
+    return result
 
 
 @app.get("/api/privacy")

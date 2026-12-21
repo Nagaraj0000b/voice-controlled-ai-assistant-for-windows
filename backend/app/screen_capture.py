@@ -22,6 +22,7 @@ import mss
 from PIL import Image
 
 from .desktop_session import attach_thread_to_input_desktop, ensure_dpi_awareness
+from .geometry import RectPx
 from .schemas import MonitorInfo
 
 if TYPE_CHECKING:
@@ -295,3 +296,61 @@ class ScreenCaptureService:
             img = img.resize((max_width, target_h), resample=Image.Resampling.BILINEAR)
 
         return img
+
+    def capture_rect_rgb(
+        self,
+        rect: RectPx,
+        *,
+        monitor: MonitorInfo | None = None,
+        max_width: int = 1280,
+    ) -> Image.Image:
+        """Capture a physical `RectPx` region (active window or 2x click-zoom crop) with Privacy Shield.
+
+        Preserves exact negative-origin multi-monitor coordinates and applies active
+        `PrivacyShield` masking onto the cropped region before downscaling.
+        """
+        if rect.width <= 0 or rect.height <= 0:
+            raise ValueError("Capture rect must have positive width and height.")
+        region = {"left": int(rect.left), "top": int(rect.top), "width": int(rect.width), "height": int(rect.height)}
+        try:
+            sct = self._get_sct()
+            raw = sct.grab(region)
+        except Exception:
+            sct = self._get_sct(force_reset=True)
+            raw = sct.grab(region)
+
+        img = Image.frombuffer("RGB", raw.size, raw.bgra, "raw", "BGRX", 0, 1)
+        if self._privacy_shield is not None:
+            crop_mon = MonitorInfo(
+                index=monitor.index if monitor else 1,
+                left=int(rect.left),
+                top=int(rect.top),
+                width=int(rect.width),
+                height=int(rect.height),
+                is_primary=monitor.is_primary if monitor else True,
+            )
+            self._privacy_shield.redact_image(img, crop_mon)
+
+        orig_w, orig_h = img.size
+        if orig_w > max_width:
+            scale = max_width / float(orig_w)
+            target_h = max(1, int(round(orig_h * scale)))
+            img = img.resize((max_width, target_h), resample=Image.Resampling.BILINEAR)
+        return img
+
+    def capture_rect_png_bytes(
+        self,
+        rect: RectPx,
+        *,
+        monitor: MonitorInfo | None = None,
+        max_width: int = 1280,
+        compress_level: int = 1,
+    ) -> tuple[bytes, Image.Image, int, int, float]:
+        """Capture a lossless PNG frame of a physical `RectPx` for cropped/zoomed Computer Use."""
+        started = time.perf_counter()
+        img = self.capture_rect_rgb(rect, monitor=monitor, max_width=max_width)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", compress_level=compress_level)
+        png_bytes = buf.getvalue()
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return png_bytes, img, img.width, img.height, elapsed_ms

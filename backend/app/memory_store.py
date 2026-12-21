@@ -199,6 +199,63 @@ class MemoryUpsertRequest(BaseModel):
     confidence: float = Field(default=1.0, ge=0.1, le=1.0)
 
 
+RoutineStepKind = Literal[
+    "launch_app",
+    "focus_window",
+    "open_url",
+    "web_search",
+    "browser_switch_tab",
+    "browser_act",
+    "click_ui_element",
+    "uia_set_value",
+    "keyboard_hotkey",
+    "keyboard_type",
+    "wait",
+    "computer_use_step",
+]
+
+
+class RoutineStep(BaseModel):
+    """Single validated step inside a Deterministic One-Voice Routine (zero arbitrary shell)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: RoutineStepKind
+    args: dict[str, Any] = Field(default_factory=dict)
+    label: str = Field(default="", max_length=120)
+    delay_ms: int = Field(default=150, ge=0, le=10000)
+    optional: bool = False
+    fallback_goal: str | None = Field(default=None, max_length=400)
+
+
+class Routine(BaseModel):
+    """Saved deterministic multi-step routine triggered by voice phrase or 1-click chip."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    trigger_phrases: list[str] = Field(default_factory=list)
+    steps: list[RoutineStep] = Field(default_factory=list)
+    icon: Literal["paint", "browser", "scan", "layout", "settings", "zap"] = "zap"
+    run_count: int = 0
+    last_run_utc: str | None = None
+    created_utc: str
+    updated_utc: str
+
+
+class RoutineUpsertRequest(BaseModel):
+    """Zero-trust payload to create or update a Deterministic One-Voice Routine."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(default=None, max_length=64)
+    name: str = Field(min_length=1, max_length=80)
+    trigger_phrases: list[str] = Field(default_factory=list, max_length=12)
+    steps: list[RoutineStep] = Field(min_length=1, max_length=20)
+    icon: Literal["paint", "browser", "scan", "layout", "settings", "zap"] = "zap"
+
+
 # ---------------------------------------------------------------------------
 # Thread-Safe SQLite WAL + FTS5 MemoryStore
 # ---------------------------------------------------------------------------
@@ -258,6 +315,25 @@ class MemoryStore:
                         canonical_key,
                         title,
                         content,
+                        tokenize='unicode61'
+                    );
+
+                    CREATE TABLE IF NOT EXISTS routines (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL UNIQUE,
+                        trigger_phrases_json TEXT NOT NULL DEFAULT '[]',
+                        steps_json TEXT NOT NULL DEFAULT '[]',
+                        icon TEXT NOT NULL DEFAULT 'zap',
+                        run_count INTEGER NOT NULL DEFAULT 0,
+                        last_run_utc TEXT,
+                        created_utc TEXT NOT NULL,
+                        updated_utc TEXT NOT NULL
+                    );
+
+                    CREATE VIRTUAL TABLE IF NOT EXISTS routines_fts USING fts5(
+                        routine_id UNINDEXED,
+                        name,
+                        triggers,
                         tokenize='unicode61'
                     );
                     """
@@ -714,3 +790,210 @@ class MemoryStore:
             )
         )
         return item
+
+    # ------------------------------------------------------------------
+    # Deterministic One-Voice Routines (v1.2.0)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_routine(row: tuple[Any, ...]) -> Routine:
+        try:
+            triggers = json.loads(row[2]) if row[2] else []
+            if not isinstance(triggers, list):
+                triggers = []
+        except Exception:
+            triggers = []
+        steps: list[RoutineStep] = []
+        try:
+            raw_steps = json.loads(row[3]) if row[3] else []
+            if isinstance(raw_steps, list):
+                for s in raw_steps:
+                    try:
+                        steps.append(RoutineStep.model_validate(s))
+                    except Exception:
+                        continue
+        except Exception:
+            steps = []
+        icon_val = str(row[4] or "zap")
+        if icon_val not in ("paint", "browser", "scan", "layout", "settings", "zap"):
+            icon_val = "zap"
+        return Routine(
+            id=str(row[0]),
+            name=str(row[1]),
+            trigger_phrases=[str(t) for t in triggers if str(t).strip()],
+            steps=steps,
+            icon=icon_val,  # type: ignore[arg-type]
+            run_count=int(row[5] or 0),
+            last_run_utc=str(row[6]) if row[6] else None,
+            created_utc=str(row[7]),
+            updated_utc=str(row[8]),
+        )
+
+    def upsert_routine(self, req: RoutineUpsertRequest) -> tuple[Routine | None, str | None]:
+        """Validate (including Zero-Secret Gate) and persist a deterministic routine."""
+        secret_hit = detect_secret_reason(req.name) or detect_secret_reason(" ".join(req.trigger_phrases))
+        if not secret_hit:
+            for st in req.steps:
+                blob = f"{st.label} {st.fallback_goal or ''} {json.dumps(st.args, ensure_ascii=False)}"
+                secret_hit = detect_secret_reason(blob)
+                if secret_hit:
+                    break
+        if secret_hit:
+            return None, f"Rejected routine containing sensitive secret ({secret_hit})."
+
+        clean_name = req.name.strip()
+        clean_triggers = [t.strip() for t in req.trigger_phrases if t and t.strip()]
+        if clean_name.lower() not in {t.lower() for t in clean_triggers}:
+            clean_triggers.insert(0, clean_name)
+        now = datetime.now(timezone.utc).isoformat()
+        steps_json = json.dumps([s.model_dump() for s in req.steps], ensure_ascii=False)
+        triggers_json = json.dumps(clean_triggers, ensure_ascii=False)
+        triggers_text = " ".join(clean_triggers)
+
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    existing = None
+                    if req.id:
+                        existing = conn.execute(
+                            "SELECT id, created_utc, run_count, last_run_utc FROM routines WHERE id = ?",
+                            (req.id,),
+                        ).fetchone()
+                    if existing is None:
+                        existing = conn.execute(
+                            "SELECT id, created_utc, run_count, last_run_utc FROM routines WHERE lower(name) = lower(?)",
+                            (clean_name,),
+                        ).fetchone()
+
+                    if existing:
+                        rid = str(existing[0])
+                        conn.execute(
+                            """
+                            UPDATE routines
+                            SET name = ?, trigger_phrases_json = ?, steps_json = ?, icon = ?, updated_utc = ?
+                            WHERE id = ?
+                            """,
+                            (clean_name, triggers_json, steps_json, req.icon, now, rid),
+                        )
+                        conn.execute("DELETE FROM routines_fts WHERE routine_id = ?", (rid,))
+                    else:
+                        rid = f"rtn_{uuid.uuid4().hex[:12]}"
+                        conn.execute(
+                            """
+                            INSERT INTO routines (id, name, trigger_phrases_json, steps_json, icon, run_count, last_run_utc, created_utc, updated_utc)
+                            VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                            """,
+                            (rid, clean_name, triggers_json, steps_json, req.icon, now, now),
+                        )
+                    conn.execute(
+                        "INSERT INTO routines_fts (routine_id, name, triggers) VALUES (?, ?, ?)",
+                        (rid, clean_name, triggers_text),
+                    )
+                    row = conn.execute(
+                        "SELECT id, name, trigger_phrases_json, steps_json, icon, run_count, last_run_utc, created_utc, updated_utc FROM routines WHERE id = ?",
+                        (rid,),
+                    ).fetchone()
+                    conn.execute("COMMIT;")
+                    return (self._row_to_routine(row) if row else None), None
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+
+    def list_routines(self, *, limit: int = 50) -> list[Routine]:
+        """List all persisted deterministic routines ordered by popularity and recency."""
+        cap = max(1, min(100, int(limit)))
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, name, trigger_phrases_json, steps_json, icon, run_count, last_run_utc, created_utc, updated_utc
+                    FROM routines
+                    ORDER BY run_count DESC, updated_utc DESC
+                    LIMIT ?
+                    """,
+                    (cap,),
+                ).fetchall()
+        return [self._row_to_routine(r) for r in rows]
+
+    def get_routine(self, id_or_name: str) -> Routine | None:
+        """Fetch a routine by exact ID or case-insensitive name."""
+        needle = (id_or_name or "").strip()
+        if not needle:
+            return None
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT id, name, trigger_phrases_json, steps_json, icon, run_count, last_run_utc, created_utc, updated_utc
+                    FROM routines
+                    WHERE id = ? OR lower(name) = lower(?)
+                    LIMIT 1
+                    """,
+                    (needle, needle),
+                ).fetchone()
+        return self._row_to_routine(row) if row else None
+
+    def find_routine_by_trigger(self, query: str) -> Routine | None:
+        """Find the best matching routine by exact name, trigger phrase, or FTS5 match."""
+        direct = self.get_routine(query)
+        if direct is not None:
+            return direct
+        low = (query or "").strip().lower()
+        if not low:
+            return None
+        for r in self.list_routines(limit=50):
+            if low == r.name.lower() or any(low == t.lower() or t.lower() in low or low in t.lower() for t in r.trigger_phrases):
+                return r
+        fts_q = _sanitize_fts_query(query)
+        if not fts_q:
+            return None
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT r.id, r.name, r.trigger_phrases_json, r.steps_json, r.icon, r.run_count, r.last_run_utc, r.created_utc, r.updated_utc
+                    FROM routines_fts f
+                    JOIN routines r ON r.id = f.routine_id
+                    WHERE routines_fts MATCH ?
+                    ORDER BY bm25(routines_fts) ASC
+                    LIMIT 1
+                    """,
+                    (fts_q,),
+                ).fetchone()
+        return self._row_to_routine(row) if row else None
+
+    def record_routine_run(self, routine_id: str) -> None:
+        """Increment run count and timestamp after a routine finishes."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE routines SET run_count = run_count + 1, last_run_utc = ? WHERE id = ?",
+                    (now, routine_id),
+                )
+
+    def delete_routine(self, id_or_name: str) -> bool:
+        """Delete a routine by ID or case-insensitive name."""
+        needle = (id_or_name or "").strip()
+        if not needle:
+            return False
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    row = conn.execute(
+                        "SELECT id FROM routines WHERE id = ? OR lower(name) = lower(?) LIMIT 1",
+                        (needle, needle),
+                    ).fetchone()
+                    if not row:
+                        conn.execute("ROLLBACK;")
+                        return False
+                    rid = str(row[0])
+                    conn.execute("DELETE FROM routines WHERE id = ?", (rid,))
+                    conn.execute("DELETE FROM routines_fts WHERE routine_id = ?", (rid,))
+                    conn.execute("COMMIT;")
+                    return True
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise

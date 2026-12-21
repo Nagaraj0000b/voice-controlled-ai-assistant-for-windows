@@ -42,6 +42,8 @@ import type {
   MemoryStats,
   PendingApproval,
   ReaToolStatus,
+  Routine,
+  RoutineStep,
   SessionTelemetry,
   UserPreemptState,
   UserPreferences,
@@ -211,6 +213,8 @@ export function App() {
   const [memoryStats, setMemoryStats] = useState<MemoryStats>({ total: 0 });
   const [reaTools, setReaTools] = useState<ReaToolStatus | null>(null);
   const [browserExtStatus, setBrowserExtStatus] = useState<BrowserExtStatus | null>(null);
+  const [routines, setRoutines] = useState<Routine[]>([]);
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [preemptState, setPreemptState] = useState<UserPreemptState>({
     preempted: false,
     trigger: null,
@@ -771,11 +775,18 @@ export function App() {
     const unsubState = window.pillBridge.onState((state) => {
       if (typeof state.expanded === 'boolean') setExpanded(state.expanded);
     });
+    void window.pillBridge.getAutostart?.().then((res) => {
+      if (res && typeof res.enabled === 'boolean') setAutostartEnabled(res.enabled);
+    });
+    const unsubBackend = window.pillBridge.onBackendStatus?.((st) => {
+      if (st.detail) appendSystemNotice(st.detail);
+    });
     return () => {
       unsubKey();
       unsubState();
+      unsubBackend?.();
     };
-  }, [handleEmergencyStop, handleToggleMute, handleToggleVoiceText]);
+  }, [appendSystemNotice, handleEmergencyStop, handleToggleMute, handleToggleVoiceText]);
 
   useEffect(() => {
     const bridge = new WindowsBridgeClient({
@@ -803,6 +814,7 @@ export function App() {
         void bridge.getBrowserExtStatus().then((st) => {
           if (st) setBrowserExtStatus(st);
         });
+        void bridge.listRoutines().then((list) => setRoutines(list));
       },
       onBrowserExtStatus: (st) => {
         setBrowserExtStatus((prev) => ({
@@ -1537,6 +1549,39 @@ export function App() {
                   appendSystemNotice('Rotated Browser Companion pairing token.');
                 })
                 .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            routines={routines}
+            onRunRoutine={(id) => {
+              void bridgeRef.current
+                ?.runRoutine(id)
+                .then((res) => appendSystemNotice(res.summary || 'Routine completed.'))
+                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            onCreateQuickRoutine={(name, steps: RoutineStep[]) => {
+              void bridgeRef.current
+                ?.saveRoutine({ name, steps })
+                .then((saved) => {
+                  setRoutines((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+                  appendSystemNotice(`Saved routine "${saved.name}".`);
+                })
+                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+            }}
+            onDeleteRoutine={(id) => {
+              void bridgeRef.current?.deleteRoutine(id).then(() => {
+                setRoutines((prev) => prev.filter((r) => r.id !== id));
+              });
+            }}
+            autostartEnabled={autostartEnabled}
+            onToggleAutostart={(enabled) => {
+              void window.pillBridge?.setAutostart?.(enabled).then((res) => {
+                if (res) setAutostartEnabled(res.enabled);
+                appendSystemNotice(res?.enabled ? 'Enabled silent Start with Windows.' : 'Disabled Start with Windows.');
+              });
+            }}
+            onInstallShortcuts={() => {
+              void window.pillBridge?.installShortcuts?.().then((res) => {
+                appendSystemNotice(res?.ok ? 'Installed Start Menu & Desktop shortcuts.' : (res?.message || 'Shortcut install failed.'));
+              });
             }}
             onEmergencyStop={handleEmergencyStop}
             onQuit={() => void window.pillBridge?.quit()}

@@ -13,8 +13,12 @@ export interface PillBridgeAPI {
   hide: () => Promise<void>;
   quit: () => Promise<void>;
   resetPosition: () => Promise<void>;
+  getAutostart?: () => Promise<{ enabled: boolean }>;
+  setAutostart?: (enabled: boolean) => Promise<{ enabled: boolean }>;
+  installShortcuts?: () => Promise<{ ok: boolean; message: string }>;
   onHotkey: (cb: (action: 'toggle_mic' | 'emergency_stop' | 'toggle_voice_text') => void) => () => void;
   onState: (cb: (state: { expanded?: boolean }) => void) => () => void;
+  onBackendStatus?: (cb: (status: { status: 'running' | 'restarting' | 'crashed'; detail?: string; attempt?: number }) => void) => () => void;
 }
 
 declare global {

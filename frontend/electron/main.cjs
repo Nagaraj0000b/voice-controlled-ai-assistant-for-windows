@@ -49,6 +49,15 @@ let bridgePort = 8765;
 let bridgeUrl = `http://127.0.0.1:${bridgePort}`;
 const DEV_URL = 'http://localhost:5173';
 const IS_DEV = process.env.NODE_ENV === 'development';
+const START_HIDDEN = process.argv.includes('--start-hidden');
+const FRONTEND_DIR = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const BACKEND_LOG_DIR = path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'GeminiLiveWindows', 'logs');
+const BACKEND_LOG_PATH = path.join(BACKEND_LOG_DIR, 'backend.log');
+const MAX_BACKEND_LOG_BYTES = 2 * 1024 * 1024;
+const WATCHDOG_WINDOW_MS = 5 * 60 * 1000;
+const WATCHDOG_MAX_RESTARTS = 5;
+const WATCHDOG_BACKOFF_MS = [1000, 2000, 5000, 5000, 5000];
 
 const PILL_SIZE = { width: 380, height: 84 };        // includes soft drop-shadow padding
 const ALERT_SIZE = { width: 428, height: 120 };      // compact destructive approval bar
@@ -57,6 +66,9 @@ const EXPANDED_SIZE = { width: 484, height: 648 };   // full 5-tab Command Sheet
 let mainWindow = null;
 let tray = null;
 let backendProc = null;
+let backendRestartTimer = null;
+let backendRestartTimestamps = [];
+let manualBackendStop = false;
 let isExpanded = false;
 let isAlertMode = false;
 let dockPosition = 'top'; // 'top' | 'bottom'
@@ -205,6 +217,104 @@ async function waitForBackend(timeoutMs = 15000) {
   return false;
 }
 
+function openRotatingBackendLog() {
+  try {
+    fs.mkdirSync(BACKEND_LOG_DIR, { recursive: true });
+    if (fs.existsSync(BACKEND_LOG_PATH) && fs.statSync(BACKEND_LOG_PATH).size > MAX_BACKEND_LOG_BYTES) {
+      const prev = `${BACKEND_LOG_PATH}.1`;
+      try { fs.unlinkSync(prev); } catch {}
+      fs.renameSync(BACKEND_LOG_PATH, prev);
+    }
+    return fs.openSync(BACKEND_LOG_PATH, 'a');
+  } catch {
+    return 'ignore';
+  }
+}
+
+function getAutostartEnabled() {
+  try {
+    const st = app.getLoginItemSettings({
+      path: process.execPath,
+      args: [FRONTEND_DIR, '--start-hidden'],
+    });
+    return Boolean(st.openAtLogin);
+  } catch {
+    return false;
+  }
+}
+
+function setAutostartEnabled(enabled) {
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: Boolean(enabled),
+      path: process.execPath,
+      args: [FRONTEND_DIR, '--start-hidden'],
+    });
+    refreshTrayMenu();
+    return getAutostartEnabled();
+  } catch {
+    return false;
+  }
+}
+
+function installDesktopShortcuts() {
+  const scriptPath = path.join(REPO_ROOT, 'scripts', 'install_shortcuts.ps1');
+  if (!fs.existsSync(scriptPath)) {
+    return Promise.resolve({ ok: false, message: 'install_shortcuts.ps1 not found.' });
+  }
+  return new Promise((resolve) => {
+    const child = spawn(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      { cwd: REPO_ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (c) => { out += c.toString(); });
+    child.stderr.on('data', (c) => { err += c.toString(); });
+    child.on('close', (code) => {
+      resolve({
+        ok: code === 0,
+        message: (code === 0 ? out.trim() : err.trim()) || (code === 0 ? 'Shortcuts installed.' : 'Shortcut install failed.'),
+      });
+    });
+    child.on('error', (e) => resolve({ ok: false, message: String(e) }));
+  });
+}
+
+function scheduleBackendRestart(exitCode) {
+  if (quitting || manualBackendStop) return;
+  const now = Date.now();
+  backendRestartTimestamps = backendRestartTimestamps.filter((ts) => now - ts < WATCHDOG_WINDOW_MS);
+  if (backendRestartTimestamps.length >= WATCHDOG_MAX_RESTARTS) {
+    sendToRenderer('pill:backend-status', {
+      status: 'crashed',
+      detail: `Bridge exited (${exitCode}) and exceeded auto-restart limit. Click Restart Bridge in Tray.`,
+    });
+    return;
+  }
+  const attemptIdx = backendRestartTimestamps.length;
+  const delayMs = WATCHDOG_BACKOFF_MS[Math.min(attemptIdx, WATCHDOG_BACKOFF_MS.length - 1)];
+  backendRestartTimestamps.push(now);
+  sendToRenderer('pill:backend-status', {
+    status: 'restarting',
+    attempt: attemptIdx + 1,
+    delayMs,
+    detail: `Bridge exited unexpectedly (${exitCode}). Restarting in ${Math.round(delayMs / 1000)}s…`,
+  });
+  if (backendRestartTimer) clearTimeout(backendRestartTimer);
+  backendRestartTimer = setTimeout(async () => {
+    backendRestartTimer = null;
+    if (quitting || manualBackendStop) return;
+    startBackendIfNeeded();
+    const ok = await waitForBackend(12000);
+    sendToRenderer('pill:backend-status', {
+      status: ok ? 'running' : 'crashed',
+      detail: ok ? 'Bridge recovered cleanly.' : 'Bridge failed to recover.',
+    });
+  }, delayMs);
+}
+
 function startBackendIfNeeded() {
   const backendDir = path.resolve(__dirname, '..', '..', 'backend');
   const pythonExe = path.join(backendDir, '.venv', 'Scripts', 'python.exe');
@@ -213,13 +323,15 @@ function startBackendIfNeeded() {
     return;
   }
 
-  backendProc = spawn(
+  manualBackendStop = false;
+  const logFd = openRotatingBackendLog();
+  const proc = spawn(
     pythonExe,
     ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(bridgePort), '--log-level', 'warning'],
     {
       cwd: backendDir,
       windowsHide: true,
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', logFd],
       env: {
         ...process.env,
         PILL_BRIDGE_CAPABILITY: LAUNCH_CAPABILITY,
@@ -228,12 +340,24 @@ function startBackendIfNeeded() {
       },
     }
   );
-  backendProc.on('exit', () => {
-    backendProc = null;
+  backendProc = proc;
+  if (typeof logFd === 'number') {
+    try { fs.closeSync(logFd); } catch {}
+  }
+  proc.on('exit', (code) => {
+    if (backendProc === proc) {
+      backendProc = null;
+      scheduleBackendRestart(code ?? -1);
+    }
   });
 }
 
 function stopBackend() {
+  manualBackendStop = true;
+  if (backendRestartTimer) {
+    clearTimeout(backendRestartTimer);
+    backendRestartTimer = null;
+  }
   if (!backendProc || backendProc.killed) return;
   const pid = backendProc.pid;
   backendProc = null;
@@ -242,6 +366,18 @@ function stopBackend() {
   } else if (pid) {
     try { process.kill(pid, 'SIGTERM'); } catch {}
   }
+}
+
+async function restartBackendManually() {
+  stopBackend();
+  await new Promise((r) => setTimeout(r, 400));
+  backendRestartTimestamps = [];
+  startBackendIfNeeded();
+  const ok = await waitForBackend(12000);
+  sendToRenderer('pill:backend-status', {
+    status: ok ? 'running' : 'crashed',
+    detail: ok ? 'Bridge restarted.' : 'Bridge restart failed.',
+  });
 }
 
 function computeTargetBounds() {
@@ -389,7 +525,9 @@ function createWindow() {
   });
 
   mainWindow.once('ready-to-show', () => {
-    mainWindow.show();
+    if (!START_HIDDEN) {
+      mainWindow.show();
+    }
   });
 
   mainWindow.on('close', (e) => {
@@ -403,19 +541,33 @@ function createWindow() {
   mainWindow.loadURL(targetUrl);
 }
 
-function createTray() {
-  tray = new Tray(buildTrayIcon());
-  tray.setToolTip('Gemini Live — Windows Control Pill');
+function refreshTrayMenu() {
+  if (!tray) return;
   const menu = Menu.buildFromTemplate([
     { label: 'Show / Hide Pill  (Ctrl+Shift+L)', click: () => toggleVisibility() },
     { label: 'Toggle Expand', click: () => { isExpanded = !isExpanded; applyWindowSize(); sendToRenderer('pill:state', { expanded: isExpanded }); } },
     { label: 'Reset Position', click: () => resetPillPosition() },
+    { type: 'separator' },
+    {
+      label: 'Start with Windows (Tray)',
+      type: 'checkbox',
+      checked: getAutostartEnabled(),
+      click: (item) => setAutostartEnabled(item.checked),
+    },
+    { label: 'Install Start Menu & Desktop Shortcuts', click: () => { void installDesktopShortcuts(); } },
+    { label: 'Restart Local Bridge', click: () => { void restartBackendManually(); } },
     { type: 'separator' },
     { label: 'Emergency Stop  (Ctrl+Alt+Bksp)', click: () => triggerEmergencyStop() },
     { type: 'separator' },
     { label: 'Quit', click: () => { quitting = true; app.quit(); } },
   ]);
   tray.setContextMenu(menu);
+}
+
+function createTray() {
+  tray = new Tray(buildTrayIcon());
+  tray.setToolTip('Gemini Live — Windows Control Pill');
+  refreshTrayMenu();
   tray.on('click', () => toggleVisibility());
 }
 
@@ -567,6 +719,21 @@ function registerIpc() {
   ipcMain.handle('pill:reset-position', (event) => {
     if (!isTrustedIpcSender(event)) return;
     resetPillPosition();
+  });
+
+  ipcMain.handle('pill:get-autostart', (event) => {
+    if (!isTrustedIpcSender(event)) return { enabled: false };
+    return { enabled: getAutostartEnabled() };
+  });
+
+  ipcMain.handle('pill:set-autostart', (event, enabled) => {
+    if (!isTrustedIpcSender(event)) return { enabled: false };
+    return { enabled: setAutostartEnabled(Boolean(enabled)) };
+  });
+
+  ipcMain.handle('pill:install-shortcuts', (event) => {
+    if (!isTrustedIpcSender(event)) return { ok: false, message: 'Untrusted origin.' };
+    return installDesktopShortcuts();
   });
 }
 

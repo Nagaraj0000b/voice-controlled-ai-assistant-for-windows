@@ -163,6 +163,85 @@ _GOAL_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
+_FULL_MONITOR_GOAL_HINTS: tuple[str, ...] = (
+    "taskbar",
+    "start menu",
+    "system tray",
+    "desktop",
+    "switch window",
+    "switch to",
+    "alt+tab",
+    "notification",
+    "wallpaper",
+)
+
+CaptureScope = Literal["auto", "window", "monitor"]
+
+
+def compute_smart_window_rect(
+    goal: str,
+    window_rect: RectPx | None,
+    monitor: MonitorInfo,
+    *,
+    capture_scope: CaptureScope = "auto",
+) -> RectPx:
+    """Choose between active-window smart crop and full-monitor capture safely.
+
+    Strategy:
+        - Returns the full monitor rect when `capture_scope == "monitor"`, when no
+          valid foreground window rect is available, or when an `"auto"` goal targets
+          shell/cross-app regions (taskbar, Start menu, desktop, switching windows).
+        - Clamps `window_rect` strictly inside `monitor` (preserving negative-origin
+          multi-monitor coordinates).
+        - In `"auto"` mode, activates window cropping when the active window is at
+          least `420x300` px and occupies `< 85%` of the monitor area (so windowed
+          dense apps like Blender/VS Code/Excel get crisp 1:1 pixels instead of
+          shrinking across the whole display).
+    """
+    mon_rect = RectPx(monitor.left, monitor.top, monitor.width, monitor.height)
+    if capture_scope == "monitor" or window_rect is None:
+        return mon_rect
+
+    low_goal = (goal or "").strip().lower()
+    if capture_scope == "auto" and any(hint in low_goal for hint in _FULL_MONITOR_GOAL_HINTS):
+        return mon_rect
+
+    left = max(mon_rect.left, window_rect.left)
+    top = max(mon_rect.top, window_rect.top)
+    right = min(mon_rect.right, window_rect.right)
+    bottom = min(mon_rect.bottom, window_rect.bottom)
+    w = right - left
+    h = bottom - top
+    if w <= 0 or h <= 0:
+        return mon_rect
+
+    if capture_scope == "window":
+        return RectPx(left, top, w, h) if (w >= 200 and h >= 200) else mon_rect
+
+    mon_area = max(1, mon_rect.width * mon_rect.height)
+    win_area = w * h
+    if w >= 420 and h >= 300 and (win_area / float(mon_area)) < 0.85:
+        return RectPx(left, top, w, h)
+    return mon_rect
+
+
+def compute_zoom_rect(
+    px: int,
+    py: int,
+    monitor: MonitorInfo,
+    *,
+    zoom_factor: float = 2.0,
+) -> RectPx:
+    """Compute a clamped 2x zoom viewport centered on physical pixel `(px, py)`."""
+    factor = max(1.5, min(4.0, float(zoom_factor)))
+    zw = max(320, min(monitor.width, int(round(monitor.width / factor))))
+    zh = max(240, min(monitor.height, int(round(monitor.height / factor))))
+    left = int(round(px - zw / 2.0))
+    top = int(round(py - zh / 2.0))
+    left = max(monitor.left, min(monitor.left + monitor.width - zw, left))
+    top = max(monitor.top, min(monitor.top + monitor.height - zh, top))
+    return RectPx(left, top, zw, zh)
+
 
 class _RouteUnavailableError(RuntimeError):
     """Raised ONLY before any mutation when a Gemini model/route fails with a retryable/unavailable error."""
@@ -187,9 +266,49 @@ class ComputerUseAgent:
             time.sleep(min(0.05, max(0.0, deadline - time.perf_counter())))
         return not (self.controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()))
 
-    def _capture_frame(self, monitor_index: int) -> tuple[bytes, Image.Image | None, int, int, float]:
-        """Capture a lossless PNG frame for Computer Use (Gemini strictly requires `image/png`)."""
+    def _get_window_rect(self, hwnd: int) -> RectPx | None:
+        """Return physical `RectPx` for a live Windows HWND (or None if unavailable/mocked)."""
+        if not hwnd or not isinstance(self.controller, Win32Controller):
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            rc = wintypes.RECT()
+            if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                return None
+            w = int(rc.right) - int(rc.left)
+            h = int(rc.bottom) - int(rc.top)
+            if w <= 0 or h <= 0:
+                return None
+            return RectPx(int(rc.left), int(rc.top), w, h)
+        except Exception:
+            return None
+
+    def _capture_frame(
+        self,
+        monitor_index: int,
+        *,
+        crop_rect: RectPx | None = None,
+        monitor: MonitorInfo | None = None,
+    ) -> tuple[bytes, Image.Image | None, int, int, float]:
+        """Capture a lossless PNG frame for Computer Use (Gemini strictly requires `image/png`).
+
+        When `crop_rect` is a strict sub-region of `monitor`, captures only that
+        physical `RectPx` (active-window smart crop or 2x click-zoom viewport) so
+        small toolbar buttons render with 2x-4x higher pixel clarity.
+        """
         t0 = time.perf_counter()
+        is_subrect = (
+            crop_rect is not None
+            and monitor is not None
+            and (
+                crop_rect.left != monitor.left
+                or crop_rect.top != monitor.top
+                or crop_rect.width != monitor.width
+                or crop_rect.height != monitor.height
+            )
+        )
         # Support unit-test stubs that specifically mock `capture_jpeg`
         capture_jpeg_fn = getattr(self.controller.screen, "capture_jpeg", None)
         if capture_jpeg_fn is not None and type(capture_jpeg_fn).__module__.startswith("unittest.mock"):
@@ -204,6 +323,18 @@ class ComputerUseAgent:
             rgb: Image.Image | None = None
             try:
                 rgb = Image.open(io.BytesIO(raw)).convert("RGB")
+                if is_subrect and crop_rect is not None and monitor is not None:
+                    sx = rgb.width / float(max(1, monitor.width))
+                    sy = rgb.height / float(max(1, monitor.height))
+                    x1 = max(0, min(rgb.width - 1, int((crop_rect.left - monitor.left) * sx)))
+                    y1 = max(0, min(rgb.height - 1, int((crop_rect.top - monitor.top) * sy)))
+                    x2 = max(x1 + 1, min(rgb.width, int(round((crop_rect.right - monitor.left) * sx))))
+                    y2 = max(y1 + 1, min(rgb.height, int(round((crop_rect.bottom - monitor.top) * sy))))
+                    rgb = rgb.crop((x1, y1, x2, y2))
+                    buf = io.BytesIO()
+                    rgb.save(buf, format="PNG", compress_level=1)
+                    raw = buf.getvalue()
+                    return raw, rgb, rgb.width, rgb.height, round((time.perf_counter() - t0) * 1000.0, 2)
                 if not raw.startswith(b"\x89PNG"):
                     buf = io.BytesIO()
                     rgb.save(buf, format="PNG", compress_level=1)
@@ -211,6 +342,14 @@ class ComputerUseAgent:
             except Exception:
                 rgb = None
             return raw, rgb, frame.width, frame.height, round((time.perf_counter() - t0) * 1000.0, 2)
+
+        if is_subrect and crop_rect is not None and hasattr(self.controller.screen, "capture_rect_png_bytes"):
+            return self.controller.screen.capture_rect_png_bytes(
+                crop_rect,
+                monitor=monitor,
+                max_width=1280,
+                compress_level=1,
+            )
 
         return self.controller.screen.capture_png_bytes(
             monitor_index=monitor_index,
@@ -251,18 +390,26 @@ class ComputerUseAgent:
         return "\n".join(hints), round((time.perf_counter() - t0) * 1000.0, 2)
 
     @staticmethod
-    def _action_roi(name: str, args: dict[str, Any], monitor: MonitorInfo, image: Image.Image) -> RectPx | None:
+    def _action_roi(
+        name: str,
+        args: dict[str, Any],
+        monitor: MonitorInfo,
+        image: Image.Image,
+        *,
+        source_rect: RectPx | None = None,
+    ) -> RectPx | None:
+        rect = source_rect or RectPx(monitor.left, monitor.top, monitor.width, monitor.height)
         try:
-            action = validate_desktop_action(name, args, RectPx(monitor.left, monitor.top, monitor.width, monitor.height))
+            action = validate_desktop_action(name, args, rect)
         except ValueError:
             return None
         if action.pixel_x is None or action.pixel_y is None:
             return None
-        x = int((action.pixel_x - monitor.left) * image.width / monitor.width)
-        y = int((action.pixel_y - monitor.top) * image.height / monitor.height)
+        x = int((action.pixel_x - rect.left) * image.width / max(1, rect.width))
+        y = int((action.pixel_y - rect.top) * image.height / max(1, rect.height))
         radius = 64 if action.kind in ("scroll", "drag") else 36
-        x2 = int((action.pixel_x2 - monitor.left) * image.width / monitor.width) if action.pixel_x2 is not None else x
-        y2 = int((action.pixel_y2 - monitor.top) * image.height / monitor.height) if action.pixel_y2 is not None else y
+        x2 = int((action.pixel_x2 - rect.left) * image.width / max(1, rect.width)) if action.pixel_x2 is not None else x
+        y2 = int((action.pixel_y2 - rect.top) * image.height / max(1, rect.height)) if action.pixel_y2 is not None else y
         left, top = max(0, min(x, x2) - radius), max(0, min(y, y2) - radius)
         right, bottom = min(image.width, max(x, x2) + radius + 1), min(image.height, max(y, y2) + radius + 1)
         return RectPx(left, top, right - left, bottom - top)
@@ -275,10 +422,11 @@ class ComputerUseAgent:
         cancel_event: threading.Event | None,
         *,
         arbiter: InputArbiter | None = None,
+        source_rect: RectPx | None = None,
     ) -> tuple[ActionStatus, EffectStatus, dict[str, Any], float]:
         """Validate schema strictly (Phase 3) and execute one desktop action."""
         fn = name.strip().lower()
-        source_rect = RectPx(monitor.left, monitor.top, monitor.width, monitor.height)
+        source_rect = source_rect or RectPx(monitor.left, monitor.top, monitor.width, monitor.height)
 
         if (cancel_event and cancel_event.is_set()) or self.controller._abort_event.is_set():
             return "ignored", "none", {"status": "cancelled"}, 0.0
@@ -590,6 +738,7 @@ class ComputerUseAgent:
         safety_mode: SafetyMode,
         speed_mode: Literal["turbo", "balanced", "precise"] = "turbo",
         action_speed: Literal["deliberate", "balanced", "fast"] | None = None,
+        capture_scope: CaptureScope = "auto",
         memory_context: str = "",
         arbiter: InputArbiter | None = None,
         goal_oracle: Callable[[], bool] | None = None,
@@ -640,9 +789,20 @@ class ComputerUseAgent:
         provider = create_provider(route, api_key=api_key)
         trace.set_route(model=model, mode=provider.route_name, api_version=provider.api_version)
 
+        # Pillar 3: Active-Window Smart Crop (uses crisp 1:1 window capture when working in windowed apps)
+        full_monitor_rect = RectPx(monitor.left, monitor.top, monitor.width, monitor.height)
+        base_source_rect = compute_smart_window_rect(
+            goal,
+            self._get_window_rect(initial_hwnd),
+            monitor,
+            capture_scope=capture_scope,
+        )
+        active_source_rect = base_source_rect
+        zoom_active = False
+
         # Parallel Turn-0 capture + UIA inspection saves ~60-150ms immediately
         with ThreadPoolExecutor(max_workers=2) as pool:
-            cap_fut = pool.submit(self._capture_frame, monitor.index)
+            cap_fut = pool.submit(self._capture_frame, monitor.index, crop_rect=active_source_rect, monitor=monitor)
             uia_fut = pool.submit(self._gather_ui_context_hint)
             raw_img, prev_rgb, img_w, img_h, cap_ms = cap_fut.result()
             ui_hint, ins_ms = uia_fut.result()
@@ -662,9 +822,14 @@ class ComputerUseAgent:
         if memory_context and memory_context.strip():
             memory_block = f"\n<memory>\n{memory_context.strip()[:1200]}\n</memory>"
 
+        crop_note = (
+            f" [Cropped to active window {active_source_rect.width}x{active_source_rect.height}px — 0..999 maps onto this window]"
+            if active_source_rect != full_monitor_rect
+            else ""
+        )
         initial_prompt = (
             f"Goal: {goal}{checkpoint_note}{memory_block}\n"
-            f"Screen: monitor {monitor.index} ({monitor.width}x{monitor.height}, encoded {img_w}x{img_h}).\n"
+            f"Screen: monitor {monitor.index} ({monitor.width}x{monitor.height}, encoded {img_w}x{img_h}){crop_note}.\n"
             f"{ui_hint}\n"
             "Inspect the screenshot and execute the necessary GUI actions step-by-step."
         )
@@ -1181,7 +1346,12 @@ class ComputerUseAgent:
                     before_rgb = prev_rgb
                     try:
                         act_status, act_effect, action_res, settle_sec = self._execute_action(
-                            fn_name, fn_args, monitor, cancel_event, arbiter=arbiter,
+                            fn_name,
+                            fn_args,
+                            monitor,
+                            cancel_event,
+                            arbiter=arbiter,
+                            source_rect=active_source_rect,
                         )
                     except Exception as exc:
                         diag = extract_provider_diagnostic(exc, stage="execute", extra_secrets=extra_secrets)
@@ -1229,7 +1399,7 @@ class ComputerUseAgent:
                     trace.emit("inject", turn=turn_num, call_index=c_idx, action_id=action_id, action=fn_name, action_status=act_status, effect=act_effect, duration_ms=inj_ms)
 
                     # v0.7.0 Event-driven fast settle (exits early at ~50-95ms once UI stabilizes)
-                    if speed_mode == "turbo" and settle_sec > 0.05 and c_idx == len(calls) - 1:
+                    if active_source_rect == full_monitor_rect and speed_mode == "turbo" and settle_sec > 0.05 and c_idx == len(calls) - 1:
                         raw_img, prev_rgb, img_w, img_h, cap_ms = self._wait_for_ui_settle(
                             before_rgb, monitor.index, settle_sec, cancel_event
                         )
@@ -1238,7 +1408,9 @@ class ComputerUseAgent:
                     else:
                         if not self._interruptible_sleep(min(settle_sec, 0.08) if (speed_mode == "turbo" and c_idx + 1 < len(calls)) else settle_sec, cancel_event):
                             return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled", pending=pending_action)
-                        raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(monitor.index)
+                        raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(
+                            monitor.index, crop_rect=active_source_rect, monitor=monitor
+                        )
                     last_cap_ms = cap_ms
                     trace.emit("capture", turn=turn_num, call_index=c_idx, action_id=action_id, duration_ms=cap_ms, image_width=img_w, image_height=img_h, jpeg_bytes=len(raw_img))
                     after_hwnd = self.controller._get_active_hwnd()
@@ -1251,10 +1423,10 @@ class ComputerUseAgent:
                     evidence: str | None = None
                     target_roi = None
                     if before_rgb is not None and prev_rgb is not None and before_rgb.size == prev_rgb.size:
-                        target_roi = self._action_roi(fn_name, fn_args, monitor, prev_rgb)
+                        target_roi = self._action_roi(fn_name, fn_args, monitor, prev_rgb, source_rect=active_source_rect)
                         full_roi = target_roi or RectPx(0, 0, prev_rgb.width, prev_rgb.height)
                         # Mask top floating pill band (0..64px) so Pill progress text never counts as screen progress!
-                        pill_mask = (RectPx(0, 0, prev_rgb.width, min(68, prev_rgb.height)),)
+                        pill_mask = (RectPx(0, 0, prev_rgb.width, min(68, prev_rgb.height)),) if active_source_rect.top == monitor.top else ()
                         diff = verify_roi_change(before_rgb, prev_rgb, full_roi, mask_rects=pill_mask, min_changed_ratio=0.01 if target_roi else 0.002)
                         roi_fp = diff.roi_fingerprint
                         made_progress = diff.changed
@@ -1276,6 +1448,39 @@ class ComputerUseAgent:
                     elif act_status == "verified":
                         made_progress = True
                         evidence = "completed_locally"
+
+                    # Pillar 3: Auto-widen on foreground window switch, or 2x Click Zoom on unverified click!
+                    hwnd_switched = bool(initial_hwnd and after_hwnd and after_hwnd != initial_hwnd)
+                    if hwnd_switched and active_source_rect != full_monitor_rect:
+                        active_source_rect = full_monitor_rect
+                        zoom_active = False
+                        raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(
+                            monitor.index, crop_rect=active_source_rect, monitor=monitor
+                        )
+                        action_res["viewport_widened"] = "full_monitor"
+                    elif act_status == "verified" and zoom_active:
+                        active_source_rect = base_source_rect
+                        zoom_active = False
+                        raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(
+                            monitor.index, crop_rect=active_source_rect, monitor=monitor
+                        )
+                    elif (
+                        act_status == "unverified"
+                        and not zoom_active
+                        and c_idx == len(calls) - 1
+                        and isinstance(action_res.get("pixel"), list)
+                        and len(action_res["pixel"]) == 2
+                    ):
+                        px_z, py_z = int(action_res["pixel"][0]), int(action_res["pixel"][1])
+                        active_source_rect = compute_zoom_rect(px_z, py_z, monitor, zoom_factor=2.0)
+                        zoom_active = True
+                        raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(
+                            monitor.index, crop_rect=active_source_rect, monitor=monitor
+                        )
+                        action_res["viewport_zoomed"] = True
+                        action_res["viewport_note"] = (
+                            f"2x zoomed crop around ({px_z},{py_z}); 0..999 now maps to this close-up region."
+                        )
 
                     if act_status == "verified":
                         verified_actions += 1
@@ -1375,6 +1580,7 @@ class ComputerUseAgent:
         safety_mode: SafetyMode = "tiered",
         speed_mode: Literal["turbo", "balanced", "precise"] = "turbo",
         action_speed: Literal["deliberate", "balanced", "fast"] | None = None,
+        capture_scope: CaptureScope = "auto",
         memory_context: str = "",
         arbiter: InputArbiter | None = None,
         goal_oracle: Callable[[], bool] | None = None,
@@ -1456,6 +1662,7 @@ class ComputerUseAgent:
                     safety_mode=safety_mode,
                     speed_mode=speed_mode,
                     action_speed=action_speed,
+                    capture_scope=capture_scope,
                     memory_context=memory_context,
                     arbiter=arbiter,
                     goal_oracle=goal_oracle,

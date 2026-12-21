@@ -130,6 +130,8 @@ import type {
   MemoryStats,
   PrivacyShieldStatus,
   ReaToolStatus,
+  Routine,
+  RoutineStep,
   UserPreferences,
   WorkflowMacro,
 } from '../types/app';
@@ -738,6 +740,48 @@ export class WindowsBridgeClient {
       throw new Error(`Token rotation failed (${res.status}).`);
     }
     return (await res.json()) as BrowserExtStatus;
+  }
+
+  async listRoutines(): Promise<Routine[]> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/routines`);
+    if (!res.ok) return [];
+    const body = (await res.json()) as { routines?: Routine[] };
+    return Array.isArray(body.routines) ? body.routines : [];
+  }
+
+  async saveRoutine(input: {
+    id?: string;
+    name: string;
+    trigger_phrases?: string[];
+    steps: RoutineStep[];
+    icon?: Routine['icon'];
+  }): Promise<Routine> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/routines`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
+    }
+    const body = (await res.json()) as { routine: Routine };
+    return body.routine;
+  }
+
+  async deleteRoutine(id: string): Promise<void> {
+    await fetch(`${BRIDGE_HTTP_URL}/api/routines/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async runRoutine(id: string): Promise<{ ok: boolean; summary: string; elapsed_ms?: number }> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/routines/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
+    }
+    return (await res.json()) as { ok: boolean; summary: string; elapsed_ms?: number };
   }
 
   async listWorkflows(): Promise<WorkflowMacro[]> {

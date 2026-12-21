@@ -175,6 +175,17 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
     })
     .strict(),
 
+  routine_manage: z
+    .object({
+      action: z.enum(['list', 'run', 'save', 'delete']),
+      name: z.string().max(120).optional(),
+      id: z.string().max(64).optional(),
+      trigger_phrases: z.array(z.string().max(80)).max(12).optional(),
+      steps: z.array(z.record(z.unknown())).max(20).optional(),
+      icon: z.enum(['paint', 'browser', 'scan', 'layout', 'settings', 'zap']).optional(),
+    })
+    .strict(),
+
   inspect_app_capabilities: z
     .object({
       title_or_process: z.string().max(200).optional(),
@@ -265,6 +276,7 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
       allow_server_storage: z.boolean().optional(),
       speed_mode: z.enum(['turbo', 'balanced', 'precise']).optional(),
       action_speed: z.enum(['deliberate', 'balanced', 'fast']).optional(),
+      capture_scope: z.enum(['auto', 'window', 'monitor']).optional(),
       task_id: z.string().max(64).nullable().optional(),
       resume: z.boolean().optional(),
     })
@@ -610,6 +622,10 @@ export function formatToolVerb(toolName: string, args: Record<string, unknown>):
           : 'Typing in page…';
     case 'memory_manage':
       return `Memory: ${String(args.action ?? 'update')}…`;
+    case 'routine_manage':
+      return args.action === 'run'
+        ? `Routine: ${String(args.name ?? 'running').slice(0, 20)}…`
+        : `Routines: ${String(args.action ?? 'list')}…`;
     case 'inspect_app_capabilities':
       return `Mapping ${String(args.title_or_process ?? 'app')}…`;
     case 'uia_set_value':
@@ -759,6 +775,23 @@ const BASE_TOOL_DECLARATIONS = [
         content: { type: 'STRING', description: 'Concise factual content to remember.' },
         query: { type: 'STRING', description: 'Search query when action="search".' },
         app_process: { type: 'STRING', description: 'Optional process name (e.g. code.exe).' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'routine_manage',
+    description:
+      'Run, save, list, or delete Deterministic One-Voice Routines — local multi-step workflows (launch_app, open_url, web_search, focus_window, browser_switch_tab, browser_act, click_ui_element, keyboard_hotkey, keyboard_type, wait) that execute in <1s with zero vision latency.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['list', 'run', 'save', 'delete'] },
+        name: { type: 'STRING', description: 'Routine name or spoken trigger phrase (e.g. "morning setup").' },
+        id: { type: 'STRING', description: 'Optional routine ID.' },
+        trigger_phrases: { type: 'ARRAY', items: { type: 'STRING' } },
+        steps: { type: 'ARRAY', items: { type: 'OBJECT' }, description: 'Array of {kind, args, label?, delay_ms?, fallback_goal?}.' },
+        icon: { type: 'STRING', enum: ['paint', 'browser', 'scan', 'layout', 'settings', 'zap'] },
       },
       required: ['action'],
     },
@@ -1294,6 +1327,7 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     '   - Drawing in Paint or an active canvas -> draw_in_canvas(subject="...").',
     '   - Multi-step GUI workflows across any app -> computer_use(goal="...").',
     '   - User preferences, recurring facts, or "remember this" -> memory_manage (never store passwords, API keys, or card numbers).',
+    '   - Repeatable multi-step routines ("run my morning setup", "save this as a routine") -> routine_manage (runs locally in <1s).',
     '5. For on-screen annotations, use draw_on_screen (action="text_box" with auto_fit=true for large readable callouts; set_overlay_theme to customize colors).',
     '6. Keep spoken replies concise (1-2 short sentences). If the user corrects a misheard word, execute the corrected action cleanly.',
   ];

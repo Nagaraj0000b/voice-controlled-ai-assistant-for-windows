@@ -217,3 +217,36 @@ export interface BrowserExtStatus {
   extension_dir: string;
   pairing_token?: string;
 }
+
+export interface RoutineStep {
+  kind:
+    | 'launch_app'
+    | 'focus_window'
+    | 'open_url'
+    | 'web_search'
+    | 'browser_switch_tab'
+    | 'browser_act'
+    | 'click_ui_element'
+    | 'uia_set_value'
+    | 'keyboard_hotkey'
+    | 'keyboard_type'
+    | 'wait'
+    | 'computer_use_step';
+  args: Record<string, unknown>;
+  label?: string;
+  delay_ms?: number;
+  optional?: boolean;
+  fallback_goal?: string | null;
+}
+
+export interface Routine {
+  id: string;
+  name: string;
+  trigger_phrases: string[];
+  steps: RoutineStep[];
+  icon: 'paint' | 'browser' | 'scan' | 'layout' | 'settings' | 'zap';
+  run_count: number;
+  last_run_utc: string | null;
+  created_utc: string;
+  updated_utc: string;
+}

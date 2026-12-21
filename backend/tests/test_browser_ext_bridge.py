@@ -98,13 +98,15 @@ def test_web_search_same_tab_uses_extension_when_connected() -> None:
     """When extension is connected, `web_search(same_tab=True)` routes through `navigate_tab_sync`."""
     from app.schemas import ToolExecutionRequest
 
+    import uuid
+
     runtime.controller.clear_emergency_stop()
     runtime.run_manager.rearm_emergency_stop()
     with patch.object(runtime.browser_ext, "navigate_tab_sync", return_value={"ok": True, "tab_id": 77, "via": "extension"}) as mock_nav:
         with patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _self: True)):
             res = runtime.execute_tool_sync(
                 ToolExecutionRequest(
-                    request_id="req_ext_ws_1",
+                    request_id=f"req_ext_ws_{uuid.uuid4().hex[:8]}",
                     tool_name="web_search",
                     args={"query": "lofi beats", "engine": "youtube", "same_tab": True},
                 )

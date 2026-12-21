@@ -379,6 +379,7 @@ class ComputerUseArgs(BaseModel):
     resume: bool = Field(default=False)
     speed_mode: Literal["turbo", "balanced", "precise"] = "turbo"
     action_speed: Literal["deliberate", "balanced", "fast"] | None = None
+    capture_scope: Literal["auto", "window", "monitor"] = "auto"
 
 
 class DrawInCanvasArgs(BaseModel):
@@ -731,6 +732,19 @@ class BrowserActArgs(BaseModel):
     text: str | None = Field(default=None, max_length=2000)
     press_enter: bool = False
     clear_first: bool = True
+
+
+class RoutineManageArgs(BaseModel):
+    """Arguments for managing or executing Deterministic One-Voice Routines (v1.2.0)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["list", "run", "save", "delete"]
+    name: str | None = Field(default=None, max_length=120)
+    id: str | None = Field(default=None, max_length=64)
+    trigger_phrases: list[str] = Field(default_factory=list, max_length=12)
+    steps: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    icon: Literal["paint", "browser", "scan", "layout", "settings", "zap"] = "zap"
 
 
 # ---------------------------------------------------------------------------

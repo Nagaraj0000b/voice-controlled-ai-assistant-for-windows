@@ -52,6 +52,8 @@ import type {
   MemoryResetScope,
   MemoryStats,
   ReaToolStatus,
+  Routine,
+  RoutineStep,
   SessionTelemetry,
   UserPreferences,
   WorkflowMacro,
@@ -166,6 +168,13 @@ export interface CommandSheetProps {
   browserExtStatus: BrowserExtStatus | null;
   onRefreshBrowserExt: () => void;
   onRotateBrowserExtToken: () => void;
+  routines: Routine[];
+  onRunRoutine: (id: string) => void;
+  onCreateQuickRoutine: (name: string, steps: RoutineStep[]) => void;
+  onDeleteRoutine: (id: string) => void;
+  autostartEnabled: boolean;
+  onToggleAutostart: (enabled: boolean) => void;
+  onInstallShortcuts: () => void;
   onEmergencyStop: () => void;
   onQuit: () => void;
 }
@@ -223,6 +232,9 @@ export function CommandSheet(props: CommandSheetProps) {
   const [macroLabel, setMacroLabel] = useState('');
   const [macroPrompt, setMacroPrompt] = useState('');
   const [memorySearch, setMemorySearch] = useState('');
+  const [routineName, setRoutineName] = useState('');
+  const [routineTarget, setRoutineTarget] = useState('');
+  const [routineKind, setRoutineKind] = useState<'open_url' | 'launch_app' | 'web_search'>('open_url');
   const [customDraft, setCustomDraft] = useState(props.preferences.custom_instructions);
   const endRef = useRef<HTMLDivElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
@@ -1391,6 +1403,90 @@ export function CommandSheet(props: CommandSheetProps) {
                   </button>
                 </div>
               </div>
+
+              {/* v1.2.0 Deterministic One-Voice Routines */}
+              <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/70 p-2 text-[10px]">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1 font-medium uppercase tracking-wider text-zinc-400">
+                    <Zap className="h-3 w-3 text-amber-300" />
+                    One-Voice Routines ({props.routines.length})
+                  </span>
+                  <span className="font-mono text-[9px] text-zinc-500">&lt;1s local</span>
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={routineName}
+                    onChange={(e) => setRoutineName(e.target.value)}
+                    placeholder="Name (e.g. Morning)"
+                    className="w-24 rounded border border-white/10 bg-zinc-950 px-1.5 py-0.5 text-[9px] text-zinc-200 placeholder:text-zinc-600 outline-none"
+                  />
+                  <select
+                    value={routineKind}
+                    onChange={(e) => setRoutineKind(e.target.value as 'open_url' | 'launch_app' | 'web_search')}
+                    className="rounded border border-white/10 bg-zinc-950 px-1 py-0.5 text-[9px] text-zinc-200 outline-none"
+                  >
+                    <option value="open_url">URL</option>
+                    <option value="launch_app">App</option>
+                    <option value="web_search">YouTube</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={routineTarget}
+                    onChange={(e) => setRoutineTarget(e.target.value)}
+                    placeholder={routineKind === 'open_url' ? 'youtube.com' : routineKind === 'launch_app' ? 'blender' : 'lofi beats'}
+                    className="min-w-0 flex-1 rounded border border-white/10 bg-zinc-950 px-1.5 py-0.5 text-[9px] text-zinc-200 placeholder:text-zinc-600 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const n = routineName.trim();
+                      const t = routineTarget.trim();
+                      if (!n || !t) return;
+                      const step: RoutineStep =
+                        routineKind === 'open_url'
+                          ? { kind: 'open_url', args: { url: t, same_tab: false }, label: `Open ${t}` }
+                          : routineKind === 'launch_app'
+                            ? { kind: 'launch_app', args: { target: t }, label: `Launch ${t}` }
+                            : { kind: 'web_search', args: { query: t, engine: 'youtube', same_tab: true }, label: `YouTube: ${t}` };
+                      props.onCreateQuickRoutine(n, [step]);
+                      setRoutineName('');
+                      setRoutineTarget('');
+                    }}
+                    className="rounded border border-white/10 bg-white/10 px-1.5 py-0.5 text-[9px] text-zinc-100 hover:bg-white/20"
+                  >
+                    Add
+                  </button>
+                </div>
+                {props.routines.length > 0 && (
+                  <div className="max-h-24 space-y-1 overflow-y-auto">
+                    {props.routines.slice(0, 8).map((r) => (
+                      <div key={r.id} className="flex items-center justify-between gap-1 rounded border border-white/[0.06] bg-zinc-950/70 px-1.5 py-0.5">
+                        <span className="truncate text-[10px] text-zinc-200" title={`${r.name} (${r.steps.length} steps)`}>
+                          {r.name} <span className="text-[9px] text-zinc-500">· {r.steps.length} step{r.steps.length === 1 ? '' : 's'}</span>
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => props.onRunRoutine(r.id)}
+                            className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] text-emerald-300 hover:bg-emerald-500/30"
+                          >
+                            Run
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => props.onDeleteRoutine(r.id)}
+                            className="rounded p-0.5 text-zinc-500 hover:text-red-400"
+                            title="Delete routine"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="space-y-1.5 border-t border-white/[0.08] pt-2.5 text-zinc-400">
@@ -1414,6 +1510,29 @@ export function CommandSheet(props: CommandSheetProps) {
                   className="h-3.5 w-3.5 accent-white"
                 />
               </label>
+              {window.pillBridge?.isElectron && (
+                <>
+                  <label className="flex cursor-pointer items-center justify-between">
+                    <span>Start with Windows (silent tray)</span>
+                    <input
+                      type="checkbox"
+                      checked={props.autostartEnabled}
+                      onChange={(e) => props.onToggleAutostart(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-emerald-400"
+                    />
+                  </label>
+                  <div className="flex items-center justify-between">
+                    <span>Console-free Windows shortcuts</span>
+                    <button
+                      type="button"
+                      onClick={props.onInstallShortcuts}
+                      className="rounded border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-200 hover:bg-white/15"
+                    >
+                      Install Start Menu & Desktop
+                    </button>
+                  </div>
+                </>
+              )}
               <div className="flex items-center justify-between">
                 <span>Pill dock position</span>
                 <div className="flex gap-1 rounded-md bg-white/[0.05] p-0.5">

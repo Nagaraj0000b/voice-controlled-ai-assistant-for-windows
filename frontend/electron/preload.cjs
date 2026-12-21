@@ -15,6 +15,9 @@ contextBridge.exposeInMainWorld('pillBridge', {
   hide: () => ipcRenderer.invoke('pill:hide'),
   quit: () => ipcRenderer.invoke('pill:quit'),
   resetPosition: () => ipcRenderer.invoke('pill:reset-position'),
+  getAutostart: () => ipcRenderer.invoke('pill:get-autostart'),
+  setAutostart: (enabled) => ipcRenderer.invoke('pill:set-autostart', Boolean(enabled)),
+  installShortcuts: () => ipcRenderer.invoke('pill:install-shortcuts'),
   onHotkey: (callback) => {
     const listener = (_event, action) => callback(action);
     ipcRenderer.on('pill:hotkey', listener);
@@ -24,5 +27,10 @@ contextBridge.exposeInMainWorld('pillBridge', {
     const listener = (_event, state) => callback(state);
     ipcRenderer.on('pill:state', listener);
     return () => ipcRenderer.removeListener('pill:state', listener);
+  },
+  onBackendStatus: (callback) => {
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on('pill:backend-status', listener);
+    return () => ipcRenderer.removeListener('pill:backend-status', listener);
   },
 });

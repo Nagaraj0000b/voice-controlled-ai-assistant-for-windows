@@ -196,7 +196,7 @@ def test_browser_task_defaults_independent_and_v100_rest_routes() -> None:
         h = client.get("/api/health")
         assert h.status_code == 200
         h_json = h.json()
-        assert h_json["version"] == BRIDGE_VERSION == "1.1.0"
+        assert h_json["version"] == BRIDGE_VERSION == "1.2.0"
         assert "preferences" in h_json
         assert "memory_stats" in h_json
         assert "rea_tools" in h_json
