@@ -57,16 +57,32 @@ from .computer_use_agent import (
 )
 from .effect_broker import authorize_effect, reduce_direct_tool_result
 from .events import RunEventHub
+from .experience_learner import (
+    SessionProcessRecorder,
+    classify_tool_error_lesson,
+    compile_browser_trajectory_to_playbook,
+    compile_cu_outcome_to_playbook,
+    compile_session_trace_to_playbook,
+    extract_domain,
+    extract_midrun_recovery_lessons,
+)
 from .browser_ext_bridge import BrowserExtensionBridge
 from .geometry import RectPx
 from .input_arbiter import InputArbiter, PreemptTrigger
 from .memory_store import (
+    ErrorLessonUpsertRequest,
     MemoryResetScope,
     MemoryStore,
     MemoryUpsertRequest,
+    PlaybookStep,
+    PlaybookUpsertRequest,
     RoutineStep,
     RoutineUpsertRequest,
     UserPreferences,
+)
+from .voice_approval import (
+    VoiceApprovalClassifyRequest,
+    classify_voice_approval,
 )
 from .outcomes import extract_provider_diagnostic, scrub_sensitive_text
 from .policy import evaluate_policy
@@ -101,6 +117,7 @@ from .schemas import (
     InspectUiArgs,
     KeyboardHotkeyArgs,
     KeyboardTypeArgs,
+    CalculatorComputeArgs,
     LaunchAppArgs,
     ListWindowsArgs,
     ManageWindowArgs,
@@ -133,7 +150,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.2.1"
+BRIDGE_VERSION = "1.3.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -185,8 +202,10 @@ class BridgeRuntime:
         self.clients: set[WebSocket] = set()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.hotkeys = GlobalHotkeyManager(on_hotkey=self._handle_global_hotkey)
+        self.process_recorder = SessionProcessRecorder()
         self._steer_lock = threading.Lock()
         self._steer_queue: dict[str, list[str]] = {}
+        self._steer_hints: dict[str, list[str]] = {}
         self._err_lock = threading.Lock()
         self._recent_errors: list[dict[str, Any]] = []
         self.apply_preferences(self.memory.get_preferences())
@@ -305,11 +324,16 @@ class BridgeRuntime:
     def push_steer(self, run_id: str, instruction: str) -> None:
         with self._steer_lock:
             self._steer_queue.setdefault(run_id, []).append(instruction)
+            self._steer_hints.setdefault(run_id, []).append(scrub_sensitive_text(instruction, max_len=200))
 
     def pop_steer(self, run_id: str) -> str | None:
         with self._steer_lock:
             q = self._steer_queue.get(run_id)
             return q.pop(0) if q else None
+
+    def pop_steer_hints(self, run_id: str) -> list[str]:
+        with self._steer_lock:
+            return self._steer_hints.pop(run_id, [])
 
     def _resolve_api_key(self, req: ToolExecutionRequest) -> str | None:
         if req.credential_id:
@@ -512,7 +536,7 @@ class BridgeRuntime:
             self.controller.set_active_generation(lease.generation)
             active_proc = self._get_active_process_name()
             prefs = self.memory.get_preferences()
-            memory_ctx = self.memory.recall_for_prompt(parsed.goal, app_process=active_proc or None)
+            memory_ctx = self.memory.build_execution_brief(parsed.goal, app_process=active_proc or None)
             route_decision = select_execution_route(parsed.goal, has_managed_browser=probe_playwright_available()[0], allow_host_assisted=False)
             if route_decision.route == "surface_unavailable" and route_decision.surface_kind == "browser":
                 data = {"state": "needs_user", "ok": False, "completed": False, "run_id": lease.run_id,
@@ -524,11 +548,30 @@ class BridgeRuntime:
                 return result
             if route_decision.route == "agent_browser" and "canvas" not in route_decision.reason.lower() and not parsed.resume and not parsed.task_id:
                 _on_step({"phase": "thinking", "intent": "Starting the independent Agent Browser", "step": 1})
+                b_mem_ctx = self.memory.build_execution_brief(parsed.goal, app_process="browser")
                 browser_data = self.browser_agent.run_task_sync(
                     goal=parsed.goal, owner_id=owner_id, run_id=lease.run_id, api_key=api_key,
                     max_turns=min(15, parsed.max_steps), cancel_event=lease.cancel_event,
-                    safety_mode=req.safety_mode, on_confirm=_on_confirm,
+                    safety_mode=req.safety_mode, memory_context=b_mem_ctx, on_confirm=_on_confirm,
                 )
+                b_dom = extract_domain(str(browser_data.get("url") or ""))
+                if str(browser_data.get("state")) == "succeeded" and browser_data.get("verified_steps"):
+                    pb_b = compile_browser_trajectory_to_playbook(
+                        parsed.goal, b_dom, list(browser_data.get("verified_steps") or []), str(browser_data.get("summary") or "")
+                    )
+                    if pb_b is not None:
+                        self.memory.upsert_playbook(pb_b)
+                for fstep in (browser_data.get("failed_steps") or [])[:3]:
+                    if isinstance(fstep, dict):
+                        self.memory.record_error_lesson(
+                            ErrorLessonUpsertRequest(
+                                app_process="browser",
+                                domain=b_dom,
+                                tool_name=f"browser_{fstep.get('op', 'act')}",
+                                error_pattern=str(fstep.get("detail") or "DOM action rejected")[:240],
+                                avoid_rule=f"Avoid browser {fstep.get('op', 'act')} on '{fstep.get('target_name') or 'element'}' when rejected.",
+                            )
+                        )
                 browser_data.update({"run_id": lease.run_id, "task_id": checkpoint.task_id, "mode": "agent_browser"})
                 state = str(browser_data.get("state", "failed"))
                 result = ToolExecutionResult(request_id=req.request_id, tool_name="computer_use", ok=state == "succeeded",
@@ -537,6 +580,73 @@ class BridgeRuntime:
                 self.events.append(lease.run_id, result.model_dump(), state=state, clear_approval=True, terminal_result=result.model_dump())
                 self.run_manager.finalize_lease(lease.run_id, status=state, terminal_result=result.model_dump())
                 return result
+
+            # v1.3.0 Graduated Playbook Replay: run verified deterministic playbooks locally in <1s
+            if not parsed.resume and not parsed.task_id:
+                replay_pb = self.memory.find_replayable_playbook(parsed.goal, app_process=active_proc)
+                if replay_pb is not None:
+                    det_steps = [s.deterministic_step for s in replay_pb.steps if s.deterministic_step is not None]
+                    if det_steps:
+                        from .memory_store import Routine as _Routine
+                        temp_routine = _Routine(
+                            id=replay_pb.id,
+                            name=replay_pb.name,
+                            trigger_phrases=replay_pb.trigger_phrases,
+                            steps=det_steps[:20],
+                            icon="zap",
+                            run_count=replay_pb.success_count,
+                            last_run_utc=replay_pb.last_run_utc,
+                            created_utc=replay_pb.created_utc,
+                            updated_utc=replay_pb.updated_utc,
+                        )
+                        _on_step({"phase": "acting", "intent": f"Replaying verified playbook: {replay_pb.name}", "step": 1})
+                        rp_res = self.routine_runner.run(
+                            temp_routine,
+                            api_key=api_key,
+                            safety_mode=req.safety_mode,
+                            cancel_event=lease.cancel_event,
+                            on_step=_on_step,
+                            on_confirm=_on_confirm,
+                        )
+                        if rp_res.get("ok"):
+                            self.memory.record_playbook_outcome(replay_pb.id, succeeded=True)
+                            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+                            out_rp = {
+                                "run_id": lease.run_id,
+                                "task_id": checkpoint.task_id,
+                                "state": "succeeded",
+                                "ok": True,
+                                "completed": True,
+                                "mode": "playbook_replay",
+                                "playbook_id": replay_pb.id,
+                                "summary": rp_res.get("summary") or f"Replayed verified playbook '{replay_pb.name}'.",
+                                "verified_actions": int(rp_res.get("completed_steps", 0)),
+                                "steps_taken": int(rp_res.get("completed_steps", 0)),
+                            }
+                            result = ToolExecutionResult(
+                                request_id=req.request_id,
+                                tool_name="computer_use",
+                                ok=True,
+                                execution_ms=elapsed,
+                                data=out_rp,
+                            )
+                            self.events.append(lease.run_id, result.model_dump(), state="succeeded", clear_approval=True, terminal_result=result.model_dump())
+                            self.run_manager.finalize_lease(lease.run_id, status="succeeded", terminal_result=result.model_dump())
+                            return result
+                        else:
+                            updated_pb = self.memory.record_playbook_outcome(replay_pb.id, succeeded=False)
+                            if updated_pb is not None and updated_pb.consecutive_failures >= 2:
+                                self.memory.record_error_lesson(
+                                    ErrorLessonUpsertRequest(
+                                        signature=f"playbook_drift:{replay_pb.id}",
+                                        app_process=active_proc,
+                                        tool_name="playbook_replay",
+                                        error_pattern=str(rp_res.get("summary") or "Playbook replay failed twice")[:240],
+                                        avoid_rule=f"Playbook '{replay_pb.name}' drifted and was auto-demoted; use visual CU instead.",
+                                    )
+                                )
+                            # Fall through cleanly to full Computer Use!
+
             cu_res = self.computer_use.run(
                 goal=parsed.goal,
                 api_key=api_key,
@@ -565,7 +675,8 @@ class BridgeRuntime:
             if cu_res.last_verified:
                 self.tasks.update(owner_id, checkpoint.task_id, verified_fact=cu_res.last_verified)
 
-            # v1.0.0 Verified-only procedural distillation & failure note recording
+            # v1.3.0 Verified-only procedural playbook distillation & error lesson recording
+            steer_hints = self.pop_steer_hints(lease.run_id)
             if cu_res.state == "succeeded" and cu_res.verified_actions >= 1:
                 steps_ok = [
                     f"{a.action}({a.intent[:48]})" for a in cu_res.actions if a.status == "verified"
@@ -576,13 +687,55 @@ class BridgeRuntime:
                     verified_steps=steps_ok,
                     outcome_summary=cu_res.summary,
                 )
-            elif cu_res.stopped_reason == "stuck":
-                self.memory.record_failure_note(
-                    goal=parsed.goal,
+                pb_req = compile_cu_outcome_to_playbook(parsed.goal, active_proc, cu_res)
+                if pb_req is not None:
+                    self.memory.upsert_playbook(pb_req)
+                    for ps in pb_req.steps[:4]:
+                        self.process_recorder.record(
+                            tool_name=ps.tool_or_action,
+                            args=ps.args,
+                            label=ps.label,
+                            target_name=ps.target_name,
+                            evidence=ps.expected_evidence,
+                            fallback_goal=ps.fallback_goal,
+                        )
+                for rec_lesson in extract_midrun_recovery_lessons(parsed.goal, active_proc, cu_res.actions):
+                    self.memory.record_error_lesson(rec_lesson)
+                self.memory.resolve_error_lesson(
+                    "",
                     app_process=active_proc,
-                    reason=cu_res.summary,
-                    failed_action=cu_res.actions[-1].action if cu_res.actions else None,
+                    resolution=f"Resolved via verified steps: {' -> '.join(steps_ok[:4])}"[:360],
                 )
+                for sh in steer_hints[:2]:
+                    self.memory.record_error_lesson(
+                        ErrorLessonUpsertRequest(
+                            signature=f"user_steer:{active_proc or 'global'}:{sh[:40].lower()}",
+                            app_process=active_proc,
+                            tool_name="computer_use",
+                            error_pattern=f"User corrected approach for: {parsed.goal[:90]}",
+                            avoid_rule=f"Follow user correction on similar tasks in {active_proc or 'active app'}.",
+                            resolution=sh,
+                        )
+                    )
+            elif cu_res.stopped_reason in ("stuck", "max_steps_reached") or cu_res.state in ("failed", "partial"):
+                if cu_res.stopped_reason == "stuck":
+                    self.memory.record_failure_note(
+                        goal=parsed.goal,
+                        app_process=active_proc,
+                        reason=cu_res.summary,
+                        failed_action=cu_res.actions[-1].action if cu_res.actions else None,
+                    )
+                err_code = cu_res.stopped_reason or cu_res.state
+                if err_code not in ("cancelled", "emergency_stopped", "rate_limited", "quota_exhausted", "timeout", "provider_5xx", "connection_error", "user_denied"):
+                    last_act = cu_res.actions[-1] if cu_res.actions else None
+                    self.memory.record_error_lesson(
+                        ErrorLessonUpsertRequest(
+                            app_process=active_proc,
+                            tool_name=last_act.action if last_act else "computer_use",
+                            error_pattern=f"{err_code}: {cu_res.summary[:200]}",
+                            avoid_rule=f"Avoid repeating stalled '{parsed.goal[:80]}' approach ({err_code}).",
+                        )
+                    )
 
             elapsed = round((time.perf_counter() - started) * 1000.0, 2)
             out_dict = cu_res.to_dict()
@@ -628,6 +781,7 @@ class BridgeRuntime:
             hb_stop.set()
             with self._steer_lock:
                 self._steer_queue.pop(lease.run_id, None)
+                self._steer_hints.pop(lease.run_id, None)
 
     def execute_tool_sync(
         self,
@@ -924,7 +1078,8 @@ class BridgeRuntime:
                         if parsed_bt.url:
                             time.sleep(0.75)
                         active_proc = self._get_active_process_name()
-                        mem_ctx = self.memory.recall_for_prompt(parsed_bt.goal, app_process=active_proc or None)
+                        b_dom = extract_domain(parsed_bt.url)
+                        mem_ctx = self.memory.build_execution_brief(parsed_bt.goal, app_process=active_proc or None, domain=b_dom or None)
 
                         def _bt_send_ws(payload: dict[str, Any]) -> None:
                             if websocket and self.loop and not self.loop.is_closed():
@@ -1028,6 +1183,8 @@ class BridgeRuntime:
                             }), self.loop)
                             return approved
 
+                        b_dom = extract_domain(parsed_bt.url)
+                        b_mem_ctx = self.memory.build_execution_brief(parsed_bt.goal, app_process="browser", domain=b_dom or None)
                         data = self.browser_agent.run_task_sync(
                             goal=parsed_bt.goal,
                             owner_id=owner_id,
@@ -1037,8 +1194,27 @@ class BridgeRuntime:
                             max_turns=parsed_bt.max_turns,
                             cancel_event=lease.cancel_event if lease else None,
                             safety_mode=req.safety_mode,
+                            memory_context=b_mem_ctx,
                             on_confirm=_managed_confirm,
                         )
+                        final_dom = extract_domain(str(data.get("url") or parsed_bt.url or ""))
+                        if str(data.get("state")) == "succeeded" and data.get("verified_steps"):
+                            pb_b = compile_browser_trajectory_to_playbook(
+                                parsed_bt.goal, final_dom, list(data.get("verified_steps") or []), str(data.get("summary") or "")
+                            )
+                            if pb_b is not None:
+                                self.memory.upsert_playbook(pb_b)
+                        for fstep in (data.get("failed_steps") or [])[:3]:
+                            if isinstance(fstep, dict):
+                                self.memory.record_error_lesson(
+                                    ErrorLessonUpsertRequest(
+                                        app_process="browser",
+                                        domain=final_dom,
+                                        tool_name=f"browser_{fstep.get('op', 'act')}",
+                                        error_pattern=str(fstep.get("detail") or "DOM action rejected")[:240],
+                                        avoid_rule=f"Avoid browser {fstep.get('op', 'act')} on '{fstep.get('target_name') or 'element'}' when rejected.",
+                                    )
+                                )
             elif name == "routine_manage":
                 parsed_rm = RoutineManageArgs.model_validate(raw_args)
                 if parsed_rm.action == "list":
@@ -1065,17 +1241,97 @@ class BridgeRuntime:
                     if not target_r.strip():
                         raise ValueError("Provide 'id' or 'name' to delete a routine.")
                     data = {"deleted": self.memory.delete_routine(target_r), "target": target_r}
+                elif parsed_rm.action == "save_last_process":
+                    target_name = (parsed_rm.name or "").strip()
+                    if not target_name:
+                        raise ValueError("Provide 'name' to save the last verified process.")
+                    recorded_steps = self.process_recorder.snapshot()
+                    if not recorded_steps:
+                        raise ValueError("No verified recent process steps found to save yet.")
+                    pb_req = compile_session_trace_to_playbook(
+                        target_name,
+                        recorded_steps,
+                        trigger_phrases=parsed_rm.trigger_phrases or [target_name],
+                    )
+                    if pb_req is None:
+                        raise ValueError("Could not compile recorded process steps.")
+                    saved_pb, err_pb = self.memory.upsert_playbook(pb_req)
+                    if err_pb or saved_pb is None:
+                        raise ValueError(err_pb or "Playbook save rejected.")
+                    saved_r, err_pr = self.memory.promote_playbook_to_routine(
+                        saved_pb.id,
+                        name=target_name,
+                        trigger_phrases=parsed_rm.trigger_phrases or [target_name],
+                    )
+                    data = {
+                        "saved": True,
+                        "playbook": saved_pb.model_dump(),
+                        "routine": saved_r.model_dump() if saved_r else None,
+                        "step_count": len(saved_pb.steps),
+                        **({"routine_error": err_pr} if err_pr else {}),
+                    }
                 else:  # run
                     target_q = parsed_rm.id or parsed_rm.name or ""
                     found_r = self.memory.find_routine_by_trigger(target_q)
                     if found_r is None:
                         raise ValueError(f"No routine matching '{target_q}' found.")
                     rt_key = self._resolve_api_key(req)
+
+                    def _rt_on_confirm(explanation: str, action: str, args: dict[str, Any]) -> bool:
+                        if not websocket or not self.loop or self.loop.is_closed():
+                            return False
+                        run_ref = lease.run_id if lease else req.request_id
+                        rev_ref = lease.revision if lease else 1
+                        act_digest = compute_digest({"action": action, "args": args})
+                        conf = self.run_manager.create_confirmation(
+                            owner_id=owner_id,
+                            run_id=run_ref,
+                            revision=rev_ref,
+                            action_digest=act_digest,
+                            ttl_seconds=45.0,
+                        )
+                        asyncio.run_coroutine_threadsafe(
+                            websocket.send_json(
+                                {
+                                    "v": 2,
+                                    "type": "computer_use_confirm",
+                                    "request_id": req.request_id,
+                                    "run_id": run_ref,
+                                    "revision": rev_ref,
+                                    "confirm_id": conf.confirm_id,
+                                    "action_id": act_digest[:12],
+                                    "action": action,
+                                    "target": action[:100],
+                                    "effect_preview": explanation,
+                                    "explanation": explanation,
+                                    "expires_in_ms": 45000,
+                                    "args": args,
+                                }
+                            ),
+                            self.loop,
+                        )
+                        approved, _ = self.run_manager.wait_for_confirmation(
+                            conf, lease.cancel_event if lease else None
+                        )
+                        asyncio.run_coroutine_threadsafe(
+                            websocket.send_json(
+                                {
+                                    "v": 2,
+                                    "type": "computer_use_confirm_done",
+                                    "confirm_id": conf.confirm_id,
+                                    "approved": approved,
+                                }
+                            ),
+                            self.loop,
+                        )
+                        return approved
+
                     data = self.routine_runner.run(
                         found_r,
                         api_key=rt_key,
                         safety_mode=req.safety_mode,
                         cancel_event=lease.cancel_event if lease else None,
+                        on_confirm=_rt_on_confirm if websocket else None,
                     )
             elif name == "memory_manage":
                 parsed_mm = MemoryManageArgs.model_validate(raw_args)
@@ -1360,6 +1616,8 @@ class BridgeRuntime:
                 data = self.controller.mouse_scroll(MouseScrollArgs.model_validate(raw_args))
             elif name == "keyboard_type":
                 data = self.controller.keyboard_type(KeyboardTypeArgs.model_validate(raw_args))
+            elif name == "calculator_compute":
+                data = self.controller.calculator_compute(CalculatorComputeArgs.model_validate(raw_args).expression)
             elif name == "keyboard_hotkey":
                 data = self.controller.keyboard_hotkey(KeyboardHotkeyArgs.model_validate(raw_args))
             elif name == "media_control":
@@ -1380,8 +1638,21 @@ class BridgeRuntime:
 
             elapsed = round((time.perf_counter() - started) * 1000.0, 2)
             ok_tool, err_tool = reduce_direct_tool_result(name, data)
-            if not ok_tool and err_tool:
+            if ok_tool:
+                if name in MUTATING_TOOLS and name != "computer_use":
+                    self.process_recorder.record(
+                        tool_name=name,
+                        args=raw_args,
+                        label=f"{name.replace('_', ' ')}",
+                        evidence="ok",
+                    )
+            elif err_tool:
                 self.record_tool_error(name, err_tool, elapsed)
+                les_req = classify_tool_error_lesson(name, raw_args, err_tool, app_process=active_proc or self._get_active_process_name())
+                if les_req is not None:
+                    saved_les, _ = self.memory.record_error_lesson(les_req)
+                    if saved_les is not None and saved_les.resolution and isinstance(data, dict):
+                        data["learned_hint"] = saved_les.resolution
             res = ToolExecutionResult(
                 request_id=req.request_id,
                 tool_name=name,
@@ -1554,6 +1825,136 @@ async def reset_memory(request: Request) -> dict[str, Any]:
         pass
     deleted = runtime.memory.reset(scope)
     return {"reset": True, "scope": scope, "deleted_count": deleted, "stats": runtime.memory.stats()}
+
+
+@app.post("/api/voice-approval/classify")
+async def classify_voice_approval_api(
+    payload: VoiceApprovalClassifyRequest,
+    request: Request,
+    x_gemini_api_key: str | None = Header(default=None, alias="X-Gemini-Api-Key"),
+    x_credential_id: str | None = Header(default=None, alias="X-Credential-Id"),
+) -> dict[str, Any]:
+    """Classify a spoken confirmation utterance using `gemini-3.5-flash-lite` + fail-closed guard."""
+    _require_http_auth(request)
+    resolved_key = (
+        (runtime.vault.resolve(x_credential_id) if x_credential_id else None)
+        or x_gemini_api_key
+        or (runtime.vault.resolve(runtime.vault._default_id) if runtime.vault._default_id else None)
+    )
+    if not resolved_key or len(resolved_key.strip()) < 8:
+        raise HTTPException(status_code=400, detail="Valid Gemini API key or credential handle is required for voice approval.")
+    try:
+        verdict = await asyncio.to_thread(classify_voice_approval, payload, api_key=resolved_key)
+        return verdict.model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=scrub_sensitive_text(str(exc), max_len=200)) from exc
+    except Exception as exc:
+        diag = extract_provider_diagnostic(exc, stage="predict", extra_secrets=(resolved_key,))
+        raise HTTPException(status_code=502, detail=diag.safe_message) from exc
+
+
+@app.get("/api/memory/brief")
+async def get_memory_brief_api(
+    request: Request,
+    q: str = "",
+    app_process: str | None = None,
+    domain: str | None = None,
+    max_chars: int = 1400,
+) -> dict[str, Any]:
+    """Return a bounded, prioritized brief of Error Lessons, Playbooks, and App Cards."""
+    _require_http_auth(request)
+    brief = runtime.memory.build_execution_brief(
+        q,
+        app_process=app_process,
+        domain=domain,
+        max_chars=max(200, min(2000, int(max_chars))),
+    )
+    return {"brief": brief, "stats": runtime.memory.stats()}
+
+
+@app.get("/api/lessons")
+async def list_lessons_api(
+    request: Request,
+    app_process: str | None = None,
+    domain: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    _require_http_auth(request)
+    items = runtime.memory.list_error_lessons(app_process=app_process, domain=domain, limit=limit)
+    return {"lessons": [l.model_dump() for l in items], "count": len(items)}
+
+
+@app.delete("/api/lessons/{lesson_id}")
+async def delete_lesson_api(lesson_id: str, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    deleted = runtime.memory.delete_error_lesson(lesson_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Error lesson not found.")
+    return {"deleted": True, "id": lesson_id}
+
+
+@app.get("/api/playbooks")
+async def list_playbooks_api(
+    request: Request,
+    app_process: str | None = None,
+    domain: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    _require_http_auth(request)
+    items = runtime.memory.list_playbooks(app_process=app_process, domain=domain, limit=limit)
+    return {"playbooks": [p.model_dump() for p in items], "count": len(items)}
+
+
+@app.post("/api/playbooks/{playbook_id}/run")
+async def run_playbook_api(playbook_id: str, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    pb = runtime.memory.get_playbook(playbook_id)
+    if pb is None:
+        raise HTTPException(status_code=404, detail="Playbook not found.")
+    steps = [
+        s.deterministic_step
+        if s.deterministic_step is not None
+        else RoutineStep(kind="computer_use_step", args={"goal": s.fallback_goal or s.label, "max_steps": 6}, label=s.label)
+        for s in pb.steps
+    ]
+    if not steps:
+        raise HTTPException(status_code=400, detail="Playbook has no runnable steps.")
+    from .memory_store import Routine as _Routine
+    temp_r = _Routine(
+        id=pb.id,
+        name=pb.name,
+        trigger_phrases=pb.trigger_phrases,
+        steps=steps[:20],
+        icon="zap",
+        run_count=pb.success_count,
+        last_run_utc=pb.last_run_utc,
+        created_utc=pb.created_utc,
+        updated_utc=pb.updated_utc,
+    )
+    api_key = request.headers.get("x-gemini-api-key")
+    cred_id = request.headers.get("x-credential-id")
+    resolved_key = runtime.vault.resolve(cred_id) if cred_id else (api_key or (runtime.vault.resolve(runtime.vault._default_id) if runtime.vault._default_id else None))
+    result = await asyncio.to_thread(runtime.routine_runner.run, temp_r, api_key=resolved_key)
+    runtime.memory.record_playbook_outcome(pb.id, succeeded=bool(result.get("ok")))
+    return result
+
+
+@app.post("/api/playbooks/{playbook_id}/promote")
+async def promote_playbook_api(playbook_id: str, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    saved, err = runtime.memory.promote_playbook_to_routine(playbook_id)
+    if err or saved is None:
+        raise HTTPException(status_code=400, detail=err or "Could not promote playbook.")
+    return {"routine": saved.model_dump()}
+
+
+@app.delete("/api/playbooks/{playbook_id}")
+async def delete_playbook_api(playbook_id: str, request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    deleted = runtime.memory.delete_playbook(playbook_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Playbook not found.")
+    return {"deleted": True, "id": playbook_id}
 
 
 @app.get("/api/routines")

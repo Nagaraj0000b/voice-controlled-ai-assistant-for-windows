@@ -625,6 +625,21 @@ class KeyboardTypeArgs(BaseModel):
     press_enter: bool = False
     clear_first: bool = False
     use_clipboard_paste: bool = True
+    target_window: str | None = Field(default=None, max_length=200)
+
+
+class CalculatorComputeArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expression: str = Field(min_length=3, max_length=60)
+
+    @field_validator("expression")
+    @classmethod
+    def validate_expression(cls, value: str) -> str:
+        import re
+        clean = value.strip().replace("×", "*").replace("÷", "/").replace("−", "-")
+        if not re.fullmatch(r"\d{1,12}(?:\.\d{1,8})?\s*[+*/-]\s*\d{1,12}(?:\.\d{1,8})?", clean):
+            raise ValueError("Use two nonnegative decimal operands and one arithmetic operator (+, -, *, /).")
+        return clean
 
 
 class KeyboardHotkeyArgs(BaseModel):
@@ -735,11 +750,11 @@ class BrowserActArgs(BaseModel):
 
 
 class RoutineManageArgs(BaseModel):
-    """Arguments for managing or executing Deterministic One-Voice Routines (v1.2.0)."""
+    """Arguments for managing or executing Deterministic One-Voice Routines (v1.3.0)."""
 
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["list", "run", "save", "delete"]
+    action: Literal["list", "run", "save", "delete", "save_last_process"]
     name: str | None = Field(default=None, max_length=120)
     id: str | None = Field(default=None, max_length=64)
     trigger_phrases: list[str] = Field(default_factory=list, max_length=12)

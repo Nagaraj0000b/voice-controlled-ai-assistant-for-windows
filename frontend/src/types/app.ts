@@ -179,6 +179,70 @@ export interface MemoryItem {
   last_used_utc: string | null;
 }
 
+export type VoiceApprovalState =
+  | 'listening'
+  | 'checking'
+  | 'retry'
+  | 'approved'
+  | 'denied'
+  | 'muted'
+  | 'fallback';
+
+export interface VoiceApprovalStatus {
+  state: VoiceApprovalState;
+  transcript?: string;
+  message?: string;
+}
+
+export interface ErrorLesson {
+  id: string;
+  signature: string;
+  app_process: string;
+  domain: string;
+  tool_name: string;
+  error_pattern: string;
+  avoid_rule: string;
+  resolution: string;
+  occurrence_count: number;
+  prevented_count: number;
+  severity: 'low' | 'medium' | 'high';
+  status: 'active' | 'resolved';
+  created_utc: string;
+  updated_utc: string;
+  last_seen_utc: string;
+}
+
+export interface PlaybookStep {
+  tool_or_action: string;
+  label: string;
+  args: Record<string, unknown>;
+  target_name?: string | null;
+  expected_evidence?: string;
+  deterministic_step?: RoutineStep | null;
+  fallback_goal?: string | null;
+}
+
+export interface Playbook {
+  id: string;
+  canonical_key: string;
+  name: string;
+  goal_pattern: string;
+  trigger_phrases: string[];
+  app_process: string;
+  domain: string;
+  steps: PlaybookStep[];
+  verification_summary: string;
+  deterministic_ready: boolean;
+  success_count: number;
+  fail_count: number;
+  consecutive_failures: number;
+  confidence: number;
+  auto_compiled: boolean;
+  created_utc: string;
+  updated_utc: string;
+  last_run_utc: string | null;
+}
+
 export interface MemoryStats {
   total: number;
   user_preference?: number;
@@ -186,6 +250,8 @@ export interface MemoryStats {
   app_card?: number;
   procedure?: number;
   failure_note?: number;
+  error_lesson?: number;
+  playbook?: number;
 }
 
 export interface ReaToolStatus {
