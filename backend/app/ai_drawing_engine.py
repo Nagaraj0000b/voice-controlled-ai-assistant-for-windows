@@ -37,24 +37,61 @@ DRAW_PLANNER_MODEL = "gemini-3.5-flash-lite"
 class PlanPoint(BaseModel):
     """Normalized canvas-local point in `0..10000` integer coordinates."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     x: int = Field(ge=0, le=10000)
     y: int = Field(ge=0, le=10000)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _clamp_coord(cls, value: Any) -> int:
+        try:
+            num = int(round(float(value)))
+        except (TypeError, ValueError):
+            return 5000
+        return max(0, min(10000, num))
 
 
 class VectorShape(BaseModel):
     """Single vector drawing primitive in normalized `0..10000` canvas space."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
-    id: str = Field(min_length=1, max_length=40)
+    id: str = Field(default="shape", min_length=1, max_length=40)
     kind: Literal["polyline", "polygon", "rectangle", "ellipse", "bezier"]
     points: list[PlanPoint] = Field(min_length=2, max_length=24)
     stroke_color: str = Field(default="#1E293B")
     fill_color: str | None = Field(default=None)
     stroke_width: int = Field(default=4, ge=1, le=14)
     closed: bool = False
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _normalize_id(cls, value: Any) -> str:
+        s = str(value or "shape").strip()
+        return (s or "shape")[:40]
+
+    @field_validator("stroke_width", mode="before")
+    @classmethod
+    def _clamp_stroke_width(cls, value: Any) -> int:
+        try:
+            num = int(round(float(value)))
+        except (TypeError, ValueError):
+            return 4
+        return max(1, min(14, num))
+
+    @field_validator("points", mode="before")
+    @classmethod
+    def _normalize_points(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        if len(value) == 1:
+            return [value[0], value[0]]
+        if len(value) > 24:
+            # Uniformly downsample preserving endpoints
+            step = (len(value) - 1) / 23.0
+            return [value[int(round(i * step))] for i in range(24)]
+        return value
 
     @field_validator("stroke_color")
     @classmethod
@@ -80,11 +117,24 @@ class VectorShape(BaseModel):
 class DrawingPlan(BaseModel):
     """Complete multi-shape vector drawing plan returned in a single AI call."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     subject: str = Field(min_length=1, max_length=160)
     background_color: str = Field(default="#FFFFFF")
     shapes: list[VectorShape] = Field(min_length=1, max_length=32)
+
+    @field_validator("subject", mode="before")
+    @classmethod
+    def _normalize_subject(cls, value: Any) -> str:
+        s = str(value or "drawing").strip()
+        return (s or "drawing")[:160]
+
+    @field_validator("shapes", mode="before")
+    @classmethod
+    def _cap_shapes(cls, value: Any) -> Any:
+        if isinstance(value, list) and len(value) > 32:
+            return value[:32]
+        return value
 
     @field_validator("background_color")
     @classmethod
@@ -104,6 +154,7 @@ Primitive rules:
 - "polyline": points = 2..16 sequential vertices
 - "bezier": points = [start, ctrl1, ctrl2, end] (exactly 4 points)
 Use crisp contrasting hex colors (#RRGGBB) for stroke_color and tasteful fill_color values.
+Keep stroke_width between 2 and 10 (integer 1..14).
 Use 6..20 clean, expressive shapes so the drawing looks sharp, balanced, and instantly recognizable."""
 
 

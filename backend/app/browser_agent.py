@@ -23,7 +23,7 @@ import uuid
 
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .gemini_schema import to_gemini_response_schema
 from .surfaces.base import Intent, LeaseToken, Predicate, Receipt, Scope
@@ -37,18 +37,23 @@ BROWSER_PLANNER_MODEL = "gemini-3.5-flash-lite"
 class BrowserActionPlanItem(BaseModel):
     """One semantic DOM action inside a fast `1..4` turn batch."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     op: Literal["navigate", "click", "fill", "press", "select", "scroll", "wait", "done", "needs_user"]
     target_id: str | None = Field(default=None, max_length=32)
     value: str | None = Field(default=None, max_length=1000)
     reason: str = Field(default="", max_length=160)
 
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _cap_reason(cls, v: Any) -> str:
+        return str(v or "")[:160]
+
 
 class BrowserTurnPlan(BaseModel):
     """Structured batch returned by Gemini for one Agent Browser planning step."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     status: Literal["continue", "done", "needs_user"]
     summary: str = Field(default="", max_length=280)
@@ -56,9 +61,19 @@ class BrowserTurnPlan(BaseModel):
     actions: list[BrowserActionPlanItem] = Field(default_factory=list, max_length=4)
     completion: list["BrowserCompletionCheck"] = Field(default_factory=list, max_length=4)
 
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _cap_summary(cls, v: Any) -> str:
+        return str(v or "")[:280]
+
+    @field_validator("actions", "completion", mode="before")
+    @classmethod
+    def _cap_lists(cls, v: Any) -> Any:
+        return v[:4] if isinstance(v, list) else v
+
 
 class BrowserCompletionCheck(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     kind: Literal["text_visible", "url_contains", "target_selected", "field_value"]
     value: str = Field(default="", max_length=500)
     target_id: str | None = Field(default=None, max_length=32)

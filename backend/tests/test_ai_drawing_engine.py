@@ -147,3 +147,29 @@ def test_gemini_response_schema_strips_additional_properties_and_refs() -> None:
         assert "$defs" not in blob
         assert "maxItems" not in blob
         assert "minItems" not in blob
+
+
+def test_drawing_plan_clamps_out_of_range_stroke_width_coords_and_points() -> None:
+    """Gemini output with stroke_width=24, out-of-range coords, or >24 points must clamp cleanly."""
+    plan = DrawingPlan.model_validate(
+        {
+            "subject": "simple house",
+            "background_color": "#E0F2FE",
+            "extra_llm_note": "ignored cleanly",
+            "shapes": [
+                {
+                    "id": "walls",
+                    "kind": "polyline",
+                    "points": [{"x": -50, "y": 10200}] + [{"x": i * 300, "y": 5000} for i in range(30)],
+                    "stroke_color": "#1E293B",
+                    "fill_color": "#FEF3C7",
+                    "stroke_width": 24,
+                    "closed": True,
+                }
+            ],
+        }
+    )
+    assert plan.shapes[0].stroke_width == 14
+    assert len(plan.shapes[0].points) == 24
+    assert plan.shapes[0].points[0].x == 0
+    assert plan.shapes[0].points[0].y == 10000
