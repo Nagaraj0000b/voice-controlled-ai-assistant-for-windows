@@ -167,7 +167,8 @@ export function parseLiveServerMessage(message: LiveServerMessage): ParsedServer
 export function formatLiveError(raw: string, model: string): string {
   const low = raw.toLowerCase();
   if (low.includes('quota') || low.includes('billing') || low.includes('1011')) {
-    return `Quota/billing limit on ${model}. Check AI Studio billing or switch model in Setup (e.g. gemini-live-1).`;
+    const fallback = model === 'gemini-live-1' ? 'gemini-4-live' : 'gemini-live-1';
+    return `Quota/billing limit on ${model}. Check AI Studio billing or switch model in Setup (e.g. ${fallback}).`;
   }
   if (low.includes('1008') && low.includes('inactivity')) {
     return 'Session paused after 2m inactivity — press Play to reconnect.';

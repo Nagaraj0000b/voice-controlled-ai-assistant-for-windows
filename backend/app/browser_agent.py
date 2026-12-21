@@ -25,6 +25,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field
 
+from .gemini_schema import to_gemini_response_schema
 from .surfaces.base import Intent, LeaseToken, Predicate, Receipt, Scope
 from .surfaces.browser import AgentBrowserSurface
 from .policy import SafetyMode, evaluate_policy
@@ -124,7 +125,7 @@ def _plan_next_browser_turn(
         cfg = types.GenerateContentConfig(
             system_instruction=_BROWSER_SYSTEM_PROMPT,
             response_mime_type="application/json",
-            response_schema=BrowserTurnPlan,
+            response_schema=to_gemini_response_schema(BrowserTurnPlan),
             thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
             temperature=0.1,
         )

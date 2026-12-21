@@ -131,3 +131,19 @@ def test_detect_paint_canvas_rect_finds_white_sheet() -> None:
 def test_generate_drawing_plan_rejects_empty_subject() -> None:
     with pytest.raises(ValueError):
         generate_drawing_plan("   ")
+
+
+def test_gemini_response_schema_strips_additional_properties_and_refs() -> None:
+    """Ensure Pydantic extra='forbid' schemas sanitize cleanly for Gemini v1 REST response_schema."""
+    from app.browser_agent import BrowserTurnPlan
+    from app.gemini_schema import to_gemini_response_schema
+
+    for model_cls in (DrawingPlan, BrowserTurnPlan):
+        schema = to_gemini_response_schema(model_cls)
+        blob = json.dumps(schema)
+        assert "additionalProperties" not in blob
+        assert "additional_properties" not in blob
+        assert "$ref" not in blob
+        assert "$defs" not in blob
+        assert "maxItems" not in blob
+        assert "minItems" not in blob

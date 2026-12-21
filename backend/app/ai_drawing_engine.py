@@ -24,6 +24,7 @@ from google.genai import types
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .gemini_schema import to_gemini_response_schema
 from .geometry import RectPx
 from .stroke_planner import build_vector_plan
 from .strokes import MouseDrawStrokesArgs
@@ -238,7 +239,7 @@ def generate_drawing_plan(
         cfg = types.GenerateContentConfig(
             system_instruction=_PLANNER_SYSTEM_PROMPT,
             response_mime_type="application/json",
-            response_schema=DrawingPlan,
+            response_schema=to_gemini_response_schema(DrawingPlan),
             thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
             temperature=0.2,
         )
