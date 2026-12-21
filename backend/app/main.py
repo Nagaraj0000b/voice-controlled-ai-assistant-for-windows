@@ -123,7 +123,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.0.0"
+BRIDGE_VERSION = "1.0.1"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 

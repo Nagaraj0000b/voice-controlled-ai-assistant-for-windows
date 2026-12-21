@@ -427,14 +427,15 @@ export class GeminiLiveController {
   }
 
   /**
-   * Update live session context (monitor, language preference, custom instructions, or memory)
-   * without dropping any previously configured policy fields.
+   * Update live session context (monitor, active desktop window, language preference,
+   * custom instructions, or memory) without dropping any previously configured policy fields.
    */
   refreshSessionContext(
     patch: Partial<
       Pick<
         LiveSessionOptions,
         | 'activeMonitorIndex'
+        | 'initialDesktopContext'
         | 'languageMode'
         | 'preferredLanguageCode'
         | 'preferredLanguageLabel'
@@ -448,7 +449,7 @@ export class GeminiLiveController {
     }
     if (!this.session) return;
     const opts = this.options;
-    const nextInstruction = buildSystemInstruction({
+    const base = buildSystemInstruction({
       activeMonitorIndex: opts?.activeMonitorIndex ?? patch.activeMonitorIndex ?? 1,
       languageMode: opts?.languageMode ?? 'auto',
       preferredLanguageCode: opts?.preferredLanguageCode ?? 'en-US',
@@ -456,6 +457,8 @@ export class GeminiLiveController {
       customInstructions: opts?.customInstructions ?? '',
       memoryContext: opts?.memoryContext ?? '',
     });
+    const desktopCtx = (opts?.initialDesktopContext ?? patch.initialDesktopContext ?? '').trim();
+    const nextInstruction = desktopCtx ? `${base}\n\nCurrent desktop snapshot: ${desktopCtx}` : base;
     const maybeUpdate = this.session as Session & {
       sendContextUpdate?: (params: { systemInstruction: { parts: Array<{ text: string }> } }) => void;
     };

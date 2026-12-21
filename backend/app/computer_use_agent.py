@@ -76,9 +76,9 @@ COMPUTER_USE_MODEL_CASCADE: tuple[str, ...] = (
     "gemini-4-neon",
 )
 VISION_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
-    "gemini-2.5-flash",
 )
 
 
@@ -142,7 +142,11 @@ _GOAL_STOPWORDS: frozenset[str] = frozenset(
 
 
 class _RouteUnavailableError(RuntimeError):
-    """Raised ONLY before any mutation when a model/tool route returns confirmed 404 model_unavailable."""
+    """Raised ONLY before any mutation when a Gemini model/route fails with a retryable/unavailable error."""
+
+    def __init__(self, message: str, diagnostic: ProviderDiagnostic | None = None) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic
 
 
 class ComputerUseAgent:
@@ -475,6 +479,7 @@ class ComputerUseAgent:
         on_step: Callable[[dict[str, Any]], None] | None,
         on_confirm: Callable[[str, str, dict[str, Any]], bool] | None,
         get_steer_instruction: Callable[[], str | None] | None,
+        max_initial_retries: int = 2,
     ) -> ComputerUseOutcome:
         """Execute a run on a single unified provider adapter with adaptive thinking, memory, & arbiter."""
         extra_secrets = (api_key,)
@@ -688,6 +693,7 @@ class ComputerUseAgent:
                     )
 
                 try:
+                    turn_retries = max_initial_retries if (turn_num == 1 and issued_mutations == 0) else 2
                     current_turn, used_attempts = call_with_bounded_retry(
                         _predict_call,
                         stage="predict",
@@ -695,6 +701,7 @@ class ComputerUseAgent:
                         cancel_event=cancel_event,
                         extra_secrets=extra_secrets,
                         model=model,
+                        max_retries=turn_retries,
                         on_retry=lambda att, delay, d: trace.emit(
                             "retry", turn=turn_num, attempt=att, retry_after_ms=int(delay * 1000), error_code=d.error_code
                         ),
@@ -719,8 +726,16 @@ class ComputerUseAgent:
                     )
                     if diag.error_code == "cancelled":
                         return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled", pending=pending_action)
-                    if issued_mutations == 0 and diag.error_code == "model_unavailable":
-                        raise _RouteUnavailableError(diag.safe_message) from exc
+                    # Before ANY desktop mutation has occurred, safely cascade to the next healthy Gemini
+                    # model/route on 404 model_unavailable, 5xx outages (500/503), timeouts, or rate/quota limits.
+                    if issued_mutations == 0 and diag.error_code in (
+                        "model_unavailable",
+                        "provider_5xx",
+                        "timeout",
+                        "rate_limited",
+                        "quota_exhausted",
+                    ):
+                        raise _RouteUnavailableError(diag.safe_message, diagnostic=diag) from exc
                     prefix = (
                         f"Stopped after {issued_mutations} issued action(s): "
                         if issued_mutations > 0
@@ -1176,18 +1191,43 @@ class ComputerUseAgent:
         trace.emit("accepted", turn=0)
         deadline_mono = time.monotonic() + max(15.0, deadline_seconds)
 
-        # Build deduplicated model list; ONLY cascade on confirmed 404 model_unavailable before any mutation!
-        models: list[str] = []
+        # Build deduplicated pure-Gemini cascade:
+        # 1. Primary Computer Use route across preferred_model + COMPUTER_USE_MODEL_CASCADE
+        # 2. If all native CU models fail BEFORE any mutation (e.g. Google-side 500/503 outage),
+        #    automatically fail over to pure-Gemini VisionToolsProvider (`route="vision"`).
+        candidates: list[tuple[RouteKind, str]] = []
+        seen_models: set[str] = set()
         for m in (preferred_model, *COMPUTER_USE_MODEL_CASCADE):
-            if m and m not in models:
-                models.append(m)
+            if m and m not in seen_models:
+                seen_models.add(m)
+                candidates.append((route, m))
+        if route != "vision":
+            for vm in VISION_FALLBACK_MODELS:
+                candidates.append(("vision", vm))
 
         errors: list[str] = []
-        for m in models:
+        last_diag: ProviderDiagnostic | None = None
+        for idx, (cand_route, cand_model) in enumerate(candidates):
+            if time.monotonic() >= deadline_mono:
+                break
+            if cand_route == "vision" and route != "vision" and on_step:
+                on_step(
+                    {
+                        "run_id": trace.run_id,
+                        "step": 1,
+                        "turn": 1,
+                        "max_steps": max_steps,
+                        "phase": "thinking",
+                        "model": cand_model,
+                        "mode": "vision_tools",
+                        "intent": f"Native CU unavailable — using Gemini Vision ({cand_model})…",
+                    }
+                )
+            has_more_fallbacks = idx + 1 < len(candidates)
             try:
                 return self._run_with_route(
-                    route=route,
-                    model=m,
+                    route=cand_route,
+                    model=cand_model,
                     goal=goal,
                     api_key=cleaned_key,
                     monitor=monitor,
@@ -1209,13 +1249,21 @@ class ComputerUseAgent:
                     on_step=on_step,
                     on_confirm=on_confirm,
                     get_steer_instruction=get_steer_instruction,
+                    max_initial_retries=(0 if (has_more_fallbacks and cand_route != "vision") else 1),
                 )
             except _RouteUnavailableError as exc:
-                errors.append(f"{m} ({route}): {exc}")
+                errors.append(f"{cand_model} ({cand_route}): {exc}")
+                if exc.diagnostic is not None:
+                    last_diag = exc.diagnostic
                 continue
 
         summary = "No configured Computer Use model is available on this project: " + " | ".join(errors[:2])
-        trace.emit("terminal", state="failed", stopped_reason="no_supported_route", safe_message=summary)
+        final_reason = (
+            last_diag.error_code
+            if (last_diag is not None and last_diag.error_code != "model_unavailable")
+            else "no_supported_route"
+        )
+        trace.emit("terminal", state="failed", stopped_reason=final_reason, safe_message=summary)
         return ComputerUseOutcome(
             run_id=trace.run_id,
             task_id=checkpoint.task_id if checkpoint else None,
@@ -1228,7 +1276,8 @@ class ComputerUseAgent:
             issued_mutations=0,
             verified_actions=0,
             model_attempts=len(errors),
-            stopped_reason="no_supported_route",
+            stopped_reason=final_reason,
+            diagnostic=last_diag,
             phase_timings_ms=dict(trace.phase_totals_ms),
             logging_healthy=trace.logging_healthy,
         )

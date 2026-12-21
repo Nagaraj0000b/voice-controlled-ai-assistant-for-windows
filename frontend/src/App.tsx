@@ -413,8 +413,39 @@ export function App() {
     void bridgeRef.current?.listMemory({ q, limit: 30 }).then((res) => {
       setMemoryItems(res.items);
       setMemoryStats(res.stats);
+      if (!q && geminiRef.current?.isActive()) {
+        geminiRef.current.refreshSessionContext({
+          memoryContext: buildLiveMemorySnippet(res.items),
+        });
+      }
     });
-  }, []);
+  }, [buildLiveMemorySnippet]);
+
+  // Silently sync foreground window/tab changes into Gemini Live mid-session (debounced 1.5s)
+  // so commands like "search on this tab" or "do X in this app" always know what is on screen.
+  const lastSyncedWinKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (connectionState !== 'live' && connectionState !== 'resuming') return;
+    const activeWin = windows.find((w) => w.is_active);
+    const key = activeWin ? `${activeWin.hwnd}:${activeWin.title}` : 'none';
+    if (key === lastSyncedWinKeyRef.current) return;
+    const timer = window.setTimeout(() => {
+      lastSyncedWinKeyRef.current = key;
+      const openTitles = windows
+        .slice(0, 6)
+        .map((w) => `${w.title} (${w.process_name})`)
+        .join(', ');
+      const desktopCtx = [
+        activeWin ? `Active: "${activeWin.title}" (${activeWin.process_name})` : 'No active window',
+        openTitles ? `Open: [${openTitles}]` : null,
+        volumeRef.current !== null ? `Volume: ${volumeRef.current}%` : null,
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      geminiRef.current?.refreshSessionContext({ initialDesktopContext: desktopCtx });
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [windows, connectionState]);
 
   const handleUpdatePreferences = useCallback(
     (patch: Partial<UserPreferences>) => {

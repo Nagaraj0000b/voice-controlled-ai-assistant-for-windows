@@ -72,8 +72,9 @@ def call_with_bounded_retry(
     sleep_fn: Callable[[float], None] = time.sleep,
     jitter_fn: Callable[[float, float], float] = random.uniform,
     on_retry: Callable[[int, float, ProviderDiagnostic], None] | None = None,
+    max_retries: int = MAX_RETRIES,
 ) -> tuple[T, int]:
-    """Execute `fn` with at most 2 bounded transient retries. Returns `(result, attempts_used)`."""
+    """Execute `fn` with bounded transient retries. Returns `(result, attempts_used)`."""
     cooldown_rem = cooldowns.remaining_seconds(project_key, model)
     if cooldown_rem > 0:
         diag = ProviderDiagnostic(
@@ -116,7 +117,7 @@ def call_with_bounded_retry(
                 raise ProviderCallFailed(diag, attempts=attempts) from exc
 
             retry_index = attempts - 1
-            if not diag.retryable or retry_index >= MAX_RETRIES:
+            if not diag.retryable or retry_index >= max(0, max_retries):
                 raise ProviderCallFailed(diag, attempts=attempts) from exc
 
             server_delay = (diag.retry_after_ms / 1000.0) if diag.retry_after_ms else 0.0

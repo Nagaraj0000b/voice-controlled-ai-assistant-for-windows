@@ -196,7 +196,7 @@ def test_browser_task_defaults_visible_and_v100_rest_routes() -> None:
         h = client.get("/api/health")
         assert h.status_code == 200
         h_json = h.json()
-        assert h_json["version"] == BRIDGE_VERSION == "1.0.0"
+        assert h_json["version"] == BRIDGE_VERSION == "1.0.1"
         assert "preferences" in h_json
         assert "memory_stats" in h_json
         assert "rea_tools" in h_json
@@ -268,4 +268,155 @@ def test_same_tab_navigation_and_youtube_search_do_not_spawn_new_tab() -> None:
         assert res2["same_tab"] is True
         mock_popen.assert_not_called()
         mock_shell.assert_not_called()
+
+
+def test_pre_mutation_5xx_cascades_to_gemini_vision_while_post_mutation_5xx_stops_truthfully(monkeypatch) -> None:
+    """Turn-1 500 INTERNAL on native CU cascades cleanly to pure-Gemini Vision; post-mutation 500 does NOT cascade."""
+    from google.genai import errors as genai_errors
+
+    seen_routes: list[tuple[str, str]] = []
+
+    class _FailingNativeProvider:
+        route_name = "generate_cu"
+        api_version = "v1"
+
+        def start(self, *, profile, **_kwargs):
+            seen_routes.append((self.route_name, profile.model))
+            raise genai_errors.ServerError(500, {"error": {"code": 500, "message": "Internal error encountered.", "status": "INTERNAL"}})
+
+        def close(self) -> None:
+            pass
+
+    class _HealthyVisionProvider:
+        route_name = "vision_tools"
+        api_version = "v1"
+
+        def start(self, *, profile, **_kwargs) -> ProviderTurn:
+            seen_routes.append((self.route_name, profile.model))
+            return ProviderTurn(
+                provider="vision_tools",
+                model=profile.model,
+                opaque_cursor=None,
+                status="completed",
+                public_text="Observed desktop clearly via Gemini Vision.",
+                calls=[],
+            )
+
+        def close(self) -> None:
+            pass
+
+    def _fake_create_provider(route: str, *, api_key: str):
+        if route == "vision":
+            return _HealthyVisionProvider()
+        return _FailingNativeProvider()
+
+    monkeypatch.setattr("app.computer_use_agent.create_provider", _fake_create_provider)
+
+    ctrl = MagicMock()
+    ctrl._abort_event = threading.Event()
+    ctrl.input_guard = None
+    ctrl.overlay = MagicMock()
+    ctrl.screen.get_monitor.return_value = MonitorInfo(index=1, left=0, top=0, width=1920, height=1080, is_primary=True)
+    png_b64 = base64.b64encode(_png_bytes((25, 25, 25))).decode("ascii")
+    ctrl.screen.capture_jpeg = MagicMock(return_value=SimpleNamespace(base64_jpeg=png_b64, width=320, height=180))
+    ctrl._get_active_hwnd.return_value = 100
+    ctrl._get_window_title.return_value = "Desktop"
+    ctrl.inspect_ui.return_value = {"elements": []}
+
+    agent = ComputerUseAgent(ctrl)
+    outcome = agent.run(goal="Describe what is on screen", api_key="AIzaSyTestKey1234567890", provider_route="generate")
+    assert outcome.state == "succeeded"
+    assert outcome.ok is True
+    assert outcome.mode == "vision_tools"
+    assert any(r == "vision_tools" for r, _ in seen_routes)
+
+    # Now verify POST-mutation 500 does NOT cascade (no duplicate mutations!)
+    post_mut_routes: list[tuple[str, str]] = []
+
+    class _PostMutation500Provider:
+        route_name = "generate_cu"
+        api_version = "v1"
+
+        def start(self, *, profile, **_kwargs) -> ProviderTurn:
+            post_mut_routes.append((self.route_name, profile.model))
+            return ProviderTurn(
+                provider="generate_cu",
+                model=profile.model,
+                opaque_cursor=None,
+                status="requires_action",
+                calls=[ProviderCall(ordinal=0, provider_id="c1", name="click", args={"x": 500, "y": 500})],
+            )
+
+        def advance(self, **_kwargs):
+            raise genai_errors.ServerError(500, {"error": {"code": 500, "message": "Internal error encountered.", "status": "INTERNAL"}})
+
+        def close(self) -> None:
+            pass
+
+    def _fake_create_post_mut(route: str, *, api_key: str):
+        return _PostMutation500Provider()
+
+    monkeypatch.setattr("app.computer_use_agent.create_provider", _fake_create_post_mut)
+    monkeypatch.setattr("app.providers.retry.time.sleep", lambda *_a, **_kw: None)
+    ctrl.mouse_click.return_value = {"pixel_x": 960, "pixel_y": 540}
+
+    outcome2 = agent.run(goal="Click the search box", api_key="AIzaSyTestKey1234567890", provider_route="generate")
+    assert outcome2.state == "failed"
+    assert outcome2.stopped_reason == "provider_5xx"
+    assert outcome2.issued_mutations == 1
+    assert len(post_mut_routes) == 1  # Never cascaded after mutating desktop!
+
+
+def test_resolve_window_fuzzy_token_overlap_and_browser_search_fallback() -> None:
+    """Verify reordered Chrome tab titles match cleanly and browser 'Search' falls back to `/` shortcut."""
+    from app.schemas import ClickUiElementArgs, WindowInfo
+
+    ctrl = Win32Controller()
+    yt_win = WindowInfo(
+        hwnd=4242,
+        title="Salman Khan Gets So Much Hate - YouTube - Google Chrome",
+        process_name="chrome.exe",
+        pid=200,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+    other_win = WindowInfo(
+        hwnd=1111,
+        title="Untitled - Notepad",
+        process_name="notepad.exe",
+        pid=201,
+        is_active=False,
+        is_minimized=False,
+        is_maximized=False,
+        left=0,
+        top=0,
+        width=800,
+        height=600,
+    )
+    with patch.object(ctrl, "list_windows", return_value=[other_win, yt_win]):
+        matched = ctrl._resolve_window(None, "YouTube - Salman Khan Gets So Much Hate")
+        assert matched.hwnd == 4242
+
+    # Verify click_ui_element('Search') on active YouTube Chrome window uses `/` fallback cleanly
+    fake_mon = MonitorInfo(index=1, left=0, top=0, width=1920, height=1080, is_primary=True)
+    with patch.object(ctrl, "_collect_uia_targets", return_value=([("active_window", 4242)], fake_mon)), patch.object(
+        ctrl.uia, "find_and_activate_in_hwnds", return_value=None
+    ), patch.object(
+        ctrl, "_get_active_hwnd", return_value=4242
+    ), patch.object(
+        ctrl, "_get_window_title", return_value="YouTube - Google Chrome"
+    ), patch.object(
+        ctrl, "_get_process_name", return_value="chrome.exe"
+    ), patch.object(
+        ctrl, "keyboard_hotkey", return_value={"keys": ["slash"]}
+    ) as mock_hk:
+        res = ctrl.click_ui_element(ClickUiElementArgs(name="Search", scope="active_window"))
+        assert res["invoked"] is True
+        assert res["method"] == "browser_slash_search_fallback"
+        mock_hk.assert_called_once()
 

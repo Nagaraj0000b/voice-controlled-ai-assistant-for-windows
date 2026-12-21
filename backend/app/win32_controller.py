@@ -1000,6 +1000,27 @@ class Win32Controller:
             for win in windows:
                 if needle in win.title.lower() or needle in win.process_name.lower():
                     return win
+            # Tier 3: Token-overlap fuzzy match (handles reordered browser tab titles like
+            # "YouTube - Video Title" vs "Video Title - YouTube - Google Chrome").
+            stop = {"the", "and", "for", "with", "window", "tab", "app", "page", "open"}
+            q_tokens = [t for t in re.findall(r"[a-z0-9]{2,}", needle) if t not in stop]
+            if q_tokens:
+                best_win: WindowInfo | None = None
+                best_score = 0.0
+                for win in windows:
+                    hay = f"{win.title} {win.process_name}".lower()
+                    hay_tokens = set(re.findall(r"[a-z0-9]{2,}", hay))
+                    hits = sum(1 for t in q_tokens if t in hay_tokens or t in hay)
+                    if hits == 0:
+                        continue
+                    ratio = hits / float(len(q_tokens))
+                    if hits >= 2 or ratio >= 0.5:
+                        score = ratio + (0.05 * hits) + (0.05 if win.is_active else 0.0)
+                        if score > best_score:
+                            best_score = score
+                            best_win = win
+                if best_win is not None:
+                    return best_win
             raise ValueError(f"No visible window matching '{title_or_process}'.")
         for win in windows:
             if win.is_active:
@@ -1553,11 +1574,37 @@ class Win32Controller:
             monitor=monitor,
             prefer_direct_invoke=args.prefer_invoke,
         )
+        if not found and args.scope == "desktop":
+            # Auto-retry taskbar when Gemini passes scope='desktop' for an open/pinned app icon
+            tb_targets = [("taskbar", h) for h in self.uia.get_taskbar_hwnds()]
+            if tb_targets:
+                found = self.uia.find_and_activate_in_hwnds(
+                    hwnds=tb_targets,
+                    name_query=args.name,
+                    control_type=args.control_type,
+                    monitor=monitor,
+                    prefer_direct_invoke=args.prefer_invoke,
+                )
         if not found:
-            raise ValueError(
-                f"No UI element matching '{args.name}' found in scope '{args.scope}'. "
-                "Try inspect_ui(scope='all') or capture_screen."
+            active_hwnd = self._get_active_hwnd()
+            active_title = self._get_window_title(active_hwnd).lower() if active_hwnd else ""
+            active_proc = ""
+            if active_hwnd:
+                pid_v = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(active_hwnd, ctypes.byref(pid_v))
+                active_proc = self._get_process_name(int(pid_v.value)).lower()
+            is_browser = active_proc in {s["proc"].lower() for s in BROWSER_SPECS.values()}
+            if is_browser and "search" in args.name.strip().lower() and any(
+                s in active_title for s in ("youtube", "github", "google", "reddit", "wikipedia")
+            ):
+                self.keyboard_hotkey(KeyboardHotkeyArgs(keys=["slash"]))
+                return {"name": args.name, "invoked": True, "method": "browser_slash_search_fallback"}
+            hint = (
+                f"Webpage content inside {active_proc} is not exposed to Windows UIA — use computer_use(goal='Click {args.name}') or web_search(..., same_tab=True) instead."
+                if is_browser
+                else "Try inspect_ui(scope='all') or computer_use."
             )
+            raise ValueError(f"No UI element matching '{args.name}' found in scope '{args.scope}'. {hint}")
 
         px, py = found["pixel_x"], found["pixel_y"]
         if not found["invoked"]:
