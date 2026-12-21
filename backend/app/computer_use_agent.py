@@ -1591,7 +1591,6 @@ class ComputerUseAgent:
 
             return _finish("partial", f"Reached maximum turns ({max_turns}) before goal verification.", stopped_reason="max_turns_reached")
         finally:
-            provider.close()
             if arbiter is not None:
                 arbiter.set_agent_active(False)
             if hasattr(self.controller, "overlay") and self.controller.overlay is not None:
@@ -1601,6 +1600,9 @@ class ComputerUseAgent:
                     pass
             if hasattr(self.controller, "input_guard") and self.controller.input_guard is not None:
                 self.controller.input_guard.release_all_owned()
+            # Network client cleanup can lag; desktop feedback and held input
+            # must already be released when the task stops.
+            provider.close()
 
     def run(
         self,

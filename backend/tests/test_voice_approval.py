@@ -137,6 +137,9 @@ def test_http_voice_approval_endpoint_auth_and_validation(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(runtime.authorizer, "check_capability", lambda _cap: True)
     # Missing API key rejected cleanly with 400
+    # Real installations may have a saved default credential. Do not invoke
+    # the provider or use that credential in a missing-key unit test.
+    monkeypatch.setattr(runtime.vault, "resolve", lambda _credential_id: None)
     resp_nokey = client.post(
         "/api/voice-approval/classify",
         json={"audio_base64": pcm_b64, "action_summary": "test"},

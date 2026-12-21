@@ -147,6 +147,11 @@ def reduce_direct_tool_result(tool_name: str, data: dict[str, Any]) -> tuple[boo
         if data.get("steered") is False:
             return False, f"Steering rejected ({data.get('error', 'unknown')})."
 
+    if tool_name in ("launch_app", "open_url", "web_search") and data.get("window_ready") is False:
+        return False, "Launch was requested, but the intended foreground window is not ready. Check existing windows before retrying."
+    if tool_name == "focus_window" and data.get("focused") is False:
+        return False, "The intended window could not be brought to the foreground."
+
     if data.get("ok") is False or data.get("error"):
         return False, str(data.get("error") or f"Tool '{tool_name}' reported failure.")
 

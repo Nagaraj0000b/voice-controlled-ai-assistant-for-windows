@@ -42,6 +42,7 @@ MUTATING_TOOLS: frozenset[str] = frozenset(
         "mouse_move_drag",
         "mouse_scroll",
         "keyboard_type",
+        "calculator_compute",
         "keyboard_hotkey",
         "media_control",
         "clipboard_action",

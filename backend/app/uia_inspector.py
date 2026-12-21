@@ -200,6 +200,36 @@ class UIAutomationEngine:
         except Exception:
             return None
 
+    def read_focused_text(self, process_id: int) -> str | None:
+        """Read only the focused editor in the explicitly targeted process."""
+        try:
+            mod, uia = self._get_uia()
+            element = uia.GetFocusedElement()
+            if not element or int(element.CurrentProcessId) != process_id or element.CurrentIsPassword:
+                return None
+            for pattern_id, iface_name in ((10014, "IUIAutomationTextPattern"), (UIA_VALUE_PATTERN_ID, "IUIAutomationValuePattern")):
+                try:
+                    raw = element.GetCurrentPattern(pattern_id)
+                    if not raw:
+                        continue
+                    pattern = raw.QueryInterface(getattr(mod, iface_name))
+                    return str(pattern.DocumentRange.GetText(12000) if pattern_id == 10014 else pattern.CurrentValue or "")
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return None
+
+    def read_named_control(self, hwnd: int, automation_id: str) -> str | None:
+        """Read the exact accessibility identifier in one specified window."""
+        try:
+            _mod, uia = self._get_uia()
+            root = uia.ElementFromHandle(hwnd)
+            match = root.FindFirst(TREE_SCOPE_DESCENDANTS, uia.CreatePropertyCondition(30011, automation_id))
+            return str(match.CurrentName or "") if match else None
+        except Exception:
+            return None
+
     def act_at_point(
         self, px: int, py: int, *, operation: str, text: str = "", replace: bool = False,
         direction: str = "", amount: int = 1, before_effect: Any = None,

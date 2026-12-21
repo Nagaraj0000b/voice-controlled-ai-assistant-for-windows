@@ -635,7 +635,6 @@ class CalculatorComputeArgs(BaseModel):
     @field_validator("expression")
     @classmethod
     def validate_expression(cls, value: str) -> str:
-        import re
         clean = value.strip().replace("×", "*").replace("÷", "/").replace("−", "-")
         if not re.fullmatch(r"\d{1,12}(?:\.\d{1,8})?\s*[+*/-]\s*\d{1,12}(?:\.\d{1,8})?", clean):
             raise ValueError("Use two nonnegative decimal operands and one arithmetic operator (+, -, *, /).")
