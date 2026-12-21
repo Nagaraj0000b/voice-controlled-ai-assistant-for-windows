@@ -105,7 +105,9 @@ def test_routine_runner_executes_deterministically_and_falls_back_to_cu(tmp_path
 
 def test_routines_rest_api_round_trip() -> None:
     """Verify GET/POST/DELETE `/api/routines` endpoints validate and persist cleanly."""
-    with TestClient(app) as client:
+    import os
+    auth_headers = {"X-Pill-Capability": os.environ["PILL_BRIDGE_CAPABILITY"]}
+    with TestClient(app, headers=auth_headers) as client:
         r_post = client.post(
             "/api/routines",
             json={

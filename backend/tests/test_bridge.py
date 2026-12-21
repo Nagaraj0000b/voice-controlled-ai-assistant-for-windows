@@ -422,8 +422,10 @@ def test_ephemeral_token_defaults_to_gemini_live_1() -> None:
     fake_client = MagicMock()
     fake_client.auth_tokens.create.return_value = fake_token
 
+    import os
+    auth_headers = {"X-Pill-Capability": os.environ["PILL_BRIDGE_CAPABILITY"]}
     with patch("app.auth_service.genai.Client", return_value=fake_client):
-        with TestClient(app) as client:
+        with TestClient(app, headers=auth_headers) as client:
             resp = client.post(
                 "/api/auth/ephemeral-token",
                 json={"model": "gemini-live-1"},

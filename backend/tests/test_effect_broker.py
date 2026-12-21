@@ -53,3 +53,24 @@ def test_direct_tool_typed_result_reduction_never_hides_failures() -> None:
     assert reduce_direct_tool_result("run_command", {"returncode": 1, "stdout": ""})[0] is False
     assert reduce_direct_tool_result("run_command", {"returncode": 0, "stdout": "ok"})[0] is True
     assert reduce_direct_tool_result("agent_steer", {"steered": False, "error": "stale_revision"})[0] is False
+
+
+def test_execute_tool_sync_fails_closed_on_confirm_without_channel() -> None:
+    """Direct tool execution must route through authorize_effect and deny confirm without WS."""
+    from app.main import runtime
+    from app.schemas import ToolExecutionRequest
+
+    res = runtime.execute_tool_sync(
+        ToolExecutionRequest(
+            request_id="req_confirm_no_ws",
+            tool_name="close_window",
+            args={"title_or_process": "Notepad"},
+            safety_mode="tiered",
+        ),
+        owner_id="test_owner",
+        websocket=None,
+    )
+    assert res.ok is False
+    assert res.data["denied"] is True
+    assert res.data["status"] == "denied"
+    assert res.data["reason_code"] == "confirmation_unavailable"

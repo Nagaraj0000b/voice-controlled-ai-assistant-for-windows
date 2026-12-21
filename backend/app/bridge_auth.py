@@ -117,16 +117,23 @@ class BridgeAuthorizer:
         capability: str | None = None,
         bound_port: int | None = None,
         dev_origins: tuple[str, ...] = ("http://localhost:5173", "http://127.0.0.1:5173"),
+        allow_insecure_local: bool = False,
     ) -> None:
         env_cap = os.environ.get("PILL_BRIDGE_CAPABILITY", "").strip()
-        self._capability = (capability if capability is not None else env_cap) or None
+        explicit = (capability if capability is not None else env_cap) or None
+        self._allow_insecure_local = bool(allow_insecure_local)
+        if explicit is None and not self._allow_insecure_local:
+            # Fail closed on standalone launches: mint an ephemeral 256-bit secret
+            # rather than accepting unauthenticated requests.
+            explicit = secrets.token_urlsafe(32)
+        self._capability = explicit
         self._bound_port = bound_port
         self._dev_mode = os.environ.get("PILL_DEV_MODE", "") == "1"
         self._dev_origins = frozenset(dev_origins)
 
     @property
     def capability_required(self) -> bool:
-        return self._capability is not None
+        return self._capability is not None or not self._allow_insecure_local
 
     def set_bound_port(self, port: int) -> None:
         self._bound_port = int(port)
@@ -166,7 +173,7 @@ class BridgeAuthorizer:
     def check_capability(self, provided: str | None) -> bool:
         """Constant-time verification of the 256-bit launch capability secret."""
         if self._capability is None:
-            return True
+            return self._allow_insecure_local
         if not provided:
             return False
         return hmac.compare_digest(self._capability.encode("utf-8"), provided.strip().encode("utf-8"))
