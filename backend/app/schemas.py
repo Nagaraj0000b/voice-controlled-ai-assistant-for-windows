@@ -699,7 +699,7 @@ class GetSystemInfoArgs(BaseModel):
 
 
 class RunCommandArgs(BaseModel):
-    """Run a PowerShell command (Protected destructive action — requires 1-click confirmation in Tiered mode)."""
+    """Run a PowerShell command (Protected destructive action — requires hands-free voice confirmation in Tiered mode)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -805,7 +805,6 @@ class ToolExecutionResult(BaseModel):
 
 
 DESTRUCTIVE_HOTKEY_SETS: tuple[frozenset[str], ...] = (
-    frozenset({"alt", "f4"}),
     frozenset({"win", "l"}),
     frozenset({"ctrl", "shift", "delete"}),
     frozenset({"ctrl", "alt", "delete"}),
@@ -814,7 +813,7 @@ DESTRUCTIVE_HOTKEY_SETS: tuple[frozenset[str], ...] = (
 
 def is_destructive_tool(tool_name: str, args: dict[str, Any]) -> bool:
     """Classify whether a tool call requires user confirmation under Tiered Safety."""
-    if tool_name in {"close_window", "system_power", "run_command"}:
+    if tool_name in {"system_power", "run_command"}:
         return True
     if tool_name == "keyboard_hotkey":
         raw_keys = args.get("keys")

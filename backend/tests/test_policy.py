@@ -54,6 +54,18 @@ def test_policy_catches_equivalent_effects_across_tools() -> None:
     # High-stakes CU intent ("Send 10-minute match invite") requires confirmation
     d_inv = evaluate_policy("click", {"x": 500, "y": 500}, intent="Click Send Invite button to challenge friend")
     assert d_inv.action == "confirm" and d_inv.reason_code == "high_stakes_gui_action"
+    assert evaluate_policy("click", {"x": 500, "y": 500}, intent="Click Checkout button").action == "confirm"
+    assert evaluate_policy("click", {"x": 500, "y": 500}, intent="Permanently delete account").action == "confirm"
+
+    # Normal everyday tasks (closing apps/tabs, reading posts, searching) run without confirmation!
+    assert evaluate_policy("close_window", {"title_or_process": "Notepad"}, safety_mode="tiered").action == "allow"
+    assert evaluate_policy("keyboard_hotkey", {"keys": ["alt", "f4"]}, safety_mode="tiered").action == "allow"
+    assert evaluate_policy("browser_tabs", {"action": "close", "tab_id": 1}, safety_mode="tiered").action == "allow"
+    assert evaluate_policy("click", {"x": 400, "y": 300}, intent="Open blog post").action == "allow"
+    assert evaluate_policy("click", {"x": 400, "y": 300}, intent="Submit search").action == "allow"
+    assert evaluate_policy("click", {"x": 400, "y": 300}, intent="Close tab").action == "allow"
+    assert evaluate_policy("keyboard_hotkey", {"keys": ["win", "l"]}, safety_mode="tiered").action == "confirm"
+    assert evaluate_policy("keyboard_hotkey", {"keys": ["ctrl", "shift", "delete"]}, safety_mode="tiered").action == "confirm"
 
     # Safe navigation/focus/draw allowed in tiered mode
     assert evaluate_policy("open_url", {"url": "https://chess.com", "browser": "edge"}).action == "allow"
@@ -63,6 +75,7 @@ def test_policy_catches_equivalent_effects_across_tools() -> None:
     assert evaluate_policy("open_url", {"url": "ms-msdt:/id"}, safety_mode="auto").action == "block"
     assert evaluate_policy("launch_app", {"target": "shell:AppsFolder\\foo"}, safety_mode="auto").action == "block"
     assert evaluate_policy("draw_on_screen", {"action": "text_box", "label": "Hi"}).action == "allow"
-    # Confirm-all protects non-read-only tools but allows read-only scans
+    # Confirm-all protects non-read-only tools (including close_window) but allows read-only scans
+    assert evaluate_policy("close_window", {"title_or_process": "Notepad"}, safety_mode="confirm_all").action == "confirm"
     assert evaluate_policy("mouse_click", {"x": 100, "y": 100}, safety_mode="confirm_all").action == "confirm"
     assert evaluate_policy("list_windows", {}, safety_mode="confirm_all").action == "allow"

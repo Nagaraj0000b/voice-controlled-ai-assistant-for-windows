@@ -30,9 +30,15 @@ describe('voiceApproval', () => {
 
   it('classifies typed approval text with strict fail-closed negation handling', () => {
     expect(classifyTypedApprovalText('approve')).toBe('approve');
+    expect(classifyTypedApprovalText('okay')).toBe('approve');
+    expect(classifyTypedApprovalText('sure')).toBe('approve');
+    expect(classifyTypedApprovalText('fine')).toBe('approve');
+    expect(classifyTypedApprovalText('sounds good')).toBe('approve');
     expect(classifyTypedApprovalText('Yes, go ahead!')).toBe('approve');
     expect(classifyTypedApprovalText('do it')).toBe('approve');
     expect(classifyTypedApprovalText('no')).toBe('deny');
+    expect(classifyTypedApprovalText('no thanks')).toBe('deny');
+    expect(classifyTypedApprovalText('forget it')).toBe('deny');
     expect(classifyTypedApprovalText('cancel')).toBe('deny');
     expect(classifyTypedApprovalText("don't approve")).toBe('deny');
     expect(classifyTypedApprovalText('wait a moment')).toBeNull();
@@ -192,7 +198,7 @@ describe('voiceApproval', () => {
       'Approve closing Notepad?'
     );
     expect(formatSpokenApprovalPrompt('run_command', { command: 'Get-Process' })).toBe(
-      'Approve running PowerShell command?'
+      'Approve running PowerShell command? Say okay or no.'
     );
     expect(formatSpokenApprovalPrompt('budget_confirm', { pct: 50 }, 'budget')).toContain(
       '50 percent'

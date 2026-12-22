@@ -22,14 +22,18 @@ def test_independent_browser_surface_blocks_host_tools() -> None:
 
 
 def test_broker_enforces_confirmation_on_direct_tools_and_fails_closed_without_channel() -> None:
+    # Normal close_window runs directly in tiered mode without confirmation
+    d_close = authorize_effect(tool_name="close_window", args={"title_or_process": "Notepad"}, safety_mode="tiered")
+    assert d_close.allowed is True
+
     # Destructive direct tool without on_confirm channel MUST fail closed (denied)
-    d_no_chan = authorize_effect(tool_name="close_window", args={"title_or_process": "Notepad"}, safety_mode="tiered")
+    d_no_chan = authorize_effect(tool_name="run_command", args={"command": "Get-Process"}, safety_mode="tiered")
     assert d_no_chan.allowed is False and d_no_chan.status == "denied"
 
     # Explicit user denial -> denied
     d_deny = authorize_effect(
-        tool_name="close_window",
-        args={"title_or_process": "Notepad"},
+        tool_name="run_command",
+        args={"command": "Get-Process"},
         safety_mode="tiered",
         on_confirm=lambda *_: False,
     )
@@ -37,8 +41,8 @@ def test_broker_enforces_confirmation_on_direct_tools_and_fails_closed_without_c
 
     # Explicit user approval -> allowed
     d_allow = authorize_effect(
-        tool_name="close_window",
-        args={"title_or_process": "Notepad"},
+        tool_name="run_command",
+        args={"command": "Get-Process"},
         safety_mode="tiered",
         on_confirm=lambda *_: True,
     )
@@ -63,8 +67,8 @@ def test_execute_tool_sync_fails_closed_on_confirm_without_channel() -> None:
     res = runtime.execute_tool_sync(
         ToolExecutionRequest(
             request_id="req_confirm_no_ws",
-            tool_name="close_window",
-            args={"title_or_process": "Notepad"},
+            tool_name="run_command",
+            args={"command": "Get-Process"},
             safety_mode="tiered",
         ),
         owner_id="test_owner",

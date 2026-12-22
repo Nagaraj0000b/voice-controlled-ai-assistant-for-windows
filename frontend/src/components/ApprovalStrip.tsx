@@ -72,6 +72,14 @@ export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny }: Appr
   const vState = voiceStatus?.state ?? 'listening';
   const approveHint = approval.approveHint ?? 'Approve';
   const denyHint = approval.denyHint ?? 'Deny';
+  const useDefaultHints =
+    approveHint.toLowerCase() === 'approve' && denyHint.toLowerCase() === 'deny';
+  const badgeText = useDefaultHints
+    ? 'Voice: “Approve / OK” · “No / Deny”'
+    : `Voice: “${approveHint}” / “${denyHint}”`;
+  const listeningPhrase = useDefaultHints
+    ? 'Say "Approve" / "Okay" or "No" / "Deny"'
+    : `Say "${approveHint}" or "${denyHint}"`;
   const isMeterActive =
     vState === 'listening' || vState === 'hearing' || vState === 'retry' || vState === 'fallback';
 
@@ -109,7 +117,7 @@ export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny }: Appr
                 ? 'Opening microphone for voice approval…'
                 : vState === 'fallback'
                   ? `Offline voice mode · Say "${approveHint}" or "${denyHint}"`
-                  : `Listening · Say "${approveHint}" or "${denyHint}"`);
+                  : `Listening · ${listeningPhrase}`);
 
   const statusColorClass =
     vState === 'denied'
@@ -146,7 +154,7 @@ export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny }: Appr
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           <span className="rounded bg-white/5 px-1.5 py-0.5 text-[9px] font-medium text-zinc-300">
-            Voice: &ldquo;{approveHint}&rdquo; / &ldquo;{denyHint}&rdquo;
+            {badgeText}
           </span>
           <span className="tabular shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
             {remainingSec}s

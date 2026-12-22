@@ -231,7 +231,7 @@ def test_routine_runner_invokes_on_confirm_for_protected_steps(tmp_path: Path) -
         id="r_test",
         name="Protected Step Test",
         trigger_phrases=["protected test"],
-        steps=[RoutineStep(kind="keyboard_hotkey", args={"keys": ["alt", "f4"]}, label="Close app")],
+        steps=[RoutineStep(kind="keyboard_hotkey", args={"keys": ["win", "l"]}, label="Lock screen")],
         icon="zap",
         created_utc="2026-01-01T00:00:00Z",
         updated_utc="2026-01-01T00:00:00Z",
