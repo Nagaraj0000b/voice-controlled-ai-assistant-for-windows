@@ -12,6 +12,7 @@ if str(BENCH_DIR) not in sys.path:
 
 from real_tasks import load_real10_tasks, run_real10_suite
 from report import compare_with_baseline, format_real10_markdown
+from run import default_real10_baseline_path
 
 
 def test_real10_catalog_and_shop_fixture() -> None:
@@ -62,3 +63,9 @@ def test_baseline_comparison_and_markdown_table() -> None:
     md = format_real10_markdown(current, baseline)
     assert "**Score:** 1/2 passed" in md
     assert "**Regressions:** 1" in md
+
+
+def test_default_real10_baseline_path_per_mode() -> None:
+    assert default_real10_baseline_path("offline").name == "real10_baseline.json"
+    assert default_real10_baseline_path("desktop").name == "real10_desktop_baseline.json"
+    assert default_real10_baseline_path("live").name == "real10_live_baseline.json"

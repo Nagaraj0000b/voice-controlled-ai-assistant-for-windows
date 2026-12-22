@@ -196,6 +196,7 @@ def _run_t01_notepad_poem(task: dict[str, Any], *, desktop: bool, live: bool, ap
     ctrl = Win32Controller()
     spawned_pid = 0
     spawned_hwnd = 0
+    was_existing = False
     try:
         if live and api_key:
             from app.computer_use_agent import ComputerUseAgent
@@ -210,6 +211,7 @@ def _run_t01_notepad_poem(task: dict[str, Any], *, desktop: bool, live: bool, ap
                 notes=f"state={out.state} reason={out.stopped_reason or 'ok'}",
             )
         launched = ctrl.launch_app(LaunchAppArgs(target="notepad", wait_for_window=True))
+        was_existing = launched.get("method") == "existing_window"
         win_info = launched.get("window") or {}
         spawned_hwnd = int(win_info.get("hwnd") or 0)
         if not launched.get("window_ready") or not spawned_hwnd:
@@ -235,10 +237,11 @@ def _run_t01_notepad_poem(task: dict[str, Any], *, desktop: bool, live: bool, ap
     except Exception as exc:
         return _make_row(task, route="live_ai" if (live and api_key) else "desktop_real", passed=False, elapsed_ms=(time.perf_counter() - t0) * 1000.0, notes=str(exc)[:120])
     finally:
-        if spawned_pid:
-            _kill_pid_safe(spawned_pid)
-        elif spawned_hwnd:
-            _close_window_gracefully(spawned_hwnd)
+        if not was_existing:
+            if spawned_pid:
+                _kill_pid_safe(spawned_pid)
+            elif spawned_hwnd:
+                _close_window_gracefully(spawned_hwnd)
 
 
 def _run_t02_calculator_math(task: dict[str, Any], *, desktop: bool, live: bool, api_key: str | None) -> dict[str, object]:
@@ -267,8 +270,11 @@ def _run_t02_calculator_math(task: dict[str, Any], *, desktop: bool, live: bool,
             notes="485 * 37 -> UIA CalculatorResults=17945 contract",
         )
 
+    from app.schemas import ListWindowsArgs
+
     ctrl = Win32Controller()
     calc_hwnd = 0
+    before_hwnds = {w.hwnd for w in ctrl.list_windows(ListWindowsArgs(max_results=50))}
     try:
         res = ctrl.calculator_compute(expr)
         ok = res.get("ok") is True and res.get("result") == "17945"
@@ -283,8 +289,21 @@ def _run_t02_calculator_math(task: dict[str, Any], *, desktop: bool, live: bool,
     except Exception as exc:
         return _make_row(task, route="desktop_real", passed=False, elapsed_ms=(time.perf_counter() - t0) * 1000.0, notes=str(exc)[:120])
     finally:
-        if calc_hwnd:
+        closed: set[int] = set()
+        if calc_hwnd and calc_hwnd not in before_hwnds:
             _close_window_gracefully(calc_hwnd)
+            closed.add(calc_hwnd)
+        try:
+            for w in ctrl.list_windows(ListWindowsArgs(max_results=50)):
+                if (
+                    w.hwnd not in before_hwnds
+                    and w.hwnd not in closed
+                    and ("calc" in w.title.lower() or "calc" in w.process_name.lower())
+                ):
+                    _close_window_gracefully(w.hwnd)
+                    closed.add(w.hwnd)
+        except Exception:
+            pass
 
 
 def _run_t03_youtube_search_play(task: dict[str, Any], *, desktop: bool, live: bool, api_key: str | None) -> dict[str, object]:
@@ -320,15 +339,22 @@ def _run_t03_youtube_search_play(task: dict[str, Any], *, desktop: bool, live: b
             page = surface.worker._page
             if page is None:
                 return False, "browser page unavailable", 0
+            link = page.locator("a#video-title").first
+            try:
+                await link.wait_for(state="visible", timeout=4000)
+            except Exception:
+                pass
             title = await page.title()
             cur_url = page.url or ""
             if "youtube.com" not in cur_url.lower():
                 return False, f"unexpected url: {cur_url[:60]}", 0
-            link = page.locator("a#video-title").first
             count = await link.count()
             if count > 0:
                 await link.click(timeout=5000)
-                await page.wait_for_timeout(800)
+                try:
+                    await page.wait_for_url("**/watch**", timeout=1500)
+                except Exception:
+                    await page.wait_for_timeout(800)
                 if "/watch" in (page.url or "").lower():
                     return True, f"opened video: {(await page.title())[:48]}", 0
             return True, f"search loaded: {title[:48]}", 0
@@ -655,11 +681,15 @@ def _run_t08_organize_windows_snap(task: dict[str, Any], *, desktop: bool, live:
     stop_ev = threading.Event()
 
     def _spawn() -> None:
-        h1 = user32.CreateWindowExW(0x08000080, "STATIC", "Bench Snap Left", 0x90C00000, 100, 100, 400, 300, None, None, None, None)
-        h2 = user32.CreateWindowExW(0x08000080, "STATIC", "Bench Snap Right", 0x90C00000, 200, 150, 400, 300, None, None, None, None)
+        h1 = user32.CreateWindowExW(0x08040000, "STATIC", "Bench Snap Left", 0x10CF0000, 100, 100, 400, 300, None, None, None, None)
+        h2 = user32.CreateWindowExW(0x08040000, "STATIC", "Bench Snap Right", 0x10CF0000, 200, 150, 400, 300, None, None, None, None)
         if not h1 or not h2:
             ready.put(None)
             return
+        user32.ShowWindow(h1, 4)
+        user32.ShowWindow(h2, 4)
+        user32.UpdateWindow(h1)
+        user32.UpdateWindow(h2)
         ready.put((int(h1), int(h2)))
         msg = wintypes.MSG()
         try:
@@ -681,6 +711,7 @@ def _run_t08_organize_windows_snap(task: dict[str, Any], *, desktop: bool, live:
         return _make_row(task, route="desktop_real", passed=False, elapsed_ms=(time.perf_counter() - t0) * 1000.0, notes="Could not create disposable fixture windows")
 
     h1, h2 = handles
+    time.sleep(0.05)
     ctrl = Win32Controller()
     try:
         ctrl.manage_window(ManageWindowArgs(action="snap_left", hwnd=h1, monitor_index=1))

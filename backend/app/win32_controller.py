@@ -359,6 +359,8 @@ user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWOR
 user32.OpenInputDesktop.restype = ctypes.c_void_p
 user32.CloseDesktop.argtypes = [ctypes.c_void_p]
 user32.CloseDesktop.restype = wintypes.BOOL
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 user32.IsIconic.argtypes = [wintypes.HWND]
@@ -1480,7 +1482,16 @@ class Win32Controller:
         segments = {part.strip().lower() for part in re.split(r"\s+[-–—|]\s+", win.title)}
         if stem in known and process != "applicationframehost":
             return False
-        return bool(segments & (titles - {"", "app", "application"}))
+        clean_titles = titles - {"", "app", "application"}
+        if segments & clean_titles:
+            return True
+        if process == "applicationframehost" and clean_titles:
+            return any(
+                re.match(rf"^{re.escape(t)}(?:\s|[+:\-–—|]|$)", seg)
+                for seg in segments
+                for t in clean_titles
+            )
+        return False
 
     def launch_app(self, args: LaunchAppArgs) -> dict[str, Any]:
         """Launch any Windows Win32, Start Menu, UWP/Store app, or allowlisted protocol URI.
@@ -2137,27 +2148,36 @@ class Win32Controller:
                     raise RuntimeError("The requested editor window is not open.")
             else:
                 target = self._resolve_window(None, args.target_window)
-        if target is not None:
-            if self._get_active_hwnd() != target.hwnd and not self._force_foreground(target.hwnd):
-                raise RuntimeError("Could not focus the requested text editor.")
-            if self._get_active_hwnd() != target.hwnd:
-                raise RuntimeError("The requested editor is not foreground; no text was sent.")
         # A requested target must remain the same through clearing and typing.
         def check_target() -> None:
             if target is not None and self._get_active_hwnd() != target.hwnd:
                 raise RuntimeError("Text editor changed while preparing input.")
 
+        if target is not None:
+            if self._get_active_hwnd() != target.hwnd and not self._force_foreground(target.hwnd):
+                raise RuntimeError("Could not focus the requested text editor.")
+            if self._get_active_hwnd() != target.hwnd:
+                raise RuntimeError("The requested editor is not foreground; no text was sent.")
+            if user32.IsWindow(target.hwnd):
+                for _ in range(8):
+                    check_target()
+                    if self.uia.focus_window_editor(target.hwnd, target.pid):
+                        break
+                    time.sleep(0.05)
+
         def finish(result: dict[str, Any]) -> dict[str, Any]:
             if target is None or args.press_enter:
                 return result
             expected = args.text.replace("\r\n", "\n").replace("\r", "\n")
-            for _ in range(5):
+            for _ in range(8):
                 if self._get_active_hwnd() != target.hwnd:
                     break
                 actual = self.uia.read_focused_text(target.pid)
+                if actual is None:
+                    actual = self.uia.read_window_editor_text(target.hwnd, target.pid)
                 if actual is not None and expected in actual.replace("\r\n", "\n").replace("\r", "\n"):
                     return {**result, "verified": True, "status": "verified"}
-                time.sleep(0.07)
+                time.sleep(0.08)
             return {**result, "verified": False, "status": "unverified", "ok": False,
                     "error": "Text input was issued but could not be read back in the intended editor. Inspect before retrying."}
         if args.clear_first:
@@ -2235,8 +2255,17 @@ class Win32Controller:
         with self._input_lock:
             check_target()
             if events:
-                arr = (INPUT * len(events))(*events)
-                user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+                if len(events) <= 32:
+                    arr = (INPUT * len(events))(*events)
+                    user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+                else:
+                    for offset in range(0, len(events), 32):
+                        check_target()
+                        chunk = events[offset : offset + 32]
+                        arr = (INPUT * len(chunk))(*chunk)
+                        user32.SendInput(len(chunk), arr, ctypes.sizeof(INPUT))
+                        if offset + 32 < len(events):
+                            time.sleep(0.005)
 
         return finish({
             "typed_chars": len(args.text),
@@ -2300,16 +2329,52 @@ class Win32Controller:
             if int(user32.SendInput(2, events, ctypes.sizeof(INPUT))) != 2:
                 raise RuntimeError("Calculator key input was not accepted.")
             time.sleep(0.025)
-        for _ in range(8):
-            label = self.uia.read_named_control(hwnd, "CalculatorResults") or ""
-            match = re.search(r"[-−]?\d[\d,]*(?:\.\d+)?", label)
-            if match:
-                actual = Decimal(match.group().replace(",", "").replace("−", "-"))
+        def _matches_expected(text: str) -> Decimal | None:
+            for m in re.finditer(r"[-−]?\d[\d,]*(?:\.\d+)?", text):
+                try:
+                    actual = Decimal(m.group().replace(",", "").replace("−", "-"))
+                except Exception:
+                    continue
                 if abs(actual - expected) <= max(abs(expected), Decimal(1)) * Decimal("1e-12"):
-                    return {"ok": True, "status": "verified", "expression": expression, "result": str(actual)}
+                    return actual
+            return None
+
+        for attempt in range(8):
+            label = self.uia.read_named_control(hwnd, "CalculatorResults")
+            if label:
+                matched = _matches_expected(label)
+                if matched is not None:
+                    return {"ok": True, "status": "verified", "expression": expression, "result": str(matched)}
+            else:
+                for candidate in self.uia.read_window_text_values(hwnd):
+                    matched = _matches_expected(candidate)
+                    if matched is not None:
+                        return {"ok": True, "status": "verified", "expression": expression, "result": str(matched)}
+                if attempt == 3 and self._get_active_hwnd() == hwnd and user32.IsWindow(hwnd):
+                    prev_clip: str | None = None
+                    try:
+                        prev_clip = str(self.clipboard_action(ClipboardActionArgs(action="read")).get("text", ""))
+                    except Exception:
+                        prev_clip = None
+                    try:
+                        self.keyboard_hotkey(KeyboardHotkeyArgs(keys=["ctrl", "c"]))
+                        time.sleep(0.06)
+                        clip_text = str(self.clipboard_action(ClipboardActionArgs(action="read")).get("text", ""))
+                        matched = _matches_expected(clip_text)
+                        if matched is not None:
+                            return {"ok": True, "status": "verified", "expression": expression, "result": str(matched)}
+                    except Exception:
+                        pass
+                    finally:
+                        if prev_clip is not None:
+                            try:
+                                self.clipboard_action(ClipboardActionArgs(action="write", text=prev_clip))
+                            except Exception:
+                                pass
             time.sleep(0.08)
+        win_title = str((launch.get("window") or {}).get("title") or "Calculator")
         return {"ok": False, "status": "unverified", "expression": expression, "expected_result": str(expected),
-                "error": "Calculator input was issued, but its display did not match the expected result."}
+                "error": f"Calculator input was issued to '{win_title}', but its display did not match the expected result."}
 
     # ------------------------------------------------------------------
     # Media, Clipboard, Files, System Info & Power

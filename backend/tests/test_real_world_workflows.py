@@ -99,3 +99,44 @@ def test_research_needs_requested_count_and_actual_in_budget_source():
     assert verified_research_finding(item, page_text=quote, url="https://example.test/item", budget=budget)
     assert not verified_research_finding(item, page_text=quote, url="https://www.google.com/search?q=laptops", budget=budget)
     assert not verified_research_finding(item, page_text="Fixture Laptop ₹79,990", url="https://example.test/item", budget=budget)
+
+
+def test_launch_window_matches_calculator_plus_uwp_and_rejects_browser_tab():
+    ctrl = Win32Controller()
+    assert ctrl._launch_window_matches(window(1, "Calculator +", "ApplicationFrameHost.exe"), "calculator", "calc.exe")
+    assert not ctrl._launch_window_matches(window(2, "Calculator + - Google Chrome", "chrome.exe"), "calculator", "calc.exe")
+
+
+def test_targeted_text_falls_back_to_window_editor_only_when_focused_is_none():
+    ctrl = Win32Controller()
+    target = window(12, "Untitled - Notepad", "notepad.exe", True)
+    ctrl._resolve_window = MagicMock(return_value=target)
+    ctrl.list_windows = MagicMock(return_value=[target])
+    ctrl._get_active_hwnd = MagicMock(return_value=12)
+    ctrl._get_window_title = MagicMock(return_value=target.title)
+    ctrl._get_process_name = MagicMock(return_value="notepad.exe")
+    ctrl.uia.read_focused_text = MagicMock(return_value=None)
+    ctrl.uia.read_window_editor_text = MagicMock(return_value="Line one\r\nLine two")
+    with patch("app.win32_controller.user32.SendInput", return_value=36):
+        result = ctrl.keyboard_type(KeyboardTypeArgs(text="Line one\nLine two", target_window="notepad"))
+    assert result["verified"] is True
+    ctrl.uia.read_window_editor_text.assert_called()
+
+    ctrl.uia.read_window_editor_text.reset_mock()
+    ctrl.uia.read_focused_text = MagicMock(return_value="unrelated")
+    with patch("app.win32_controller.user32.SendInput", return_value=36):
+        result2 = ctrl.keyboard_type(KeyboardTypeArgs(text="Line one", target_window="notepad"))
+    assert result2["ok"] is False and result2["status"] == "unverified"
+    ctrl.uia.read_window_editor_text.assert_not_called()
+
+
+def test_calculator_falls_back_to_window_text_values_when_results_id_missing():
+    ctrl = Win32Controller()
+    ctrl.launch_app = MagicMock(return_value={"window_ready": True, "window": {"hwnd": 17, "title": "Calculator +"}})
+    ctrl._get_active_hwnd = MagicMock(return_value=17)
+    ctrl.uia.read_named_control = MagicMock(return_value=None)
+    ctrl.uia.read_window_text_values = MagicMock(return_value=["485 × 37", "17,945"])
+    with patch("app.win32_controller.user32.SendInput", return_value=2) as send:
+        result = ctrl.calculator_compute("485 * 37")
+    assert result["status"] == "verified" and result["result"] == "17945"
+    assert send.call_count == 8
