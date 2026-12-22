@@ -206,6 +206,13 @@ def _load_baseline(path: Path) -> list[dict[str, object]] | None:
     return None
 
 
+def default_real10_baseline_path(mode: str) -> Path:
+    """Return the baseline JSON path for a `real10` execution mode (`offline`, `desktop`, `live`)."""
+    if mode == "offline":
+        return ROOT / "bench" / "baselines" / "real10_baseline.json"
+    return ROOT / "bench" / "baselines" / f"real10_{mode}_baseline.json"
+
+
 def _save_baseline(path: Path, rows: list[dict[str, object]], *, suite: str, mode: str) -> None:
     """Persist sanitized benchmark baseline JSON (zero secrets or user content)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -220,7 +227,6 @@ def _save_baseline(path: Path, rows: list[dict[str, object]], *, suite: str, mod
 
 def main() -> int:
     """CLI entry point for Gemini Live Windows Pill benchmark suites."""
-    default_baseline = str(ROOT / "bench" / "baselines" / "real10_baseline.json")
     parser = argparse.ArgumentParser(description="Gemini Live Windows Pill Benchmark Runner")
     parser.add_argument("--suite", choices=["replay", "browser", "paint", "real10"], default="replay")
     parser.add_argument("--route", choices=["managed", "visual"], default="managed")
@@ -231,7 +237,7 @@ def main() -> int:
     parser.add_argument("--provider", action="store_true", help="Opt in to paid live provider API calls")
     parser.add_argument("--task", type=str, default=None, help="Filter real10 to a task ID prefix (e.g. T01)")
     parser.add_argument("--bridge-url", type=str, default="http://127.0.0.1:8765")
-    parser.add_argument("--baseline", type=str, default=default_baseline)
+    parser.add_argument("--baseline", type=str, default=None)
     parser.add_argument("--save-baseline", action="store_true", help="Write baseline JSON when all tasks pass")
     parser.add_argument("--compare", action="store_true", help="Compare results against --baseline")
     args = parser.parse_args()
@@ -239,19 +245,19 @@ def main() -> int:
     if args.suite == "real10":
         from real_tasks import run_real10_suite
 
+        mode = "live" if (args.live or args.provider) else ("desktop" if args.desktop else "offline")
         rows = run_real10_suite(
             desktop=args.desktop,
             live=(args.live or args.provider),
             task_filter=args.task,
             bridge_url=args.bridge_url,
         )
-        baseline_path = Path(args.baseline)
+        baseline_path = Path(args.baseline) if args.baseline else default_real10_baseline_path(mode)
         baseline_rows = _load_baseline(baseline_path) if args.compare else None
         print(format_real10_markdown(rows, baseline_rows=baseline_rows))
         print("\nJSON_REPORT:", json.dumps(rows))
         all_ok = len(rows) > 0 and all(int(r["passed"]) >= int(r["total"]) for r in rows)
         if args.save_baseline and all_ok and not args.task:
-            mode = "live" if (args.live or args.provider) else ("desktop" if args.desktop else "offline")
             _save_baseline(baseline_path, rows, suite="real10", mode=mode)
             print(f"\nSaved baseline to {baseline_path}")
         return 0 if all_ok else 1

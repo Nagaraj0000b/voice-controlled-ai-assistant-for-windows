@@ -240,6 +240,136 @@ class UIAutomationEngine:
         except Exception:
             return None
 
+    def focus_window_editor(self, hwnd: int, process_id: int) -> bool:
+        """Ensure the inner Document or Edit control of `hwnd` has keyboard focus.
+
+        Windows 11 Notepad (`RichEditD2DPT`) initializes its XAML chrome asynchronously,
+        so typing immediately after the top-level window appears can miss the editor.
+
+        Args:
+            hwnd: Target top-level window handle.
+            process_id: Expected owning PID of the editor control.
+
+        Returns:
+            ``True`` when an eligible non-password Document/Edit control in
+            ``process_id`` is focused, otherwise ``False``.
+        """
+        try:
+            _mod, uia = self._get_uia()
+            el = uia.GetFocusedElement()
+            if (
+                el
+                and int(el.CurrentProcessId) == process_id
+                and not el.CurrentIsPassword
+                and int(el.CurrentControlType) in (50030, 50004)
+            ):
+                return True
+            root = uia.ElementFromHandle(hwnd)
+            if not root:
+                return False
+            cond = uia.CreateOrCondition(
+                uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, 50030),
+                uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, 50004),
+            )
+            ed = root.FindFirst(TREE_SCOPE_DESCENDANTS, cond)
+            if ed and int(ed.CurrentProcessId) == process_id and not ed.CurrentIsPassword:
+                ed.SetFocus()
+                return True
+        except Exception:
+            return False
+        return False
+
+    def read_window_editor_text(self, hwnd: int, process_id: int) -> str | None:
+        """Read text from the first non-password Document/Edit descendant in `hwnd`.
+
+        Used as a targeted fallback when ``GetFocusedElement()`` temporarily returns
+        ``None`` (for example right after typing into WinUI 3 / ``RichEditD2DPT``).
+
+        Args:
+            hwnd: Target top-level window handle.
+            process_id: Expected owning PID of the editor control.
+
+        Returns:
+            Extracted editor text, or ``None`` if unavailable or owned by another PID.
+        """
+        try:
+            mod, uia = self._get_uia()
+            root = uia.ElementFromHandle(hwnd)
+            if not root:
+                return None
+            cond = uia.CreateOrCondition(
+                uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, 50030),
+                uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, 50004),
+            )
+            ed = root.FindFirst(TREE_SCOPE_DESCENDANTS, cond)
+            if not ed or int(ed.CurrentProcessId) != process_id or ed.CurrentIsPassword:
+                return None
+            for pattern_id, iface_name in ((10014, "IUIAutomationTextPattern"), (UIA_VALUE_PATTERN_ID, "IUIAutomationValuePattern")):
+                try:
+                    raw = ed.GetCurrentPattern(pattern_id)
+                    if not raw:
+                        continue
+                    pattern = raw.QueryInterface(getattr(mod, iface_name))
+                    return str(pattern.DocumentRange.GetText(12000) if pattern_id == 10014 else pattern.CurrentValue or "")
+                except Exception:
+                    continue
+        except Exception:
+            return None
+        return None
+
+    def read_window_text_values(self, hwnd: int, max_elements: int = 80) -> list[str]:
+        """Collect unique non-empty names/values from Text/Edit/Document descendants.
+
+        Provides a fallback readback for alternative calculator apps (such as
+        ``Calculator +``) that do not expose ``AutomationId="CalculatorResults"``.
+
+        Args:
+            hwnd: Target top-level window handle.
+            max_elements: Maximum number of matching descendants to inspect.
+
+        Returns:
+            Ordered list of unique non-empty strings extracted from ``hwnd``.
+        """
+        values: list[str] = []
+        seen: set[str] = set()
+        try:
+            mod, uia = self._get_uia()
+            root = uia.ElementFromHandle(hwnd)
+            if not root:
+                return values
+            cond = uia.CreateOrCondition(
+                uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, 50020),
+                uia.CreateOrCondition(
+                    uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, 50004),
+                    uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, 50030),
+                ),
+            )
+            found = root.FindAll(TREE_SCOPE_DESCENDANTS, cond)
+            if not found:
+                return values
+            count = min(int(found.Length), max(1, int(max_elements)))
+            for idx in range(count):
+                try:
+                    el = found.GetElement(idx)
+                    if not el or el.CurrentIsPassword:
+                        continue
+                    name = str(el.CurrentName or "").strip()
+                    if name and name not in seen:
+                        seen.add(name)
+                        values.append(name)
+                    raw_val = el.GetCurrentPattern(UIA_VALUE_PATTERN_ID)
+                    if raw_val:
+                        val_pat = raw_val.QueryInterface(getattr(mod, "IUIAutomationValuePattern"))
+                        val = str(val_pat.CurrentValue or "").strip()
+                        if val and val not in seen:
+                            seen.add(val)
+                            values.append(val)
+                except Exception:
+                    continue
+        except Exception:
+            return values
+        return values
+
     def act_at_point(
         self, px: int, py: int, *, operation: str, text: str = "", replace: bool = False,
         direction: str = "", amount: int = 1, before_effect: Any = None,
