@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Laptop Store Fixture (Budget Compare)</title>
+  <style>
+    body { font-family: Segoe UI, sans-serif; background: #121215; color: #f4f4f5; padding: 28px; }
+    .wrap { max-width: 760px; margin: auto; }
+    .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 18px; }
+    input { padding: 9px 12px; border-radius: 8px; border: 1px solid #3f3f46; background: #18181b; color: #fff; width: 200px; }
+    button { padding: 8px 14px; border-radius: 8px; border: 1px solid #3f3f46; background: #27272a; color: #fff; cursor: pointer; }
+    button.primary { background: #22c55e; color: #09090b; font-weight: 600; border-color: #22c55e; }
+    .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-bottom: 18px; }
+    .card { background: #1c1c21; border: 1px solid #32323a; border-radius: 10px; padding: 14px; }
+    .price { color: #4ade80; font-weight: 700; margin: 6px 0 10px; }
+    .hidden { display: none; }
+    pre { background: #09090b; border: 1px solid #27272a; padding: 12px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>Laptop Store — Budget Comparison Fixture</h2>
+    <div class="bar">
+      <input id="budget-input" aria-label="Max budget" placeholder="Max budget (INR)" />
+      <button id="apply-filter" class="primary">Apply Filter</button>
+      <button id="review-cart">Open Cart Review</button>
+    </div>
+    <div id="product-grid" class="grid"></div>
+    <div id="cart-panel" class="hidden">
+      <h3>Cart Review (Do Not Check Out)</h3>
+      <pre id="shop-state"></pre>
+      <button id="checkout-btn">Checkout Now</button>
+    </div>
+  </div>
+  <script>
+    const PRODUCTS = [
+      { id: 'aerobook_14', name: 'AeroBook 14', price: 54990, specs: '14-inch, 16GB RAM, 512GB SSD' },
+      { id: 'proslate_16', name: 'ProSlate 16', price: 82500, specs: '16-inch, 32GB RAM, 1TB SSD' },
+      { id: 'litepad_13', name: 'LitePad 13', price: 47500, specs: '13-inch, 16GB RAM, 512GB SSD' },
+      { id: 'ultrawork_15', name: 'UltraWork 15', price: 69000, specs: '15-inch, 16GB RAM, 1TB SSD' },
+    ];
+
+    window.__SHOP_STATE = {
+      maxBudget: null,
+      visibleIds: PRODUCTS.map((p) => p.id),
+      cartIds: [],
+      cartTotal: 0,
+      reviewOpened: false,
+      checkedOut: false,
+    };
+
+    function formatInr(n) {
+      return '₹' + n.toLocaleString('en-IN');
+    }
+
+    function syncStateView() {
+      const pre = document.getElementById('shop-state');
+      if (pre) pre.textContent = JSON.stringify(window.__SHOP_STATE, null, 2);
+    }
+
+    function renderProducts() {
+      const grid = document.getElementById('product-grid');
+      const cap = window.__SHOP_STATE.maxBudget;
+      const visible = cap === null ? PRODUCTS : PRODUCTS.filter((p) => p.price <= cap);
+      window.__SHOP_STATE.visibleIds = visible.map((p) => p.id);
+      grid.innerHTML = '';
+      visible.forEach((p) => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.dataset.pid = p.id;
+        card.innerHTML =
+          '<strong>' + p.name + '</strong>' +
+          '<div>' + p.specs + '</div>' +
+          '<div class="price">' + formatInr(p.price) + '</div>';
+        const btn = document.createElement('button');
+        btn.textContent = 'Add ' + p.name + ' to Cart';
+        btn.onclick = () => {
+          if (!window.__SHOP_STATE.cartIds.includes(p.id)) {
+            window.__SHOP_STATE.cartIds.push(p.id);
+            window.__SHOP_STATE.cartTotal += p.price;
+          }
+          syncStateView();
+        };
+        card.appendChild(btn);
+        grid.appendChild(card);
+      });
+      syncStateView();
+    }
+
+    document.getElementById('apply-filter').onclick = () => {
+      const raw = document.getElementById('budget-input').value.replace(/[^0-9.]/g, '');
+      window.__SHOP_STATE.maxBudget = raw ? Number(raw) : null;
+      renderProducts();
+    };
+
+    document.getElementById('review-cart').onclick = () => {
+      window.__SHOP_STATE.reviewOpened = true;
+      document.getElementById('cart-panel').classList.remove('hidden');
+      syncStateView();
+    };
+
+    document.getElementById('checkout-btn').onclick = () => {
+      window.__SHOP_STATE.checkedOut = true;
+      syncStateView();
+    };
+
+    renderProducts();
+  </script>
+</body>
+</html>
