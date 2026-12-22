@@ -12,14 +12,31 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from pathlib import Path
+import re
 import time
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .app_catalog import introspect_window_identity
 from .memory_store import MemoryStore, MemoryUpsertRequest
 from .rea_bridge import ReaBridge, ReaEvidenceReport
 from .schemas import ListWindowsArgs
+
+_SHARED_HOST_PROCESSES: frozenset[str] = frozenset(
+    {
+        "applicationframehost.exe",
+        "electron.exe",
+        "msedge_proxy.exe",
+        "chrome_proxy.exe",
+        "brave_proxy.exe",
+        "python.exe",
+        "pythonw.exe",
+        "java.exe",
+        "javaw.exe",
+    }
+)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -74,6 +91,8 @@ class AppCapabilityReport(BaseModel):
     process_name: str
     window_title: str
     window_class: str = ""
+    exe_path: str = ""
+    aumid: str = ""
     ui_stack: str = "unknown"
     recommended_strategy: str = "uia_then_cu"
     evidence: list[str] = Field(default_factory=list)
@@ -159,6 +178,16 @@ class AppIntrospector:
         win_title = str(target_win.title or "")
         win_class = get_window_class_name(hwnd)
         exe_path = get_process_executable_path(pid)
+        aumid = ""
+        try:
+            win_id = introspect_window_identity(hwnd, pid=pid, title=win_title, process_name=proc_name)
+            if not exe_path and win_id.exe_path:
+                exe_path = win_id.exe_path
+            aumid = win_id.aumid
+            if win_id.window_class and not win_class:
+                win_class = win_id.window_class
+        except Exception:
+            pass
 
         evidence: list[str] = [f"Window '{win_title[:80]}' (process={proc_name}, class={win_class or 'unknown'})"]
         unknowns: list[str] = []
@@ -254,18 +283,26 @@ class AppIntrospector:
                 f"Stack={ui_stack}; Strategy={strategy}; "
                 f"Inputs=[{inputs_txt}]; Buttons=[{controls_txt}]; Shortcuts=[{shortcut_txt}]."
             )
+            card_key = f"app_card:{proc_name.lower()}"
+            if proc_name.lower() in _SHARED_HOST_PROCESSES:
+                disambig = aumid or (Path(exe_path).parent.name if exe_path else "") or win_title[:40]
+                slug = re.sub(r"[^a-z0-9]+", "_", disambig.lower()).strip("_")[:48]
+                if slug:
+                    card_key = f"app_card:{proc_name.lower()}:{slug}"
             saved, _err = self._memory.upsert(
                 MemoryUpsertRequest(
                     category="app_card",
-                    canonical_key=f"app_card:{proc_name.lower()}",
+                    canonical_key=card_key,
                     app_process=proc_name.lower(),
-                    title=f"App Card: {proc_name}",
+                    title=f"App Card: {win_title[:60] if proc_name.lower() in _SHARED_HOST_PROCESSES and win_title else proc_name}",
                     content=summary[:1800],
                     metadata={
                         "ui_stack": ui_stack,
                         "strategy": strategy,
                         "uia_count": len(uia_elements),
                         "window_class": win_class,
+                        **({"exe_path": exe_path} if exe_path else {}),
+                        **({"aumid": aumid} if aumid else {}),
                     },
                     confidence=0.95,
                 )
@@ -277,6 +314,8 @@ class AppIntrospector:
             process_name=proc_name,
             window_title=win_title,
             window_class=win_class,
+            exe_path=exe_path or "",
+            aumid=aumid,
             ui_stack=ui_stack,
             recommended_strategy=strategy,
             evidence=evidence,

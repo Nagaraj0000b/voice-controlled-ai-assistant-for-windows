@@ -212,9 +212,62 @@ export interface ErrorLesson {
   prevented_count: number;
   severity: 'low' | 'medium' | 'high';
   status: 'active' | 'resolved';
+  confidence?: number;
+  pinned?: boolean;
+  source?: 'tool_error' | 'verifier' | 'trace_miner' | 'user_correction';
+  last_verified_utc?: string | null;
   created_utc: string;
   updated_utc: string;
   last_seen_utc: string;
+}
+
+export interface InstalledAppEntry {
+  id: string;
+  display_name: string;
+  norm_name: string;
+  launch_kind: 'executable' | 'shortcut' | 'aumid' | 'app_uri';
+  launch_target: string;
+  launch_args: string[];
+  working_dir: string;
+  exe_path: string;
+  process_name: string;
+  aumid: string;
+  source: string;
+  description: string;
+  pinned: boolean;
+  launch_count: number;
+  last_seen_utc: string;
+  updated_utc: string;
+}
+
+export interface TeachTaskStatus {
+  recording: boolean;
+  session_id: string;
+  task_name: string;
+  step_count: number;
+  elapsed_s: number;
+  recent_steps?: Array<{
+    kind: string;
+    process_name?: string;
+    window_title?: string;
+    target_name?: string;
+    text?: string;
+    keys?: string[];
+    redacted?: boolean;
+  }>;
+}
+
+export interface LogAnalysisSummary {
+  scanned_lines: number;
+  total_runs: number;
+  succeeded_runs: number;
+  partial_runs: number;
+  failed_runs: number;
+  verification_failures: number;
+  success_rate_pct: number;
+  lessons_created_or_updated: number;
+  decayed_lessons: number;
+  top_failure_reasons: Array<{ reason: string; count: number }>;
 }
 
 export interface PlaybookStep {
@@ -248,6 +301,26 @@ export interface Playbook {
   last_run_utc: string | null;
 }
 
+export interface AppBinding {
+  id: string;
+  canonical_name: string;
+  aliases: string[];
+  launch_kind: 'executable' | 'shortcut' | 'aumid' | 'app_uri';
+  launch_target: string;
+  launch_args: string[];
+  working_dir: string;
+  process_name: string;
+  exe_path: string;
+  aumid: string;
+  window_class: string;
+  window_title_hint: string;
+  source: 'demonstration' | 'manual' | 'discovered';
+  use_count: number;
+  created_utc: string;
+  updated_utc: string;
+  last_used_utc: string | null;
+}
+
 export interface MemoryStats {
   total: number;
   user_preference?: number;
@@ -257,6 +330,8 @@ export interface MemoryStats {
   failure_note?: number;
   error_lesson?: number;
   playbook?: number;
+  app_binding?: number;
+  installed_app?: number;
 }
 
 export interface ReaToolStatus {
@@ -310,11 +385,20 @@ export interface RoutineStep {
   fallback_goal?: string | null;
 }
 
+export interface RoutineParameter {
+  name: string;
+  description?: string;
+  default_value?: string;
+  required?: boolean;
+}
+
 export interface Routine {
   id: string;
   name: string;
   trigger_phrases: string[];
   steps: RoutineStep[];
+  parameters?: RoutineParameter[];
+  source?: 'manual' | 'agent' | 'user_demo';
   icon: 'paint' | 'browser' | 'scan' | 'layout' | 'settings' | 'zap';
   run_count: number;
   last_run_utc: string | null;

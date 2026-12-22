@@ -10,11 +10,155 @@ Separates intermediate action receipts from final goal completion:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any, Literal
 
+from google import genai
+from google.genai import types as genai_types
+from pydantic import BaseModel, ConfigDict, Field
+
+from .gemini_schema import to_gemini_response_schema
+from .outcomes import scrub_sensitive_text
 from .surfaces.base import Evidence, EvidenceOutcome
 
 GoalOutcomeState = Literal["succeeded", "partial", "needs_user", "failed"]
+
+VISUAL_VERIFIER_MODEL = "gemini-3.5-flash-lite"
+
+_DESTRUCTIVE_OR_SUBMIT_RE = re.compile(
+    r"\b(send|submit|delete|remove|erase|wipe|format|purchase|buy|pay|checkout|transfer|"
+    r"publish|post|confirm\s+order|place\s+order|unsubscribe|cancel\s+subscription)\b",
+    re.I,
+)
+
+
+class VisualGoalJudgment(BaseModel):
+    """Structured verdict from the independent `gemini-3.5-flash-lite` visual+state verifier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    satisfied: bool = False
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    observed_evidence: str = Field(default="", max_length=320)
+    missing_steps: list[str] = Field(default_factory=list, max_length=6)
+    contradictions: list[str] = Field(default_factory=list, max_length=4)
+
+
+def is_destructive_or_submit_goal(goal_text: str, actions_summary: str = "") -> bool:
+    """Return True if retrying the goal could duplicate an irreversible send, delete, or payment."""
+    return bool(_DESTRUCTIVE_OR_SUBMIT_RE.search(f"{goal_text} {actions_summary}"))
+
+
+def build_truth_gate(
+    *,
+    verified: bool,
+    state: str,
+    observed_evidence: str = "",
+    missing_steps: list[str] | None = None,
+    stopped_reason: str | None = None,
+) -> dict[str, Any]:
+    """Build the canonical anti-lying truthfulness envelope returned to Gemini Live and the UI.
+
+    ``claim_done_allowed`` is strictly True ONLY when ``verified`` is True and ``state == "succeeded"``.
+    """
+    is_done = bool(verified and state == "succeeded")
+    return {
+        "verified": is_done,
+        "claim_done_allowed": is_done,
+        "state": state,
+        "observed_evidence": scrub_sensitive_text(observed_evidence, max_len=240),
+        "missing_steps": [scrub_sensitive_text(s, max_len=140) for s in (missing_steps or [])[:5] if str(s).strip()],
+        "stopped_reason": None if is_done else (stopped_reason or state),
+    }
+
+
+def verify_goal_with_visual_judge(
+    *,
+    goal: str,
+    api_key: str,
+    screenshot_png: bytes,
+    active_window_title: str = "",
+    active_process: str = "",
+    actions_summary: str = "",
+    ui_context: str = "",
+    extra_secrets: tuple[str, ...] = (),
+) -> VisualGoalJudgment:
+    """Independently judge whether the latest PNG screenshot & OS/DOM state satisfy ``goal``.
+
+    Strictly uses pinned ``gemini-3.5-flash-lite`` with ``to_gemini_response_schema()``
+    and fails closed (``satisfied=False``) if the judge cannot confirm completion.
+    """
+    cleaned_key = (api_key or "").strip()
+    if not cleaned_key or not screenshot_png:
+        return VisualGoalJudgment(
+            satisfied=False,
+            confidence=0.0,
+            observed_evidence="Visual verification unavailable (missing screenshot or credential).",
+            missing_steps=["Inspect the screen directly to confirm whether the goal completed."],
+        )
+
+    prompt = (
+        "You are an independent, skeptical verification judge for a Windows desktop assistant.\n"
+        "NEVER assume the assistant finished just because it clicked or typed earlier.\n"
+        "Inspect the attached final screenshot and OS/DOM context and decide strictly whether EVERY part "
+        "of the user's goal is visibly and unambiguously satisfied RIGHT NOW.\n"
+        f"User Goal: {scrub_sensitive_text(goal, extra_secrets=extra_secrets, max_len=400)}\n"
+        f"Active Window: {scrub_sensitive_text(active_window_title, extra_secrets=extra_secrets, max_len=140)} "
+        f"(process={active_process or 'unknown'})\n"
+        f"Recent Actions: {scrub_sensitive_text(actions_summary, extra_secrets=extra_secrets, max_len=400)}\n"
+        + (f"Visible UI/DOM State:\n{scrub_sensitive_text(ui_context, extra_secrets=extra_secrets, max_len=700)}\n" if ui_context else "")
+        + "Rules:\n"
+        "1. Set satisfied=true ONLY when visible on-screen evidence clearly confirms the goal is complete.\n"
+        "2. If a form/dialog/search is still empty, an error/login/CAPTCHA blocks completion, or only an intermediate step ran, set satisfied=false and list exact concrete missing_steps.\n"
+        "3. In observed_evidence, state concisely what IS actually visible on screen right now."
+    )
+
+    try:
+        client = genai.Client(api_key=cleaned_key, http_options={"api_version": "v1"})
+        resp = client.models.generate_content(
+            model=VISUAL_VERIFIER_MODEL,
+            contents=[
+                genai_types.Content(
+                    role="user",
+                    parts=[
+                        genai_types.Part.from_text(text=prompt),
+                        genai_types.Part.from_bytes(data=screenshot_png, mime_type="image/png"),
+                    ],
+                )
+            ],
+            config=genai_types.GenerateContentConfig(
+                temperature=0.0,
+                response_mime_type="application/json",
+                response_schema=to_gemini_response_schema(VisualGoalJudgment),
+            ),
+        )
+        raw_text = (getattr(resp, "text", None) or "").strip()
+        if not raw_text:
+            raise ValueError("Empty response from visual goal verifier.")
+        parsed_raw = VisualGoalJudgment.model_validate_json(raw_text)
+        # Defensive clamping & secret scrubbing
+        return VisualGoalJudgment(
+            satisfied=bool(parsed_raw.satisfied),
+            confidence=round(max(0.0, min(1.0, float(parsed_raw.confidence))), 3),
+            observed_evidence=scrub_sensitive_text(parsed_raw.observed_evidence, extra_secrets=extra_secrets, max_len=300),
+            missing_steps=[
+                scrub_sensitive_text(s, extra_secrets=extra_secrets, max_len=140)
+                for s in parsed_raw.missing_steps[:5]
+                if str(s).strip()
+            ],
+            contradictions=[
+                scrub_sensitive_text(c, extra_secrets=extra_secrets, max_len=140)
+                for c in parsed_raw.contradictions[:4]
+                if str(c).strip()
+            ],
+        )
+    except Exception as exc:
+        return VisualGoalJudgment(
+            satisfied=False,
+            confidence=0.0,
+            observed_evidence=f"Independent visual verification failed ({scrub_sensitive_text(str(exc), extra_secrets=extra_secrets, max_len=140)}).",
+            missing_steps=["Verify the screen state before claiming completion."],
+        )
 
 
 @dataclass(frozen=True)

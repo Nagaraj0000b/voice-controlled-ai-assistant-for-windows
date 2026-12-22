@@ -10,14 +10,18 @@ and `BrowserExtensionBridge` with zero LLM round-trips, enforcing:
 
 from __future__ import annotations
 
+import os
+import re
 import threading
 import time
 from typing import Any, Callable
 
 from .browser_ext_bridge import BrowserExtensionBridge
 from .computer_use_agent import ComputerUseAgent
+from .goal_verifier import VisualGoalJudgment, build_truth_gate, verify_goal_with_visual_judge
 from .input_arbiter import InputArbiter
-from .memory_store import MemoryStore, Routine, RoutineStep
+from .memory_store import MemoryStore, Routine, RoutineParameter, RoutineStep, detect_secret_reason
+from .outcomes import ComputerUseOutcome
 from .policy import SafetyMode, evaluate_policy
 from .schemas import (
     ClickUiElementArgs,
@@ -30,6 +34,125 @@ from .schemas import (
     WebSearchArgs,
 )
 from .win32_controller import Win32Controller
+
+
+_PARAM_PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
+
+
+def _resolve_routine_params(
+    routine: Routine,
+    supplied: dict[str, str] | None,
+) -> tuple[dict[str, str], list[str]]:
+    """Validate runtime routine parameters against declared slots and return ``(resolved, missing)``."""
+    raw_in = {str(k).strip().lower(): str(v) for k, v in (supplied or {}).items() if str(k).strip()}
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+
+    declared_by_name = {p.name.strip().lower(): p for p in routine.parameters}
+    for name, param in declared_by_name.items():
+        val = raw_in.get(name, "").strip() or param.default_value.strip()
+        if val:
+            resolved[name] = val
+        elif param.required:
+            missing.append(param.name)
+
+    # Also include any ad-hoc placeholders referenced inside steps
+    for k, v in raw_in.items():
+        if k not in resolved and v.strip():
+            resolved[k] = v.strip()
+
+    for step in routine.steps:
+        blob = f"{step.label} {step.fallback_goal or ''} {step.args}"
+        for match in _PARAM_PLACEHOLDER_RE.finditer(blob):
+            key = match.group(1).lower()
+            if key not in resolved and key not in {m.lower() for m in missing}:
+                missing.append(match.group(1))
+
+    return resolved, missing
+
+
+def _substitute_template_str(text: str, values: dict[str, str]) -> str:
+    """Replace ``{{param}}`` tokens in ``text`` using ``values``."""
+    def _repl(match: re.Match[str]) -> str:
+        key = match.group(1).lower()
+        return values.get(key, match.group(0))
+
+    return _PARAM_PLACEHOLDER_RE.sub(_repl, text)
+
+
+def _materialize_step(step: RoutineStep, values: dict[str, str]) -> RoutineStep:
+    """Return a copy of ``step`` with ``{{param}}`` placeholders substituted across args/label/fallback."""
+    if not values:
+        return step
+    new_args: dict[str, Any] = {}
+    for k, v in step.args.items():
+        if isinstance(v, str):
+            new_args[k] = _substitute_template_str(v, values)
+        elif isinstance(v, list):
+            new_args[k] = [_substitute_template_str(str(x), values) if isinstance(x, str) else x for x in v]
+        else:
+            new_args[k] = v
+    return RoutineStep(
+        kind=step.kind,
+        args=new_args,
+        label=_substitute_template_str(step.label, values)[:120],
+        delay_ms=step.delay_ms,
+        optional=step.optional,
+        fallback_goal=_substitute_template_str(step.fallback_goal, values)[:400] if step.fallback_goal else None,
+    )
+
+
+def _derive_healed_step(original_step: RoutineStep, cu_out: ComputerUseOutcome, values: dict[str, str]) -> RoutineStep | None:
+    """Derive a self-healed deterministic ``RoutineStep`` from a verified CU fallback recovery."""
+    verified = [a for a in cu_out.actions if a.status == "verified"]
+    if not verified:
+        return None
+    rec = verified[-1]
+    fn = rec.action.strip().lower()
+    tgt = (rec.target_name or "").strip()
+
+    def _re_templatize(val: str) -> str:
+        out = val
+        for pname, pval in values.items():
+            if pval and len(pval) >= 2 and pval in out:
+                out = out.replace(pval, f"{{{{{pname}}}}}")
+        return out
+
+    if original_step.kind == "click_ui_element" and tgt:
+        if detect_secret_reason(tgt):
+            return None
+        return RoutineStep(
+            kind="click_ui_element",
+            args={**original_step.args, "name": tgt[:120]},
+            label=f"Click '{tgt[:48]}'",
+            delay_ms=original_step.delay_ms,
+            optional=original_step.optional,
+            fallback_goal=original_step.fallback_goal,
+        )
+    if original_step.kind == "uia_set_value" and tgt:
+        if detect_secret_reason(tgt):
+            return None
+        raw_val = str(original_step.args.get("value") or rec.args_summary.get("text") or "")
+        return RoutineStep(
+            kind="uia_set_value",
+            args={**original_step.args, "name": tgt[:120], "value": _re_templatize(raw_val)},
+            label=original_step.label,
+            delay_ms=original_step.delay_ms,
+            optional=original_step.optional,
+            fallback_goal=original_step.fallback_goal,
+        )
+    if fn in ("key_combination", "hotkey", "keyboard_hotkey") and rec.args_summary.get("keys"):
+        keys = rec.args_summary["keys"]
+        if isinstance(keys, list) and keys:
+            return RoutineStep(
+                kind="keyboard_hotkey",
+                args={"keys": [str(k).lower() for k in keys[:5]]},
+                label=original_step.label,
+                delay_ms=original_step.delay_ms,
+                optional=original_step.optional,
+                fallback_goal=original_step.fallback_goal,
+            )
+    return None
 
 
 class RoutineRunner:
@@ -59,6 +182,31 @@ class RoutineRunner:
             time.sleep(min(0.05, max(0.0, deadline - time.perf_counter())))
         return not (self._controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()))
 
+    def _bring_extension_browser_to_front(
+        self,
+        preferred_browser: str | None = None,
+        *,
+        url_hint: str | None = None,
+    ) -> str | None:
+        """Un-minimize and foreground the extension-controlled browser via Win32."""
+        try:
+            ext_browser = ""
+            if self._browser_ext is not None:
+                ext_browser = str(self._browser_ext.status().get("browser") or "").strip().lower()
+            target_browser = (
+                preferred_browser
+                if preferred_browser and preferred_browser != "default"
+                else (ext_browser if ext_browser in ("chrome", "edge", "brave", "firefox") else "default")
+            )
+            win = self._controller._focus_open_browser(
+                target_browser,
+                url_hint=url_hint,
+                allow_any_fallback=True,
+            )
+            return win.title if win is not None else None
+        except Exception:
+            return None
+
     def _execute_step(self, step: RoutineStep, *, cancel_event: threading.Event | None) -> dict[str, Any]:
         kind = step.kind
         args = dict(step.args or {})
@@ -72,7 +220,14 @@ class RoutineRunner:
             if self._browser_ext is not None and self._browser_ext.is_connected and parsed.url.lower().startswith(("http://", "https://")):
                 ext_res = self._browser_ext.navigate_tab_sync(parsed.url, same_tab=parsed.same_tab)
                 if ext_res.get("ok"):
-                    return {"opened": True, "url": parsed.url, "same_tab": parsed.same_tab, "via": "extension"}
+                    focused_title = self._bring_extension_browser_to_front(parsed.browser, url_hint=parsed.url)
+                    return {
+                        "opened": True,
+                        "url": parsed.url,
+                        "same_tab": parsed.same_tab,
+                        "via": "extension",
+                        **({"focused_window": focused_title} if focused_title else {}),
+                    }
             return self._controller.open_url(parsed)
         if kind == "web_search":
             parsed_ws = WebSearchArgs.model_validate(args)
@@ -89,7 +244,14 @@ class RoutineRunner:
                 u = urls.get(parsed_ws.engine, urls["google"])
                 ext_res = self._browser_ext.navigate_tab_sync(u, same_tab=True)
                 if ext_res.get("ok"):
-                    return {"opened": True, "url": u, "same_tab": True, "via": "extension"}
+                    focused_title = self._bring_extension_browser_to_front(parsed_ws.browser, url_hint=u)
+                    return {
+                        "opened": True,
+                        "url": u,
+                        "same_tab": True,
+                        "via": "extension",
+                        **({"focused_window": focused_title} if focused_title else {}),
+                    }
             return self._controller.web_search(parsed_ws)
         if kind == "browser_switch_tab":
             if self._browser_ext is not None and self._browser_ext.is_connected:
@@ -98,6 +260,11 @@ class RoutineRunner:
                     query=args.get("query"),
                 )
                 if res.get("ok"):
+                    focused_title = self._bring_extension_browser_to_front(
+                        url_hint=str(res.get("url") or args.get("query") or "")
+                    )
+                    if focused_title:
+                        res = {**res, "focused_window": focused_title}
                     return res
                 raise ValueError(str(res.get("error") or "Tab not found."))
             # Graceful Win32 fallback when extension isn't connected
@@ -119,6 +286,9 @@ class RoutineRunner:
             )
             if not res.get("ok"):
                 raise ValueError(str(res.get("error") or "browser_act failed."))
+            focused_title = self._bring_extension_browser_to_front(url_hint=str(res.get("url") or ""))
+            if focused_title:
+                res = {**res, "focused_window": focused_title}
             return res
         if kind == "click_ui_element":
             return self._controller.click_ui_element(ClickUiElementArgs.model_validate(args))
@@ -139,20 +309,53 @@ class RoutineRunner:
         self,
         routine: Routine,
         *,
+        params: dict[str, str] | None = None,
         api_key: str | None = None,
         safety_mode: SafetyMode = "tiered",
+        verify_goal: bool = True,
+        visual_judge_fn: Callable[..., VisualGoalJudgment] | None = None,
         cancel_event: threading.Event | None = None,
         on_step: Callable[[dict[str, Any]], None] | None = None,
         on_confirm: Callable[[str, str, dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
-        """Execute `routine` deterministically and return a structured execution report."""
+        """Execute ``routine`` deterministically with parameter substitution, self-healing, and verification."""
         started = time.perf_counter()
+        resolved_params, missing_params = _resolve_routine_params(routine, params)
+        if missing_params:
+            msg = f"Routine '{routine.name}' needs value(s) for: {', '.join(missing_params)}."
+            return {
+                "ok": False,
+                "completed": False,
+                "verified": False,
+                "claim_done_allowed": False,
+                "state": "needs_user",
+                "routine_id": routine.id,
+                "routine_name": routine.name,
+                "missing_parameters": missing_params,
+                "completed_steps": 0,
+                "total_steps": len(routine.steps),
+                "fallback_used": 0,
+                "healed_steps": 0,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "steps": [],
+                "summary": msg,
+                "truth_gate": build_truth_gate(
+                    verified=False,
+                    state="needs_user",
+                    observed_evidence=msg,
+                    missing_steps=[f"Provide {p}" for p in missing_params],
+                    stopped_reason="missing_parameters",
+                ),
+            }
+
         total = len(routine.steps)
         step_reports: list[dict[str, Any]] = []
         completed_steps = 0
         fallback_used = 0
+        healed_steps = 0
 
-        for idx, step in enumerate(routine.steps, start=1):
+        for idx, raw_step in enumerate(routine.steps, start=1):
+            step = _materialize_step(raw_step, resolved_params)
             if self._controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()):
                 return {
                     "ok": False,
@@ -285,6 +488,13 @@ class RoutineRunner:
                     fallback_used += 1
                     if cu_out.ok:
                         completed_steps += 1
+                        healed = False
+                        healed_candidate = _derive_healed_step(raw_step, cu_out, resolved_params)
+                        if healed_candidate is not None:
+                            patched = self._memory.patch_routine_step(routine.id, idx - 1, healed_candidate)
+                            if patched is not None:
+                                healed = True
+                                healed_steps += 1
                         step_reports.append(
                             {
                                 "step": idx,
@@ -292,6 +502,7 @@ class RoutineRunner:
                                 "label": label,
                                 "ok": True,
                                 "via": "computer_use_fallback",
+                                "self_healed": healed,
                                 "ms": round((time.perf_counter() - step_t0) * 1000.0, 2),
                                 "result": cu_out.to_dict(),
                             }
@@ -309,17 +520,30 @@ class RoutineRunner:
                     }
                 )
                 if not step.optional:
+                    fail_state = "partial" if completed_steps > 0 else "failed"
+                    fail_msg = f"Routine '{routine.name}' failed at step {idx} ({label}): {str(exc)[:180]}"
                     return {
                         "ok": False,
-                        "state": "partial" if completed_steps > 0 else "failed",
+                        "completed": False,
+                        "verified": False,
+                        "claim_done_allowed": False,
+                        "state": fail_state,
                         "routine_id": routine.id,
                         "routine_name": routine.name,
                         "completed_steps": completed_steps,
                         "total_steps": total,
                         "fallback_used": fallback_used,
+                        "healed_steps": healed_steps,
                         "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
                         "steps": step_reports,
-                        "summary": f"Routine '{routine.name}' failed at step {idx} ({label}): {str(exc)[:180]}",
+                        "summary": fail_msg,
+                        "truth_gate": build_truth_gate(
+                            verified=False,
+                            state=fail_state,
+                            observed_evidence=fail_msg,
+                            missing_steps=[f"Complete step {idx}: {label}"],
+                            stopped_reason="routine_step_failed",
+                        ),
                     }
 
             if idx < total and step.delay_ms > 0:
@@ -337,17 +561,103 @@ class RoutineRunner:
                         "summary": f"Routine '{routine.name}' cancelled after step {idx}.",
                     }
 
+        verification_evidence = f"Completed {completed_steps}/{total} deterministic routine steps."
+        missing_steps_out: list[str] = []
+        should_verify_visually = verify_goal and (
+            visual_judge_fn is not None
+            or (
+                bool(api_key)
+                and isinstance(self._controller, Win32Controller)
+                and not os.environ.get("PYTEST_CURRENT_TEST")
+                and (total >= 2 or fallback_used > 0)
+            )
+        )
+        if should_verify_visually:
+            if on_step:
+                on_step(
+                    {
+                        "step": total,
+                        "max_steps": total,
+                        "phase": "verifying",
+                        "action": "verify_routine",
+                        "intent": f"[{routine.name}] Verifying final screen…",
+                        "mode": "routine",
+                    }
+                )
+            png_bytes = b""
+            win_title = ""
+            try:
+                if hasattr(self._controller, "screen"):
+                    png_bytes, _w, _h = self._controller.screen.capture_png(monitor_index=1, max_width=1280)
+                hwnd = int(self._controller._get_active_hwnd() or 0)
+                win_title = str(self._controller._get_window_title(hwnd) or "") if hwnd else ""
+            except Exception:
+                pass
+            judge_callable = visual_judge_fn or verify_goal_with_visual_judge
+            goal_desc = routine.name + (f" (params={resolved_params})" if resolved_params else "")
+            judgment = judge_callable(
+                goal=goal_desc,
+                api_key=api_key or "",
+                screenshot_png=png_bytes,
+                active_window_title=win_title,
+                actions_summary="; ".join(f"{r['kind']}:{r['label']}" for r in step_reports[-6:]),
+            )
+            verification_evidence = judgment.observed_evidence or verification_evidence
+            missing_steps_out = list(judgment.missing_steps)
+            if not (judgment.satisfied and judgment.confidence >= 0.72 and not judgment.contradictions):
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                miss_note = f" Missing: {'; '.join(judgment.missing_steps)}." if judgment.missing_steps else ""
+                summary = f"Routine '{routine.name}' steps ran, but final state was not verified.{miss_note}"
+                return {
+                    "ok": False,
+                    "completed": False,
+                    "verified": False,
+                    "claim_done_allowed": False,
+                    "state": "partial",
+                    "routine_id": routine.id,
+                    "routine_name": routine.name,
+                    "completed_steps": completed_steps,
+                    "total_steps": total,
+                    "fallback_used": fallback_used,
+                    "healed_steps": healed_steps,
+                    "elapsed_ms": elapsed_ms,
+                    "steps": step_reports,
+                    "verification_evidence": verification_evidence,
+                    "missing_steps": missing_steps_out,
+                    "summary": summary,
+                    "truth_gate": build_truth_gate(
+                        verified=False,
+                        state="partial",
+                        observed_evidence=verification_evidence,
+                        missing_steps=missing_steps_out,
+                        stopped_reason="routine_verification_failed",
+                    ),
+                }
+
         self._memory.record_routine_run(routine.id)
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        summary = f"Ran routine '{routine.name}' ({completed_steps}/{total} steps in {elapsed_ms:.0f} ms)."
         return {
             "ok": True,
+            "completed": True,
+            "verified": True,
+            "claim_done_allowed": True,
             "state": "succeeded",
             "routine_id": routine.id,
             "routine_name": routine.name,
             "completed_steps": completed_steps,
             "total_steps": total,
             "fallback_used": fallback_used,
+            "healed_steps": healed_steps,
             "elapsed_ms": elapsed_ms,
             "steps": step_reports,
-            "summary": f"Ran routine '{routine.name}' ({completed_steps}/{total} steps in {elapsed_ms:.0f} ms).",
+            "verification_evidence": verification_evidence,
+            "missing_steps": [],
+            "summary": summary,
+            "truth_gate": build_truth_gate(
+                verified=True,
+                state="succeeded",
+                observed_evidence=verification_evidence,
+                missing_steps=[],
+            ),
         }

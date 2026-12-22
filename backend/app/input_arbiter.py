@@ -178,9 +178,15 @@ class InputArbiter:
         self._thread_id: int | None = None
         self._ready = threading.Event()
         self._hooks_installed = False
+        self._input_observer: Callable[[dict[str, Any]], None] | None = None
         # Keep ctypes callback references alive for the thread's lifetime
         self._mouse_proc_ref: Any = None
         self._kbd_proc_ref: Any = None
+
+    def set_input_observer(self, observer: Callable[[dict[str, Any]], None] | None) -> None:
+        """Register or clear a non-blocking read-only observer for physical mouse/keyboard events (Teach Mode)."""
+        with self._lock:
+            self._input_observer = observer
 
     # ------------------------------------------------------------------
     # State Control API
@@ -314,14 +320,16 @@ class InputArbiter:
         now = time.monotonic() if now_mono is None else now_mono
         now_us = int(round(now_mono * 1_000_000)) if now_mono is not None else (time.monotonic_ns() // 1000)
         fire_preempt = False
+        observer = None
 
         with self._lock:
+            observer = self._input_observer
+            is_click = msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL)
             if not self._agent_active:
                 self._anchor_mouse = None
-                return None
-
-            is_click = msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL)
-            if is_click:
+                if observer is None or not is_click:
+                    return None
+            elif is_click:
                 self._last_physical_input_mono = now
                 self._last_physical_input_mono_us = now_us
                 if not self._preempted:
@@ -346,6 +354,12 @@ class InputArbiter:
                     self._requires_explicit_resume = False
                     self._resume_event.clear()
                     fire_preempt = True
+
+        if observer is not None and msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
+            try:
+                observer({"kind": "mouse_click", "msg": msg, "x": int(x), "y": int(y), "ts": now})
+            except Exception:
+                pass
 
         if fire_preempt:
             if self._on_preempt and not self._independent_mode:
@@ -496,25 +510,41 @@ class InputArbiter:
                 return "double_esc_stop", False
             return None, False
 
-        # 2. Physical non-Esc keystroke during active agent run -> yield keyboard immediately!
+        # 2. Physical non-Esc keystroke -> notify Teach Mode observer (if active) + yield during agent runs
         fire_preempt = False
+        observer = None
         with self._lock:
+            observer = self._input_observer
             self._last_esc_mono = 0.0
             if not self._agent_active:
-                return None, False
-            # If user is typing follow-up steering in the Pill text box, don't trap them in a preemption modal
-            if self._pill_text_focused:
-                return None, False
-            self._last_physical_input_mono = now
-            self._last_physical_input_mono_us = (
-                int(round(now_mono * 1_000_000)) if now_mono is not None else (time.monotonic_ns() // 1000)
-            )
-            if not self._preempted or self._trigger != "physical_keyboard":
-                self._preempted = True
-                self._trigger = "physical_keyboard"
-                self._requires_explicit_resume = not self._auto_resume_keyboard
-                self._resume_event.clear()
-                fire_preempt = True
+                pass
+            elif self._pill_text_focused:
+                pass
+            else:
+                self._last_physical_input_mono = now
+                self._last_physical_input_mono_us = (
+                    int(round(now_mono * 1_000_000)) if now_mono is not None else (time.monotonic_ns() // 1000)
+                )
+                if not self._preempted or self._trigger != "physical_keyboard":
+                    self._preempted = True
+                    self._trigger = "physical_keyboard"
+                    self._requires_explicit_resume = not self._auto_resume_keyboard
+                    self._resume_event.clear()
+                    fire_preempt = True
+
+        if observer is not None and not handled_shortcut:
+            try:
+                observer(
+                    {
+                        "kind": "key",
+                        "is_down": is_down,
+                        "vk_code": int(vk_code),
+                        "scan_code": int(scan_code),
+                        "ts": now,
+                    }
+                )
+            except Exception:
+                pass
 
         if fire_preempt:
             if self._on_preempt and not self._independent_mode:

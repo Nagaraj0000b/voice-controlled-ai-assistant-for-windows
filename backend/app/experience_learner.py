@@ -69,6 +69,11 @@ _TRANSIENT_ERROR_TOKENS: tuple[str, ...] = (
     "no api key credential",
     "missing_credential",
     "offline",
+    "foreground window is not ready",
+    "could not be brought to the foreground",
+    "foreground lock",
+    "desktop input lease revoked",
+    "cancelled_before_accept",
 )
 
 _BROWSER_PROCESSES: frozenset[str] = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"})
@@ -472,3 +477,262 @@ def compile_session_trace_to_playbook(
         deterministic_ready=bool(all_det),
         auto_compiled=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Closed-Loop Failure Reflection, RunTrace Mining & Voice Correction Capture (v1.10.0)
+# ---------------------------------------------------------------------------
+
+
+def distill_failure_reflection(
+    *,
+    goal: str,
+    stopped_reason: str,
+    summary: str,
+    app_process: str = "",
+    domain: str = "",
+    tool_name: str = "computer_use",
+    missing_steps: list[str] | None = None,
+    verification_evidence: str = "",
+) -> ErrorLessonUpsertRequest | None:
+    """Distill a failed or unverified run into an actionable ``ErrorLessonUpsertRequest``.
+
+    Filters transient network/quota/cancellation errors so only repeatable operational
+    or verification lessons enter persistent memory.
+    """
+    reason_low = f"{stopped_reason} {summary}".lower()
+    if any(tok in reason_low for tok in _TRANSIENT_ERROR_TOKENS):
+        return None
+    clean_goal = scrub_sensitive_text(goal, max_len=140)
+    if not clean_goal:
+        return None
+    proc = (app_process or "").strip().lower()
+    dom = (domain or "").strip().lower()
+    tool = (tool_name or "computer_use").strip().lower()
+    miss_clean = [scrub_sensitive_text(m, max_len=110) for m in (missing_steps or [])[:3] if str(m).strip()]
+    obs = scrub_sensitive_text(verification_evidence or summary, max_len=180)
+    slug = re.sub(r"[^a-z0-9]+", "_", (stopped_reason or "unverified").lower()).strip("_")[:40] or "unverified"
+    goal_slug = re.sub(r"[^a-z0-9]+", "_", clean_goal.lower()).strip("_")[:36] or "task"
+
+    if stopped_reason in ("goal_verification_failed", "routine_verification_failed", "unverified_effect", "missing_goal_evidence"):
+        err_pat = f"Claimed done before verified ({stopped_reason}): {obs[:180]}"
+        avoid = f"Do not stop early on '{clean_goal[:80]}' without verifying final screen state ({obs[:120]})."
+        resolution = (
+            "Ensure remaining step(s) are visibly completed first: " + "; ".join(miss_clean)
+            if miss_clean
+            else "Verify the final UI state on screen before reporting completion."
+        )
+        src = "verifier"
+    else:
+        err_pat = f"{tool} failed ({stopped_reason}): {obs[:180]}"
+        avoid = f"Avoid dead-end path in '{clean_goal[:80]}' ({stopped_reason}: {obs[:120]})."
+        resolution = "; ".join(miss_clean) if miss_clean else ""
+        src = "tool_error"
+
+    return ErrorLessonUpsertRequest(
+        signature=f"reflect:{tool}:{dom or proc or 'global'}:{slug}:{goal_slug}"[:160],
+        app_process=proc,
+        domain=dom,
+        tool_name=tool,
+        error_pattern=err_pat[:320],
+        avoid_rule=avoid[:400],
+        resolution=resolution[:400],
+        source=src,  # type: ignore[arg-type]
+        confidence=0.72 if src == "verifier" else 0.65,
+    )
+
+
+def mine_recent_trace_errors(
+    memory: Any,
+    *,
+    log_file: Any | None = None,
+    max_lines: int = 1200,
+) -> dict[str, Any]:
+    """Mine recent ``RunTrace`` JSONL logs into reliability stats and recurring ``ErrorLesson``s.
+
+    Reads only the allowlisted operational fields in ``cu.jsonl``, filters transient
+    network/quota/cancellation events, distills recurring non-transient failure clusters
+    (>= 2 occurrences) into ``memory.record_error_lesson(...)``, and decays stale lessons.
+    """
+    from collections import Counter
+    import json
+    from pathlib import Path
+    from .trace import LOG_FILE
+
+    path = Path(log_file) if log_file is not None else LOG_FILE
+    decayed = 0
+    if hasattr(memory, "decay_stale_error_lessons"):
+        try:
+            decayed = int(memory.decay_stale_error_lessons() or 0)
+        except Exception:
+            decayed = 0
+
+    if not path.exists():
+        return {
+            "scanned_lines": 0,
+            "total_runs": 0,
+            "succeeded_runs": 0,
+            "partial_runs": 0,
+            "failed_runs": 0,
+            "verification_failures": 0,
+            "success_rate_pct": 100.0,
+            "lessons_created_or_updated": 0,
+            "decayed_lessons": decayed,
+            "top_failure_reasons": [],
+        }
+
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-max(10, int(max_lines)) :]
+    except OSError:
+        raw_lines = []
+
+    total_runs = 0
+    succeeded = 0
+    partial = 0
+    failed = 0
+    ver_failures = 0
+    reason_counts: Counter[str] = Counter()
+    reason_sample_msg: dict[str, str] = {}
+
+    for line in raw_lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("phase") != "terminal":
+            continue
+        total_runs += 1
+        st = str(rec.get("state") or "").lower()
+        sr = str(rec.get("stopped_reason") or rec.get("error_code") or "").strip().lower()
+        msg = scrub_sensitive_text(str(rec.get("safe_message") or ""), max_len=200)
+        if st == "succeeded":
+            succeeded += 1
+            continue
+        if st == "partial":
+            partial += 1
+        elif st in ("failed", "timed_out"):
+            failed += 1
+        if sr in ("goal_verification_failed", "unverified_effect", "missing_goal_evidence", "routine_verification_failed"):
+            ver_failures += 1
+        if sr and not any(tok in f"{sr} {msg}".lower() for tok in _TRANSIENT_ERROR_TOKENS):
+            reason_counts[sr] += 1
+            if sr not in reason_sample_msg and msg:
+                reason_sample_msg[sr] = msg
+
+    lessons_updated = 0
+    for reason, count in reason_counts.most_common(6):
+        if count < 2:
+            continue
+        sample = reason_sample_msg.get(reason, reason)
+        if reason in ("goal_verification_failed", "unverified_effect", "missing_goal_evidence"):
+            avoid = f"Recurring verification gap ({reason}, {count}x in logs): confirm visible final state before ending."
+            res = "Inspect active window/UIA/screenshot after mutations and complete missing steps before stopping."
+        elif reason == "stuck_loop":
+            avoid = f"Recurring stuck loop ({count}x in logs): avoid repeating identical clicks when UI does not change."
+            res = "Switch to keyboard shortcuts, UIA direct controls, or ask the user for clarification."
+        elif reason == "max_steps_reached":
+            avoid = f"Recurring step-budget exhaustion ({count}x in logs): batch dependent UI actions and use direct tools first."
+            res = "Prefer launch_app, open_url, browser_act, and hotkeys over slow step-by-step clicking."
+        else:
+            avoid = f"Recurring run failure '{reason}' ({count}x in recent logs): {sample[:140]}"
+            res = "Inspect state and verify prerequisites before repeating this path."
+        lesson, _err = memory.record_error_lesson(
+            ErrorLessonUpsertRequest(
+                signature=f"trace_miner:computer_use:{reason}"[:160],
+                tool_name="computer_use",
+                error_pattern=f"Recurring trace failure '{reason}' ({count}x): {sample[:180]}"[:320],
+                avoid_rule=avoid[:400],
+                resolution=res[:400],
+                source="trace_miner",
+                confidence=min(0.92, 0.65 + 0.05 * count),
+            )
+        )
+        if lesson is not None:
+            lessons_updated += 1
+
+    rate = round((succeeded / total_runs) * 100.0, 1) if total_runs > 0 else 100.0
+    return {
+        "scanned_lines": len(raw_lines),
+        "total_runs": total_runs,
+        "succeeded_runs": succeeded,
+        "partial_runs": partial,
+        "failed_runs": failed,
+        "verification_failures": ver_failures,
+        "success_rate_pct": rate,
+        "lessons_created_or_updated": lessons_updated,
+        "decayed_lessons": decayed,
+        "top_failure_reasons": [{"reason": r, "count": c} for r, c in reason_counts.most_common(5)],
+    }
+
+
+def capture_user_correction(
+    memory: Any,
+    *,
+    mistake: str,
+    correct_behavior: str,
+    app_process: str = "",
+    domain: str = "",
+    preferred_browser: str | None = None,
+    save_as_preference: bool = True,
+) -> dict[str, Any]:
+    """Persist an explicit user verbal correction as a pinned Error Lesson + standing preference.
+
+    Rejects secrets cleanly through ``MemoryStore``'s Zero-Secret Gate.
+    """
+    from .memory_store import MemoryUpsertRequest
+
+    clean_mistake = scrub_sensitive_text(mistake, max_len=240)
+    clean_fix = scrub_sensitive_text(correct_behavior, max_len=320)
+    if not clean_mistake or not clean_fix:
+        return {"ok": False, "error": "Both mistake and correct_behavior are required."}
+    if detect_secret_reason(f"{clean_mistake}\n{clean_fix}"):
+        return {"ok": False, "error": "Rejected correction containing sensitive credentials or payment data."}
+
+    proc = (app_process or "").strip().lower()
+    dom = (domain or "").strip().lower()
+
+    lesson, les_err = memory.record_error_lesson(
+        ErrorLessonUpsertRequest(
+            app_process=proc,
+            domain=dom,
+            tool_name="user_correction",
+            error_pattern=f"User correction: {clean_mistake}"[:320],
+            avoid_rule=f"NEVER repeat: {clean_mistake}"[:400],
+            resolution=clean_fix[:400],
+            source="user_correction",
+            pinned=True,
+            confidence=0.95,
+        )
+    )
+    if les_err:
+        return {"ok": False, "error": les_err}
+
+    saved_pref = None
+    if save_as_preference:
+        saved_pref, _ = memory.upsert(
+            MemoryUpsertRequest(
+                category="user_preference",
+                app_process=proc,
+                title=f"Rule: {clean_fix[:80]}",
+                content=f"Instead of '{clean_mistake}', always: {clean_fix}",
+                confidence=1.0,
+            )
+        )
+
+    updated_browser = None
+    if preferred_browser and preferred_browser in ("default", "edge", "chrome", "brave", "firefox"):
+        prefs = memory.update_preferences({"preferred_browser": preferred_browser})
+        updated_browser = prefs.preferred_browser
+
+    return {
+        "ok": True,
+        "lesson": lesson.model_dump() if lesson else None,
+        "preference": saved_pref.model_dump() if saved_pref else None,
+        "preferred_browser": updated_browser,
+        "summary": f"Saved pinned rule: avoid '{clean_mistake[:60]}' and instead '{clean_fix[:80]}'.",
+    }

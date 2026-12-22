@@ -43,12 +43,15 @@ import {
 import type { SafetyMode } from '../lib/toolSchemas';
 import type {
   ActionSpeedPreset,
+  AppBinding,
   BrowserChoice,
   BrowserExtStatus,
   ErrorLesson,
   FeedItem,
+  InstalledAppEntry,
   KeepFocusMode,
   LatencyMetrics,
+  LogAnalysisSummary,
   MemoryItem,
   MemoryResetScope,
   MemoryStats,
@@ -57,14 +60,16 @@ import type {
   Routine,
   RoutineStep,
   SessionTelemetry,
+  TeachTaskStatus,
   UserPreferences,
   WorkflowMacro,
 } from '../types/app';
 import { AgentView } from './AgentView';
+import { BrainTab } from './BrainTab';
 import { RunTrace } from './RunTrace';
 import { TelemetryHud } from './TelemetryHud';
 
-export type SheetTab = 'chat' | 'agent' | 'windows' | 'vision' | 'setup';
+export type SheetTab = 'chat' | 'agent' | 'brain' | 'windows' | 'vision' | 'setup';
 
 export interface CommandSheetProps {
   dashboard?: boolean;
@@ -163,6 +168,8 @@ export interface CommandSheetProps {
   onUpdatePreferences: (patch: Partial<UserPreferences>) => void;
   memoryItems: MemoryItem[];
   memoryStats: MemoryStats;
+  appBindings: AppBinding[];
+  onDeleteAppBinding: (id: string) => void;
   reaTools: ReaToolStatus | null;
   onRefreshMemory: (q?: string) => void;
   onDeleteMemoryItem: (id: string) => void;
@@ -178,9 +185,26 @@ export interface CommandSheetProps {
   onRefreshBrowserExt: () => void;
   onRotateBrowserExtToken: () => void;
   routines: Routine[];
-  onRunRoutine: (id: string) => void;
+  onRunRoutine: (id: string, params?: Record<string, string>) => void;
   onCreateQuickRoutine: (name: string, steps: RoutineStep[]) => void;
   onDeleteRoutine: (id: string) => void;
+  // v1.10.0 Brain / Teach Tab
+  teachStatus: TeachTaskStatus;
+  onStartTeach: (taskName: string, narration?: string) => Promise<void> | void;
+  onStopTeach: (taskName?: string) => Promise<void> | void;
+  onCancelTeach: () => Promise<void> | void;
+  installedApps: InstalledAppEntry[];
+  onRescanInstalledApps: () => Promise<void> | void;
+  onPinInstalledApp: (appId: string, pinned: boolean) => void;
+  onBindInstalledAppAlias: (app: InstalledAppEntry, alias: string) => Promise<void> | void;
+  onRecordCorrection: (input: {
+    mistake: string;
+    correct_behavior: string;
+    preferred_browser?: 'default' | 'edge' | 'chrome' | 'brave' | 'firefox';
+  }) => Promise<void> | void;
+  logAnalysis: LogAnalysisSummary | null;
+  onAnalyzeLogs: () => Promise<void> | void;
+  onUpdateErrorLesson: (id: string, patch: { pinned?: boolean; status?: 'active' | 'resolved' }) => void;
   autostartEnabled: boolean;
   onToggleAutostart: (enabled: boolean) => void;
   onInstallShortcuts: () => void;
@@ -211,6 +235,7 @@ const COMPUTER_USE_MODELS: ReadonlyArray<{ id: string; label: string }> = [
 const TABS: ReadonlyArray<{ id: SheetTab; label: string }> = [
   { id: 'chat', label: 'Session' },
   { id: 'agent', label: 'Agent' },
+  { id: 'brain', label: 'Brain' },
   { id: 'windows', label: 'Windows' },
   { id: 'vision', label: 'Vision' },
   { id: 'setup', label: 'Setup' },
@@ -327,6 +352,9 @@ export function CommandSheet(props: CommandSheetProps) {
             >
               {t.id === 'agent' && props.surfaceState && (
                 <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
+              )}
+              {t.id === 'brain' && props.teachStatus.recording && (
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />
               )}
               {props.dashboard && t.id === 'chat' ? 'Chat' : props.dashboard && t.id === 'setup' ? 'Settings' : t.label}
             </button>
@@ -549,6 +577,39 @@ export function CommandSheet(props: CommandSheetProps) {
         )}
 
         {/* WINDOWS TAB */}
+        {activeTab === 'brain' && (
+          <BrainTab
+            teachStatus={props.teachStatus}
+            onStartTeach={props.onStartTeach}
+            onStopTeach={props.onStopTeach}
+            onCancelTeach={props.onCancelTeach}
+            routines={props.routines}
+            onRunRoutine={props.onRunRoutine}
+            onDeleteRoutine={props.onDeleteRoutine}
+            playbooks={props.playbooks}
+            onRunPlaybook={props.onRunPlaybook}
+            onPromotePlaybook={props.onPromotePlaybook}
+            onDeletePlaybook={props.onDeletePlaybook}
+            installedApps={props.installedApps}
+            appBindings={props.appBindings}
+            onRescanInstalledApps={props.onRescanInstalledApps}
+            onPinInstalledApp={props.onPinInstalledApp}
+            onBindInstalledAppAlias={props.onBindInstalledAppAlias}
+            onDeleteAppBinding={props.onDeleteAppBinding}
+            preferences={props.preferences}
+            memoryItems={props.memoryItems}
+            memoryStats={props.memoryStats}
+            onForgetMemory={props.onDeleteMemoryItem}
+            onResetMemory={props.onResetMemory}
+            onRecordCorrection={props.onRecordCorrection}
+            errorLessons={props.errorLessons}
+            logAnalysis={props.logAnalysis}
+            onAnalyzeLogs={props.onAnalyzeLogs}
+            onUpdateErrorLesson={props.onUpdateErrorLesson}
+            onDeleteErrorLesson={props.onDeleteLesson}
+          />
+        )}
+
         {activeTab === 'windows' && (
           <div className="space-y-3">
             <div className="flex items-center gap-2.5 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3 py-2">
@@ -1300,8 +1361,56 @@ export function CommandSheet(props: CommandSheetProps) {
                       {props.reaTools.rea_cli_available ? ' · rea CLI' : ''}
                     </span>
                     <span>
-                      Cards: {props.memoryStats.app_card ?? 0} · Procs: {props.memoryStats.playbook ?? props.memoryStats.procedure ?? 0} · Lessons: {props.memoryStats.error_lesson ?? 0}
+                      Apps: {props.memoryStats.app_binding ?? props.appBindings.length} · Cards: {props.memoryStats.app_card ?? 0} · Procs: {props.memoryStats.playbook ?? props.memoryStats.procedure ?? 0} · Lessons: {props.memoryStats.error_lesson ?? 0}
                     </span>
+                  </div>
+                )}
+              </div>
+
+              {/* v1.10.0 Learned App Aliases (Teach-by-Demonstration) */}
+              <div className="space-y-1.5 rounded-lg border border-cyan-500/20 bg-cyan-950/10 p-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-medium uppercase tracking-wider text-cyan-300">
+                    Learned App Aliases ({props.appBindings.length})
+                  </span>
+                </div>
+                {props.appBindings.length === 0 ? (
+                  <div className="py-1 text-center text-[9px] text-zinc-500">
+                    No learned app aliases yet. Open any app and say &ldquo;this app is called…&rdquo; to bind it.
+                  </div>
+                ) : (
+                  <div className="max-h-24 space-y-1 overflow-y-auto">
+                    {props.appBindings.slice(0, 12).map((b) => (
+                      <div
+                        key={b.id}
+                        className="flex items-start justify-between gap-1.5 rounded border border-white/[0.06] bg-zinc-950/70 px-2 py-1"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1">
+                            <span className="rounded bg-cyan-500/20 px-1 font-mono text-[8px] uppercase text-cyan-200">
+                              {b.launch_kind}
+                            </span>
+                            <span className="truncate text-[10px] font-medium text-zinc-200">
+                              {b.canonical_name}
+                            </span>
+                          </div>
+                          <p
+                            className="truncate text-[9px] text-zinc-400"
+                            title={`${b.launch_target}${b.window_title_hint ? ` [${b.window_title_hint}]` : ''}`}
+                          >
+                            {b.aliases.map((a) => `"${a}"`).join(', ')} → {b.process_name || b.launch_target}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => props.onDeleteAppBinding(b.id)}
+                          className="shrink-0 rounded p-0.5 text-zinc-500 hover:text-red-400"
+                          title="Remove learned app alias"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
