@@ -73,11 +73,11 @@ export interface VoiceApprovalControllerOptions {
 }
 
 const TYPED_NEGATION_RE =
-  /\b(?:don['’]?t|do\s+not|not|never|wait|hold\s+on|maybe|later|no|nope|nah|deny|cancel|stop|pause|reject|abort|refuse|decline)\b/i;
+  /\b(?:don['’]?t|do\s+not|not|never|never\s+mind|wait|hold\s+on|maybe|later|no|nope|nah|nay|no\s+thanks|no\s+way|deny|cancel|stop|pause|forget\s+it|leave\s+it|reject|abort|refuse|decline)\b/i;
 const TYPED_DENY_RE =
-  /\b(?:no|nope|nah|deny|denied|cancel|stop|pause|block|skip|don['’]?t|do\s+not|reject|abort|refuse|decline|never\s+mind)\b/i;
+  /\b(?:no|nope|nah|nay|no\s+thanks|no\s+way|deny|denied|cancel|stop|pause|block|skip|forget\s+it|leave\s+it|don['’]?t|do\s+not|reject|abort|refuse|decline|never\s+mind)\b/i;
 const TYPED_APPROVE_RE =
-  /^(?:yes|yeah|yep|yup|approve|approved|allow|allowed|go\s+ahead|proceed|confirm|confirmed|continue|resume|grant|accept|do\s+it|run\s+it|sure|ok|okay|ok(?:ay)?,?\s+go\s+ahead|yes,?\s+go\s+ahead|yes,?\s+approve(?:\s+this\s+action)?|approve\s+this\s+action|go\s+for\s+it)[.!?]*$/i;
+  /^(?:yes|yeah|yep|yup|ya|approve|approved|allow|allowed|go\s+ahead|go|proceed|confirm|confirmed|continue|resume|grant|accept|permit|do\s+it|do\s+that|run\s+it|sure|fine|cool|great|alright|all\s+right|sounds\s+good|looks\s+good|of\s+course|absolutely|definitely|please|yes\s+please|ok|okay|okey|ok(?:ay)?,?\s+go\s+ahead|yes,?\s+go\s+ahead|yes,?\s+approve(?:\s+this\s+action)?|approve\s+this\s+action|go\s+for\s+it)[.!?]*$/i;
 
 /**
  * Decode a Base64 string into a raw `Uint8Array`.
@@ -197,7 +197,7 @@ export function formatSpokenApprovalPrompt(
     return `Approve closing ${target}?`;
   }
   if (toolName === 'run_command') {
-    return 'Approve running PowerShell command?';
+    return 'Approve running PowerShell command? Say okay or no.';
   }
   if (toolName === 'system_power') {
     const act = String(args.action ?? 'power action').replace(/_/g, ' ').trim();
@@ -212,7 +212,7 @@ export function formatSpokenApprovalPrompt(
     toolName.replace(/^computer_use:/, '').replace(/[_:]/g, ' ').trim() ||
     'this action';
   const summary = rawSummary.slice(0, 90);
-  return `Approve ${summary}? Say approve or deny.`;
+  return `Approve ${summary}? Say okay or no.`;
 }
 
 /**
@@ -348,10 +348,23 @@ export class VoiceApprovalController {
     return Math.max(0.009, Math.min(0.045, this.noiseFloor * 2.6));
   }
 
+  private isDefaultHints(): boolean {
+    return (
+      this.opts.approveHint.toLowerCase() === 'approve' &&
+      this.opts.denyHint.toLowerCase() === 'deny'
+    );
+  }
+
+  private getHintPhrase(): string {
+    return this.isDefaultHints()
+      ? 'Say "Approve" / "Okay" or "No" / "Deny"'
+      : `Say "${this.opts.approveHint}" or "${this.opts.denyHint}"`;
+  }
+
   private emitListening(): void {
     this.opts.onStatus?.({
       state: 'listening',
-      message: `Listening · Say "${this.opts.approveHint}" or "${this.opts.denyHint}"`,
+      message: `Listening · ${this.getHintPhrase()}`,
     });
   }
 
@@ -503,18 +516,24 @@ export class VoiceApprovalController {
 
       // Unclear / hesitant / noise -> immediately resume listening without stalling!
       const heard = res.transcript ? `Heard "${res.transcript}" — ` : '';
+      const retryHint = this.isDefaultHints()
+        ? 'say Approve / Okay or No / Deny'
+        : `say ${this.opts.approveHint} or ${this.opts.denyHint}`;
       this.opts.onStatus?.({
         state: 'retry',
         transcript: res.transcript,
-        message: `${heard}say ${this.opts.approveHint} or ${this.opts.denyHint}`,
+        message: `${heard}${retryHint}`,
       });
     } catch (err) {
       if (this.disposed) return;
       this.consecutiveErrors += 1;
       if (this.consecutiveErrors <= this.opts.maxTransientErrors) {
+        const retryHint = this.isDefaultHints()
+          ? 'say Approve / Okay or No / Deny'
+          : `say ${this.opts.approveHint} or ${this.opts.denyHint}`;
         this.opts.onStatus?.({
           state: 'retry',
-          message: `Retrying voice check — say ${this.opts.approveHint} or ${this.opts.denyHint}`,
+          message: `Retrying voice check — ${retryHint}`,
         });
       } else {
         this.opts.onClassifierError?.(err);

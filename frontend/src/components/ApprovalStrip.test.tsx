@@ -25,7 +25,7 @@ describe('ApprovalStrip (hands-free voice-only HUD)', () => {
     expect(html).not.toContain('<button');
     expect(html.toLowerCase()).not.toContain('click allow');
     expect(html.toLowerCase()).not.toContain('or click');
-    expect(html).toContain('Voice: “Approve” / “Deny”');
+    expect(html).toContain('Voice: “Approve / OK” · “No / Deny”');
     expect(html).toContain('role="status"');
   });
 

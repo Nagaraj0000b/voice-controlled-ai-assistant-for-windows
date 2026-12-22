@@ -10,7 +10,7 @@ Design & Security:
   - Any negation or hesitation token (`don't`, `do not`, `not`, `never`, `wait`, `maybe`,
     `hold on`, `later`, `no`, `cancel`, `deny`, `stop`) or `negated=True` STRICTLY forbids
     returning `"approve"`, regardless of what the model outputs.
-  - Approving requires `decision == "approve"`, `negated == False`, `confidence >= 0.72`,
+  - Approving requires `decision == "approve"`, `negated == False`, `confidence >= 0.65`,
     and clear affirmative intent (or `confidence >= 0.85` for non-Latin multilingual speech
     with zero negation tokens).
   - Unclear/ambiguous/hesitant audio returns `"unclear"` so the frontend keeps listening
@@ -44,21 +44,26 @@ _MIN_AUDIO_BASE64_LEN = 16
 _MAX_AUDIO_BYTES = 450_000
 
 _NEGATION_OR_HESITATION_RE = re.compile(
-    r"\b(?:don['’]?t|do\s+not|not|never|wait|hold\s+on|maybe|later|stop|cancel|deny|denied|"
-    r"block|skip|no|nope|nah|reject|abort|refuse|decline|pause|nahi|mat|ruk|ruko|non|nein)\b",
+    r"\b(?:don['’]?t|do\s+not|not|never|never\s+mind|wait|hold\s+on|maybe|later|stop|stop\s+it|"
+    r"cancel|deny|denied|block|skip|no|nope|nah|nay|no\s+thanks|no\s+way|reject|abort|refuse|"
+    r"decline|pause|forget\s+it|leave\s+it|nahi|mat|ruk|ruko|non|nein)\b",
     re.IGNORECASE,
 )
 
 _EXPLICIT_DENY_RE = re.compile(
-    r"\b(?:no|nope|nah|deny|denied|cancel|stop|stop\s+it|block|skip|don['’]?t|do\s+not|"
-    r"don['’]?t\s+do\s+(?:it|that)|reject|abort|refuse|decline|never\s+mind|nahi|mat\s+karo)\b",
+    r"\b(?:no|nope|nah|nay|no\s+thanks|no\s+way|deny|denied|cancel|stop|stop\s+it|block|skip|"
+    r"don['’]?t|do\s+not|don['’]?t\s+do\s+(?:it|that)|reject|abort|refuse|decline|"
+    r"never\s+mind|forget\s+it|leave\s+it|nahi|mat\s+karo)\b",
     re.IGNORECASE,
 )
 
 _AFFIRMATIVE_RE = re.compile(
-    r"\b(?:approve|approved|allow|allowed|yes|yeah|yep|yup|go\s+ahead|go|proceed|confirm|confirmed|"
-    r"continue|resume|grant|accept|permit|do\s+it|run\s+it|sure|okay\s+go\s+ahead|ok\s+go\s+ahead|"
-    r"ok\s+approve|okay\s+approve|go\s+for\s+it|yes\s+please|okay|ok|alright|haan|ha|ji|oui|si|ja)\b",
+    r"\b(?:approve|approved|allow|allowed|yes|yeah|yep|yup|ya|okay|ok|okey|okie|sure|fine|"
+    r"alright|all\s+right|sounds\s+good|looks\s+good|cool|great|good|of\s+course|absolutely|"
+    r"definitely|agreed|please|yes\s+please|please\s+do|go\s+ahead|go\s+for\s+it|go|proceed|"
+    r"confirm|confirmed|continue|resume|grant|accept|permit|do\s+it|do\s+that|run\s+it|"
+    r"make\s+it\s+so|let['’]?s\s+go|okay\s+go\s+ahead|ok\s+go\s+ahead|ok\s+approve|"
+    r"okay\s+approve|haan|ha|ji|theek\s+hai|kar\s+do|oui|si|ja)\b",
     re.IGNORECASE,
 )
 
@@ -69,10 +74,13 @@ _SYSTEM_INSTRUCTION = (
     "Output strict JSON with keys: transcript, decision, confidence, negated.\n"
     "Rules:\n"
     "- `transcript`: concise verbatim transcription of what the user actually said (empty if silence/noise).\n"
-    "- `decision`: 'approve' ONLY for clear, unambiguous permission (e.g. 'yes', 'approve', 'go ahead', "
-    "'allow', 'do it', 'proceed', 'confirm', 'run it'). 'deny' for clear refusal/cancel (e.g. 'no', 'deny', "
-    "'cancel', 'stop', 'don't do that', 'abort'). 'unclear' for silence, background noise, coughs, filler, "
-    "hesitation ('wait', 'hmm', 'maybe', 'hold on'), questions, or unrelated speech.\n"
+    "- `decision`: 'approve' for clear positive permission including natural replies "
+    "(e.g. 'approve', 'okay', 'ok', 'yes', 'yeah', 'sure', 'fine', 'alright', 'sounds good', "
+    "'go ahead', 'allow', 'do it', 'proceed', 'confirm', 'run it'). "
+    "'deny' for clear refusal/cancel including natural replies "
+    "(e.g. 'no', 'deny', 'nope', 'nah', 'cancel', 'stop', \"don't\", 'never mind', 'forget it', 'skip', 'abort'). "
+    "'unclear' for silence, background noise, coughs, filler, hesitation ('wait', 'hmm', 'maybe', 'hold on'), "
+    "questions, or unrelated speech.\n"
     "- `negated`: true if the utterance contains any negation or refusal ('no', 'not', \"don't\", 'never', 'wait').\n"
     "- `confidence`: float 0.0 to 1.0 reflecting how unmistakably clear the decision is.\n"
     "- If there is any doubt at all, choose 'unclear' with low confidence."
@@ -229,9 +237,9 @@ def validate_voice_approval_verdict(
     --------
     - Negation and hesitation ALWAYS dominate: if `output.negated` is True or the transcript
       contains any negation/hesitation token, `"approve"` is strictly forbidden.
-    - Explicit refusals/cancellations resolve to `"deny"` when confidence >= 0.55.
+    - Explicit refusals/cancellations resolve to `"deny"` when confidence >= 0.50.
     - Approvals require `output.decision == "approve"`, `not output.negated`,
-      `output.confidence >= 0.72`, and a non-empty transcript matching affirmative intent
+      `output.confidence >= 0.65`, and a non-empty transcript matching affirmative intent
       (or `output.confidence >= 0.85` for non-Latin multilingual replies with zero negations).
     - Everything else returns `"unclear"` so the listener keeps retrying safely.
 
@@ -250,21 +258,21 @@ def validate_voice_approval_verdict(
     has_neg_or_hes = bool(output.negated) or bool(_NEGATION_OR_HESITATION_RE.search(transcript))
 
     if has_neg_or_hes:
-        if transcript and _EXPLICIT_DENY_RE.search(transcript) and conf >= 0.55:
+        if transcript and _EXPLICIT_DENY_RE.search(transcript) and conf >= 0.50:
             return "deny", "explicit_deny"
-        if output.decision == "deny" and conf >= 0.60:
+        if output.decision == "deny" and conf >= 0.55:
             return "deny", "explicit_deny"
         return "unclear", "negated_or_hesitant"
 
     if output.decision == "deny":
-        if conf >= 0.60:
+        if conf >= 0.55:
             return "deny", "explicit_deny"
         return "unclear", "low_confidence_or_ambiguous"
 
     if output.decision == "approve":
         if not transcript:
             return "unclear", "empty_transcript"
-        if conf < 0.72:
+        if conf < 0.65:
             return "unclear", "low_confidence_or_ambiguous"
         if _AFFIRMATIVE_RE.search(transcript):
             return "approve", "explicit_approve"

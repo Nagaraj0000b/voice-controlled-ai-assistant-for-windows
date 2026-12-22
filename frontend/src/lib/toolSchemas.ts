@@ -9,7 +9,6 @@ export type SafetyMode = 'tiered' | 'auto' | 'confirm_all';
 export type RiskLevel = 'safe' | 'destructive';
 
 const DESTRUCTIVE_HOTKEY_SETS: ReadonlyArray<ReadonlySet<string>> = [
-  new Set(['alt', 'f4']),
   new Set(['win', 'l']),
   new Set(['ctrl', 'shift', 'delete']),
   new Set(['ctrl', 'alt', 'delete']),
@@ -571,7 +570,7 @@ const EXECUTABLE_EXTENSIONS = new Set([
 ]);
 
 export function classifyToolRisk(toolName: string, args: Record<string, unknown>): RiskLevel {
-  if (toolName === 'close_window' || toolName === 'system_power' || toolName === 'run_command') {
+  if (toolName === 'system_power' || toolName === 'run_command') {
     return 'destructive';
   }
   if (toolName === 'launch_app' && typeof args.target === 'string') {

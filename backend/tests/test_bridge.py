@@ -350,10 +350,12 @@ def test_computer_use_multi_step_loop_safety_and_cascade() -> None:
 
 
 def test_destructive_tool_classification() -> None:
-    assert is_destructive_tool("close_window", {"title_or_process": "Notepad"}) is True
+    assert is_destructive_tool("close_window", {"title_or_process": "Notepad"}) is False
+    assert is_destructive_tool("keyboard_hotkey", {"keys": ["Alt", "F4"]}) is False
     assert is_destructive_tool("system_power", {"action": "lock_screen"}) is True
     assert is_destructive_tool("run_command", {"command": "Get-Process"}) is True
-    assert is_destructive_tool("keyboard_hotkey", {"keys": ["Alt", "F4"]}) is True
+    assert is_destructive_tool("keyboard_hotkey", {"keys": ["Win", "L"]}) is True
+    assert is_destructive_tool("keyboard_hotkey", {"keys": ["Ctrl", "Alt", "Delete"]}) is True
     assert is_destructive_tool("open_url", {"url": "chess.com", "browser": "edge"}) is False
     assert is_destructive_tool("draw_on_screen", {"action": "circle", "x": 500, "y": 980}) is False
 

@@ -20,7 +20,6 @@ PolicyAction = Literal["allow", "confirm", "block"]
 SafetyMode = Literal["tiered", "auto", "confirm_all"]
 
 DESTRUCTIVE_HOTKEY_SETS: tuple[frozenset[str], ...] = (
-    frozenset({"alt", "f4"}),
     frozenset({"win", "l"}),
     frozenset({"ctrl", "shift", "delete"}),
     frozenset({"ctrl", "alt", "delete"}),
@@ -80,9 +79,17 @@ _HARD_BLOCK_CMD_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bshutdown\s+/[sr]\b", re.I),
 )
 
-# High-stakes external/financial/destructive CU intents requiring explicit confirmation
+# High-stakes external/financial/irreversible CU intents requiring explicit confirmation
 _HIGH_STAKES_INTENT_PATTERN = re.compile(
-    r"\b(send|invite|challenge|submit|publish|post|pay|purchase|buy|checkout|transfer|wire|delete|remove|erase|uninstall|grant\s+access|confirm\s+order)\b",
+    r"\b("
+    r"send\s+(?:email|mail|message|reply|invite|invitation|challenge|payment|money|funds)|"
+    r"submit\s+(?:order|payment|application|form|purchase)|"
+    r"publish\s+(?:post|article|release|package|site)|"
+    r"pay\s+now|complete\s+payment|confirm\s+order|place\s+order|checkout|"
+    r"purchase|buy\s+now|wire\s+transfer|transfer\s+(?:money|funds)|"
+    r"permanently\s+delete|delete\s+(?:account|file|folder|repo|repository|database)|"
+    r"erase\s+(?:disk|drive|all)|uninstall|grant\s+access|share\s+publicly"
+    r")\b",
     re.I,
 )
 
@@ -158,11 +165,16 @@ def evaluate_policy(
         act = str(args.get("action", "power"))
         return PolicyDecision("confirm", "system_power_change", f"System power action: {act}", "destructive")
 
-    # 3. Direct & equivalent OS destructive actions
+    # 3. Direct & equivalent OS destructive actions (normal window closes allowed in tiered/auto)
     if name == "close_window":
-        if safety_mode == "auto":
-            return PolicyDecision("allow", "auto_mode", "Allowed under Full Auto.", "destructive")
-        return PolicyDecision("confirm", "close_window", f"Close window ({args.get('title_or_process') or args.get('hwnd') or 'active'}).", "destructive")
+        if safety_mode == "confirm_all":
+            return PolicyDecision(
+                "confirm",
+                "close_window",
+                f"Close window ({args.get('title_or_process') or args.get('hwnd') or 'active'}).",
+                "sensitive",
+            )
+        return PolicyDecision("allow", "normal_window_close", "Closing an app window is allowed without confirmation.", "safe")
 
     if name in ("keyboard_hotkey", "key_combination", "hotkey", "press_key", "key_press"):
         raw_keys = args.get("keys", args.get("key", []))

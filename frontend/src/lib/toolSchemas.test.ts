@@ -145,13 +145,19 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
     expect(formatToolVerb('computer_use', { goal: 'Play chess' })).toContain('Agent:');
   });
 
-  it('enforces Tiered Safety on close_window, system_power, run_command, and Alt+F4', () => {
+  it('enforces Tiered Safety on system_power, run_command, Win+L, and allows normal close_window/Alt+F4', () => {
     expect(classifyToolRisk('run_command', { command: 'Get-Process' })).toBe('destructive');
-    expect(classifyToolRisk('close_window', { title_or_process: 'Edge' })).toBe('destructive');
-    expect(classifyToolRisk('keyboard_hotkey', { keys: ['Alt', 'F4'] })).toBe('destructive');
+    expect(classifyToolRisk('system_power', { action: 'lock_screen' })).toBe('destructive');
+    expect(classifyToolRisk('keyboard_hotkey', { keys: ['Win', 'L'] })).toBe('destructive');
+    expect(classifyToolRisk('keyboard_hotkey', { keys: ['Ctrl', 'Shift', 'Delete'] })).toBe('destructive');
+    expect(classifyToolRisk('close_window', { title_or_process: 'Edge' })).toBe('safe');
+    expect(classifyToolRisk('keyboard_hotkey', { keys: ['Alt', 'F4'] })).toBe('safe');
     expect(classifyToolRisk('draw_on_screen', { action: 'circle', x: 500, y: 980 })).toBe('safe');
 
     expect(requiresUserConfirmation('tiered', 'run_command', { command: 'dir' })).toBe(true);
+    expect(requiresUserConfirmation('tiered', 'system_power', { action: 'lock_screen' })).toBe(true);
+    expect(requiresUserConfirmation('tiered', 'close_window', { title_or_process: 'Edge' })).toBe(false);
+    expect(requiresUserConfirmation('tiered', 'keyboard_hotkey', { keys: ['Alt', 'F4'] })).toBe(false);
     expect(requiresUserConfirmation('tiered', 'open_url', { url: 'chess.com', browser: 'edge' })).toBe(false);
     expect(requiresUserConfirmation('auto', 'run_command', { command: 'dir' })).toBe(false);
     expect(requiresUserConfirmation('confirm_all', 'get_cursor_info', {})).toBe(false);
