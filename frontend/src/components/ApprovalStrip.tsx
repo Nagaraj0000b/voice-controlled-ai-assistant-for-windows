@@ -21,6 +21,10 @@ export interface ApprovalStripProps {
   micRmsRef?: RefObject<number>;
   /** Silent emergency deny callback invoked strictly by pressing `Escape`. */
   onDeny?: (callId: string) => void;
+  /** Whether a native Windows refractive glass panel sits beneath this HUD. */
+  glassMode?: 'native' | 'css';
+  /** Adaptive foreground contrast tone derived from background luminance. */
+  glassTone?: 'dark' | 'light';
 }
 
 const LEVEL_WEIGHTS = [0.45, 0.78, 1.0, 0.72, 0.42] as const;
@@ -42,7 +46,7 @@ function summarizeApproval(a: PendingApproval): string {
  * @param props - Approval metadata, live voice status, optional mic RMS ref, and silent `Esc` handler.
  * @returns Compact voice-only confirmation HUD element.
  */
-export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny }: ApprovalStripProps) {
+export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny, glassMode = 'css', glassTone = 'dark' }: ApprovalStripProps) {
   const timeoutSec = 45;
   const [remainingSec, setRemainingSec] = useState<number>(timeoutSec);
   const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
@@ -141,22 +145,24 @@ export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny }: Appr
 
   return (
     <div
-      className="pill-surface pill-no-drag flex w-[412px] flex-col gap-1.5 rounded-xl border border-amber-400/35 px-3 py-2 text-[12px]"
+      data-glass-mode={glassMode}
+      data-glass-tone={glassTone}
+      className="pill-surface pill-surface-approval pill-no-drag relative flex w-[412px] flex-col gap-1.5 rounded-xl border border-amber-400/40 px-3 py-2 text-[12px]"
       role="status"
       aria-live="polite"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-          <span className="truncate font-mono text-[11px] text-zinc-100" title={summarizeApproval(approval)}>
+          <span className="pill-fg truncate font-mono text-[11px]" title={summarizeApproval(approval)}>
             {summarizeApproval(approval)}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          <span className="rounded bg-white/5 px-1.5 py-0.5 text-[9px] font-medium text-zinc-300">
+          <span className="pill-fg-muted pill-btn-muted rounded px-1.5 py-0.5 text-[9px] font-medium">
             {badgeText}
           </span>
-          <span className="tabular shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
+          <span className="pill-approval-timer tabular shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
             {remainingSec}s
           </span>
         </div>

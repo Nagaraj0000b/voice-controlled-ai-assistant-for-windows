@@ -24,6 +24,13 @@ const { z } = require('zod');
 const net = require('node:net');
 const crypto = require('node:crypto');
 
+let liquidGlass = null;
+try {
+  liquidGlass = require('@hicccc77/electron-liquid-glass');
+} catch {
+  liquidGlass = null;
+}
+
 // Dedicated userData path & disable flaky Windows GPU shader disk-cache lock
 app.setPath('userData', path.join(app.getPath('appData'), 'gemini-live-pill'));
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
@@ -60,15 +67,43 @@ const WATCHDOG_WINDOW_MS = 5 * 60 * 1000;
 const WATCHDOG_MAX_RESTARTS = 5;
 const WATCHDOG_BACKOFF_MS = [1000, 2000, 5000, 5000, 5000];
 
-const PILL_SIZE = { width: 380, height: 84 };        // includes soft drop-shadow padding
-const ALERT_SIZE = { width: 428, height: 128 };      // compact hands-free voice approval HUD
+const PILL_SIZE = { width: 396, height: 80 };        // 364×48 pill + 16px drop-shadow margin
+const ALERT_SIZE = { width: 444, height: 152 };      // pill + gap + 412px voice approval HUD + margin
 const EXPANDED_SIZE = { width: 484, height: 648 };   // full 5-tab Command Sheet with clean shadow margin
 const DASHBOARD_SIZE = { width: 460, height: 620 };
 const DASHBOARD_MARGIN = 8;
 
+const PILL_GLASS_PARAMS = {
+  blurSigma: 4.5,
+  displacementScale: 48,
+  aberrationIntensity: 1.5,
+  saturation: 1.5,
+};
+const APPROVAL_GLASS_PARAMS = {
+  blurSigma: 6,
+  displacementScale: 38,
+  aberrationIntensity: 1.0,
+  saturation: 1.35,
+};
+const APPROVAL_CORNER_RADIUS_DIP = 12;
+const GLASS_LIGHT_ENTER_LUMA = 162;
+const GLASS_DARK_ENTER_LUMA = 132;
+
 let mainWindow = null;
 let dashboardWindow = null;
 let latestPillState = null;
+let glassNativeSupported = false;
+let pillCapturePolicy = 'all';
+let pillGlassPanel = null;
+let approvalGlassPanel = null;
+let pillGlassVisible = false;
+let approvalGlassVisible = false;
+let lastPillGlassKey = '';
+let lastApprovalGlassKey = '';
+let lastPillLumaKey = '';
+let lastApprovalLumaKey = '';
+let glassState = { native: false, pillTone: 'dark', approvalTone: 'dark' };
+let glassRects = { pill: null, approval: null };
 let tray = null;
 let backendProc = null;
 let backendRestartTimer = null;
@@ -483,6 +518,195 @@ function applyWindowSize() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const bounds = computeTargetBounds();
   mainWindow.setBounds(bounds, false);
+  syncGlassPanels();
+}
+
+/**
+ * Push the current native glass availability and adaptive contrast tones to the Pill renderer.
+ */
+function publishGlassState() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('pill:glass-state', glassState);
+  }
+}
+
+/**
+ * Update a surface's dark/light text tone using luminance hysteresis to prevent flicker.
+ *
+ * @param {'pill' | 'approval'} target - Which glass surface to update.
+ * @param {Record<string, { r: number, g: number, b: number }> | null | undefined} bands - Luminance band stats.
+ */
+function updateGlassToneFromLuma(target, bands) {
+  const band = bands && bands['0'];
+  if (!band || !Number.isFinite(band.r) || !Number.isFinite(band.g) || !Number.isFinite(band.b)) return;
+  const meanLuma = 0.2126 * band.r + 0.7152 * band.g + 0.0722 * band.b;
+  const key = target === 'pill' ? 'pillTone' : 'approvalTone';
+  const current = glassState[key];
+  let next = current;
+  if (current === 'dark' && meanLuma >= GLASS_LIGHT_ENTER_LUMA) next = 'light';
+  else if (current === 'light' && meanLuma <= GLASS_DARK_ENTER_LUMA) next = 'dark';
+  if (next !== current) {
+    glassState = { ...glassState, [key]: next };
+    publishGlassState();
+  }
+}
+
+/**
+ * Convert a renderer-measured DIP rect relative to `mainWindow` into physical screen pixels.
+ *
+ * @param {{ x: number, y: number, width: number, height: number } | null} rect - Renderer client rect in DIPs.
+ * @param {boolean} isCapsule - True for pill capsule (`cornerRadius = height / 2`), false for approval card.
+ * @returns {{ bounds: { x: number, y: number, width: number, height: number }, dpr: number, cornerRadius: number } | null}
+ */
+function toPhysicalGlassRect(rect, isCapsule) {
+  if (!rect || !mainWindow || mainWindow.isDestroyed()) return null;
+  const winBounds = mainWindow.getBounds();
+  const dipRect = {
+    x: Math.round(winBounds.x + rect.x),
+    y: Math.round(winBounds.y + rect.y),
+    width: Math.max(1, Math.round(rect.width)),
+    height: Math.max(1, Math.round(rect.height)),
+  };
+  const display = screen.getDisplayNearestPoint({
+    x: dipRect.x + Math.round(dipRect.width / 2),
+    y: dipRect.y + Math.round(dipRect.height / 2),
+  });
+  const dpr = display?.scaleFactor || 1;
+  const phys = screen.dipToScreenRect(mainWindow, dipRect);
+  const bounds = {
+    x: Math.round(phys.x),
+    y: Math.round(phys.y),
+    width: Math.max(1, Math.round(phys.width)),
+    height: Math.max(1, Math.round(phys.height)),
+  };
+  const cornerRadius = isCapsule
+    ? Math.max(1, Math.round(bounds.height / 2))
+    : Math.max(1, Math.round(APPROVAL_CORNER_RADIUS_DIP * dpr));
+  return { bounds, dpr, cornerRadius };
+}
+
+/**
+ * Ensure the native DXGI/DirectComposition glass panel exists and stays aligned with its surface rect.
+ *
+ * @param {'pill' | 'approval'} target - Which surface panel to create/update/hide.
+ */
+function syncGlassPanel(target) {
+  if (!glassNativeSupported || !liquidGlass || !mainWindow || mainWindow.isDestroyed()) return;
+  const isPill = target === 'pill';
+  const rect = isPill ? glassRects.pill : glassRects.approval;
+  const shouldShow = Boolean(mainWindow.isVisible() && rect);
+  let panel = isPill ? pillGlassPanel : approvalGlassPanel;
+  const wasVisible = isPill ? pillGlassVisible : approvalGlassVisible;
+
+  if (!shouldShow) {
+    if (panel && wasVisible) {
+      panel.hide(0);
+      if (isPill) pillGlassVisible = false;
+      else approvalGlassVisible = false;
+    }
+    return;
+  }
+
+  const mapped = toPhysicalGlassRect(rect, isPill);
+  if (!mapped) return;
+  const { bounds, dpr, cornerRadius } = mapped;
+  const baseParams = isPill ? PILL_GLASS_PARAMS : APPROVAL_GLASS_PARAMS;
+  const params = { ...baseParams, cornerRadius };
+  const boundsKey = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
+  const lumaKey = `${bounds.width}x${bounds.height}@${dpr}`;
+  const lastBoundsKey = isPill ? lastPillGlassKey : lastApprovalGlassKey;
+  const lastLumaKey = isPill ? lastPillLumaKey : lastApprovalLumaKey;
+
+  if (!panel) {
+    try {
+      panel = liquidGlass.createPanel({
+        ...bounds,
+        ...params,
+        dpr,
+        capturePolicy: pillCapturePolicy,
+        anchorWindow: mainWindow,
+        lumaBands: [{ id: 0, x: 0, y: 0, width: bounds.width, height: bounds.height }],
+        onLuma: (bands) => updateGlassToneFromLuma(target, bands),
+      });
+    } catch {
+      panel = null;
+    }
+    if (!panel) {
+      if (isPill) {
+        glassNativeSupported = false;
+        glassState = { native: false, pillTone: 'dark', approvalTone: 'dark' };
+        publishGlassState();
+      }
+      return;
+    }
+    if (isPill) {
+      pillGlassPanel = panel;
+      lastPillGlassKey = boundsKey;
+      lastPillLumaKey = lumaKey;
+    } else {
+      approvalGlassPanel = panel;
+      lastApprovalGlassKey = boundsKey;
+      lastApprovalLumaKey = lumaKey;
+    }
+  } else {
+    if (boundsKey !== lastBoundsKey) {
+      panel.setBounds(bounds);
+      if (isPill) lastPillGlassKey = boundsKey;
+      else lastApprovalGlassKey = boundsKey;
+    }
+    if (lumaKey !== lastLumaKey) {
+      panel.setParams(params);
+      panel.setLumaBands([{ id: 0, x: 0, y: 0, width: bounds.width, height: bounds.height }]);
+      if (isPill) lastPillLumaKey = lumaKey;
+      else lastApprovalLumaKey = lumaKey;
+    }
+  }
+
+  if (!wasVisible) {
+    panel.anchor(mainWindow);
+    panel.show(90);
+    if (isPill) pillGlassVisible = true;
+    else approvalGlassVisible = true;
+  }
+}
+
+/**
+ * Synchronize both native liquid glass panels (Pill bar and optional Approval HUD).
+ */
+function syncGlassPanels() {
+  syncGlassPanel('pill');
+  syncGlassPanel('approval');
+}
+
+/**
+ * Hide all active native glass panels immediately (e.g. when minimizing the Pill to tray).
+ */
+function hideGlassPanels() {
+  if (pillGlassPanel && pillGlassVisible) {
+    pillGlassPanel.hide(0);
+    pillGlassVisible = false;
+  }
+  if (approvalGlassPanel && approvalGlassVisible) {
+    approvalGlassPanel.hide(0);
+    approvalGlassVisible = false;
+  }
+}
+
+/**
+ * Destroy all native glass panels and shut down the DXGI/D3D11 worker thread cleanly.
+ */
+function destroyGlassPanels() {
+  try { pillGlassPanel?.destroy(); } catch {}
+  try { approvalGlassPanel?.destroy(); } catch {}
+  pillGlassPanel = null;
+  approvalGlassPanel = null;
+  pillGlassVisible = false;
+  approvalGlassVisible = false;
+  lastPillGlassKey = '';
+  lastApprovalGlassKey = '';
+  lastPillLumaKey = '';
+  lastApprovalLumaKey = '';
+  try { liquidGlass?.shutdown?.(); } catch {}
 }
 
 function resetPillPosition() {
@@ -542,17 +766,46 @@ function createWindow() {
   // Stay cleanly above maximized Chrome/VS Code/apps on Windows 11
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
   mainWindow.setSkipTaskbar(true);
-  mainWindow.on('show', publishWindowVisibility);
-  mainWindow.on('hide', publishWindowVisibility);
+  mainWindow.on('show', () => {
+    publishWindowVisibility();
+    syncGlassPanels();
+  });
+  mainWindow.on('hide', () => {
+    hideGlassPanels();
+    publishWindowVisibility();
+  });
+  mainWindow.on('resize', syncGlassPanels);
+  mainWindow.on('closed', () => {
+    destroyGlassPanels();
+    mainWindow = null;
+  });
   mainWindow.on('page-title-updated', (event) => event.preventDefault());
+
+  // Check native Windows DXGI/D3D11 Liquid Glass support (gracefully degrades if unavailable)
+  try {
+    glassNativeSupported = Boolean(liquidGlass && liquidGlass.isSupported());
+  } catch {
+    glassNativeSupported = false;
+  }
 
   // Exclude the floating Pill from screen capture & Computer Use screenshots (WDA_EXCLUDEFROMCAPTURE)
   // unless PILL_ALLOW_CAPTURE=1 is explicitly set for local UI screenshot verification.
-  if (process.env.PILL_ALLOW_CAPTURE !== '1') {
+  // When PILL_ALLOW_CAPTURE=1 and native glass is active, apply `dda-only` so DXGI Desktop Duplication
+  // never feeds the pill back into itself while monitor-level screenshot verification remains possible.
+  if (process.env.PILL_ALLOW_CAPTURE === '1') {
+    if (glassNativeSupported && liquidGlass?.setWindowCapturePolicy) {
+      pillCapturePolicy = liquidGlass.setWindowCapturePolicy(mainWindow, 'dda-only') ? 'dda-only' : 'all';
+    } else {
+      pillCapturePolicy = 'all';
+    }
+  } else {
+    pillCapturePolicy = 'all';
     try {
       mainWindow.setContentProtection(true);
     } catch {}
   }
+
+  glassState = { native: glassNativeSupported, pillTone: 'dark', approvalTone: 'dark' };
 
   // In-Pill Ctrl+D shortcut: cleanly toggles Voice <-> Typing mode without hijacking global browser/IDE Ctrl+D
   mainWindow.webContents.on('before-input-event', (event, input) => {
@@ -607,6 +860,7 @@ function createWindow() {
   let moveTimer = null;
   mainWindow.on('move', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
+    syncGlassPanels();
     if (moveTimer) clearTimeout(moveTimer);
     moveTimer = setTimeout(() => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -820,6 +1074,26 @@ function registerIpc() {
   ipcMain.handle('windows:get-visibility', (event) => {
     return isTrustedIpcSender(event) ? windowVisibility() : { dashboard: false, pill: false };
   });
+  const glassRectSchema = z.object({
+    x: z.number().finite().min(0).max(2000),
+    y: z.number().finite().min(0).max(2000),
+    width: z.number().finite().min(20).max(1200),
+    height: z.number().finite().min(20).max(600),
+  });
+  const glassRectsPayloadSchema = z.object({
+    pill: glassRectSchema.nullable(),
+    approval: glassRectSchema.nullable(),
+  });
+  ipcMain.handle('pill:get-glass-state', (event) => {
+    return isTrustedIpcSender(event, mainWindow) ? glassState : { native: false, pillTone: 'dark', approvalTone: 'dark' };
+  });
+  ipcMain.on('pill:glass-rects', (event, payload) => {
+    if (!isTrustedIpcSender(event, mainWindow)) return;
+    const parsed = glassRectsPayloadSchema.safeParse(payload);
+    if (!parsed.success) return;
+    glassRects = parsed.data;
+    syncGlassPanels();
+  });
   // Only the dashboard can publish session status. The compact pill can send a
   // small, validated set of user actions; it never receives credentials or owns audio.
   const pillStateSchema = z.object({
@@ -928,6 +1202,7 @@ function registerIpc() {
     const nx = Math.round(dragState.startWinX + (cursor.x - dragState.startCursorX));
     const ny = Math.round(dragState.startWinY + (cursor.y - dragState.startCursorY));
     mainWindow.setPosition(nx, ny, false);
+    syncGlassPanels();
     userMoved = true;
     anchorX = Math.round(nx + dragState.width / 2);
     anchorTopY = ny;
@@ -946,6 +1221,7 @@ function registerIpc() {
     const nx = Math.round(b.x + Number(dx || 0));
     const ny = Math.round(b.y + Number(dy || 0));
     mainWindow.setPosition(nx, ny, false);
+    syncGlassPanels();
     userMoved = true;
     anchorX = Math.round(nx + b.width / 2);
     anchorTopY = ny;
@@ -1003,6 +1279,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('will-quit', () => {
+  destroyGlassPanels();
   cancelVoiceApproval();
   globalShortcut.unregisterAll();
   stopBackend();

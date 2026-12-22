@@ -31,6 +31,8 @@ export interface PillBarProps {
   screenStreamActive: boolean;
   expanded: boolean;
   emergencyStopped: boolean;
+  glassMode?: 'native' | 'css';
+  glassTone?: 'dark' | 'light';
   onStartStop: () => void;
   onToggleMute: () => void;
   onPttDown?: () => void;
@@ -67,6 +69,8 @@ export function PillBar({
   screenStreamActive,
   expanded,
   emergencyStopped,
+  glassMode = 'css',
+  glassTone = 'dark',
   onStartStop,
   onToggleMute,
   onPttDown,
@@ -117,21 +121,21 @@ export function PillBar({
             : idleWave;
         el.style.transform = `scaleY(${energy.toFixed(3)})`;
         el.style.backgroundColor = speaking
-          ? '#f4f4f5'
+          ? (glassTone === 'light' ? '#0f172a' : '#f4f4f5')
           : activeToolVerb
             ? '#f59e0b'
             : isLive && !micMuted && smooth > 0.05
               ? '#22c55e'
               : isConnecting
                 ? '#f59e0b'
-                : '#52525b';
+                : (glassTone === 'light' ? 'rgba(15, 23, 42, 0.38)' : 'rgba(255, 255, 255, 0.34)');
       }
       if (animated) rafId = window.requestAnimationFrame(tick);
     };
 
     tick();
     return () => window.cancelAnimationFrame(rafId);
-  }, [activeToolVerb, isConnecting, isLive, isSpeakingRef, micMuted, micRmsRef, speakerRmsRef]);
+  }, [activeToolVerb, glassTone, isConnecting, isLive, isSpeakingRef, micMuted, micRmsRef, speakerRmsRef]);
 
   const dotColor =
     emergencyStopped || connectionState === 'error'
@@ -235,7 +239,9 @@ export function PillBar({
 
   return (
     <div
-      className={`group pill-drag pill-surface flex h-[48px] w-[364px] items-center justify-between gap-1.5 rounded-full px-2.5 ${
+      data-glass-mode={glassMode}
+      data-glass-tone={glassTone}
+      className={`group pill-drag pill-surface relative flex h-[48px] w-[364px] items-center justify-between gap-1.5 rounded-full px-2.5 ${
         pttActive
           ? 'ring-1 ring-emerald-400/75'
           : preemptState.preempted
@@ -244,7 +250,7 @@ export function PillBar({
       }`}
     >
       <div
-        className="pill-drag flex h-7 w-4 shrink-0 cursor-grab items-center justify-center text-zinc-500 transition hover:text-zinc-200 active:cursor-grabbing"
+        className="pill-drag pill-fg-subtle flex h-7 w-4 shrink-0 cursor-grab items-center justify-center transition active:cursor-grabbing"
         title="Drag to move Pill"
         aria-label="Drag handle"
       >
@@ -278,13 +284,16 @@ export function PillBar({
               ref={(el) => {
                 barRefs.current[i] = el;
               }}
-              className="block h-4 w-[2.5px] origin-center rounded-full bg-zinc-600"
-              style={{ transform: 'scaleY(0.14)' }}
+              className="block h-4 w-[2.5px] origin-center rounded-full"
+              style={{
+                transform: 'scaleY(0.14)',
+                backgroundColor: glassTone === 'light' ? 'rgba(15, 23, 42, 0.38)' : 'rgba(255, 255, 255, 0.34)',
+              }}
             />
           ))}
         </div>
 
-        <span className="tabular truncate text-[12px] font-medium tracking-[-0.01em] text-zinc-100">
+        <span className="pill-fg tabular truncate text-[12px] font-medium tracking-[-0.01em]">
           {statusText}
         </span>
       </button>
@@ -359,12 +368,12 @@ export function PillBar({
             pttActive
               ? 'bg-emerald-500 text-zinc-950 shadow-[0_0_12px_rgba(16,185,129,0.55)]'
               : isLive && micMuted
-                ? 'bg-zinc-800 text-amber-400 hover:bg-zinc-700'
+                ? 'pill-btn-muted text-amber-400'
                 : isLive
-                  ? 'text-zinc-200 hover:bg-white/10 hover:text-white'
+                  ? 'pill-icon-btn pill-fg'
                   : isPttMode
-                    ? 'bg-zinc-800/80 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200'
-                    : 'text-zinc-400 hover:bg-white/10 hover:text-white'
+                    ? 'pill-btn-ptt-idle'
+                    : 'pill-icon-btn pill-fg-muted'
           }`}
         >
           {isLive && micMuted && !pttActive ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
@@ -374,10 +383,10 @@ export function PillBar({
           type="button"
           onClick={onToggleVision}
           title={screenStreamActive ? 'Stop screen vision' : 'Stream screen to Gemini'}
-          className={`flex h-7 w-7 items-center justify-center rounded-full ${
+          className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
             screenStreamActive
-              ? 'bg-white text-zinc-950'
-              : 'text-zinc-400 hover:bg-white/10 hover:text-white'
+              ? 'pill-btn-primary'
+              : 'pill-icon-btn pill-fg-muted'
           }`}
         >
           <Eye className="h-3.5 w-3.5" />
@@ -388,12 +397,12 @@ export function PillBar({
           onClick={hasApiKey ? onStartStop : onOpenSetup}
           disabled={isConnecting || (compactOnly && !hasApiKey && !isLive)}
           title={isLive ? 'End live session' : hasApiKey ? 'Start live session' : compactOnly ? 'Configure API key in dashboard from the tray' : 'Configure API key'}
-          className={`flex h-7 w-7 items-center justify-center rounded-full disabled:opacity-40 ${
+          className={`flex h-7 w-7 items-center justify-center rounded-full transition disabled:opacity-40 ${
             isLive
-              ? 'bg-zinc-800 text-red-400 hover:bg-red-500/20'
+              ? 'pill-btn-live-end'
               : hasApiKey
-                ? 'bg-white text-zinc-950 hover:bg-zinc-200'
-                : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                ? 'pill-btn-primary'
+                : 'pill-btn-muted pill-fg'
           }`}
         >
           {isLive ? (
@@ -407,13 +416,13 @@ export function PillBar({
           type="button"
           onClick={onToggleExpand}
           title={expanded ? 'Collapse (Ctrl+Shift+L)' : 'Expand (Ctrl+Shift+L)'}
-          className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 hover:text-white"
+          className="pill-icon-btn pill-fg-muted flex h-7 w-7 items-center justify-center rounded-full transition"
         >
           {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
         </button>}
 
         {onOpenDashboard && (
-          <button type="button" onClick={onOpenDashboard} aria-label="Open dashboard" title="Open dashboard (Ctrl+Shift+L)" className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 hover:text-white">
+          <button type="button" onClick={onOpenDashboard} aria-label="Open dashboard" title="Open dashboard (Ctrl+Shift+L)" className="pill-icon-btn pill-fg-muted flex h-7 w-7 items-center justify-center rounded-full transition">
             <PanelTop className="h-3.5 w-3.5" />
           </button>
         )}
@@ -423,7 +432,7 @@ export function PillBar({
             type="button"
             onClick={onHidePill}
             title={compactOnly ? 'Hide Pill (restore from tray menu)' : 'Minimize to tray (Ctrl+Shift+L to restore)'}
-            className="flex h-6 w-6 items-center justify-center rounded-full text-zinc-500 opacity-0 transition group-hover:opacity-100 hover:bg-white/10 hover:text-zinc-200"
+            className="pill-icon-btn pill-fg-subtle flex h-6 w-6 items-center justify-center rounded-full opacity-0 transition group-hover:opacity-100"
           >
             <X className="h-3 w-3" />
           </button>
