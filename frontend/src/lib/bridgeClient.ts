@@ -196,6 +196,13 @@ export interface TelemetryUpdateEvent {
   turn?: number | null;
 }
 
+export type GlobalHotkeyAction =
+  | 'toggle_mic'
+  | 'emergency_stop'
+  | 'ptt_down'
+  | 'ptt_up'
+  | 'toggle_session';
+
 export interface BridgeListeners {
   onConnectionChange?: (connected: boolean) => void;
   onReady?: (
@@ -221,7 +228,7 @@ export interface BridgeListeners {
     isMuted: boolean | null
   ) => void;
   onVolumeState?: (volumePercent: number, isMuted: boolean) => void;
-  onGlobalHotkey?: (action: 'toggle_mic' | 'emergency_stop') => void;
+  onGlobalHotkey?: (action: GlobalHotkeyAction) => void;
   onComputerUseAccepted?: (ev: ComputerUseAcceptedEvent) => void;
   onComputerUseProgress?: (progress: ComputerUseProgressEvent) => void;
   onComputerUseConfirm?: (confirm: ComputerUseConfirmEvent) => void;
@@ -349,7 +356,14 @@ export class WindowsBridgeClient {
             Boolean(msg.is_muted)
           );
         } else if (type === 'hotkey') {
-          const action = msg.action === 'emergency_stop' ? 'emergency_stop' : 'toggle_mic';
+          const raw = String(msg.action ?? '');
+          const action =
+            raw === 'emergency_stop' ||
+            raw === 'ptt_down' ||
+            raw === 'ptt_up' ||
+            raw === 'toggle_session'
+              ? raw
+              : 'toggle_mic';
           this.listeners.onGlobalHotkey?.(action);
         } else if (type === 'computer_use_progress') {
           this.listeners.onComputerUseProgress?.({

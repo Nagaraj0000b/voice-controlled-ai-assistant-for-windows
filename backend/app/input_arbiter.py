@@ -17,8 +17,16 @@ Architecture:
     active task immediately without closing the Pill or killing voice!
   - Honors Skydive's text-field draft caveat: single `Esc` while the Pill text box is
     focused does NOT abort; double-`Esc` while an agent run is active ALWAYS stops!
-- Pure-Python state machine methods (`process_mouse_event`, `process_key_event`) are fully
-  unit-testable offline without installing live OS hooks.
+- Global `Right Alt` Chords (v1.4.0):
+  - `Right Alt + ,` (`VK_RMENU` + `VK_OEM_COMMA`): Hold-to-talk Push-to-Talk (`ptt_down`
+    on press, `ptt_up` on either `,` release OR `Right Alt` release).
+  - `Right Alt + .` (`VK_RMENU` + `VK_OEM_PERIOD`): Toggle Live session (`toggle_session`).
+  - Only the exact `,` / `.` key events (both down and matching up) are swallowed from the
+    foreground app; neither chord triggers `"physical_keyboard"` preemption.
+  - Ignores Windows' synthetic `VK_LCONTROL` (`scanCode == 0x21D`) prefix emitted on AltGr
+    keyboard layouts so AltGr chords never falsely pause Computer Use.
+- Pure-Python state machine methods (`process_mouse_event`, `process_key_event`,
+  `evaluate_key_event`) are fully unit-testable offline without installing live OS hooks.
 """
 
 from __future__ import annotations
@@ -33,6 +41,7 @@ import time
 from typing import Callable, Literal
 
 PreemptTrigger = Literal["physical_mouse", "physical_keyboard"]
+ShortcutEvent = Literal["ptt_down", "ptt_up", "toggle_session"]
 
 WH_KEYBOARD_LL = 13
 WH_MOUSE_LL = 14
@@ -40,7 +49,9 @@ HC_ACTION = 0
 
 WM_QUIT = 0x0012
 WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_RBUTTONDOWN = 0x0204
@@ -48,10 +59,18 @@ WM_MBUTTONDOWN = 0x0207
 WM_MOUSEWHEEL = 0x020A
 
 VK_ESCAPE = 0x1B
+VK_LCONTROL = 0xA2
+VK_RMENU = 0xA5
+VK_OEM_COMMA = 0xBC
+VK_OEM_PERIOD = 0xBE
+
+# AltGr layouts emit a fake VK_LCONTROL with scanCode 0x21D immediately before VK_RMENU.
+ALTGR_SYNTH_LCTRL_SCANCODE = 0x21D
 
 # Win32 low-level hook injection flags
 LLMHF_INJECTED = 0x00000001
 LLMHF_LOWER_IL_INJECTED = 0x00000002
+LLKHF_EXTENDED = 0x00000001
 LLKHF_INJECTED = 0x00000010
 LLKHF_LOWER_IL_INJECTED = 0x00000002
 
@@ -116,6 +135,7 @@ class InputArbiter:
         on_preempt: Callable[[PreemptTrigger], None] | None = None,
         on_resume: Callable[[str], None] | None = None,
         on_double_esc: Callable[[], None] | None = None,
+        on_shortcut: Callable[[ShortcutEvent], None] | None = None,
         mouse_jitter_px: int = 12,
         mouse_cooldown_ms: int = 2000,
         double_esc_window_ms: int = 1000,
@@ -125,6 +145,7 @@ class InputArbiter:
         self._on_preempt = on_preempt
         self._on_resume = on_resume
         self._on_double_esc = on_double_esc
+        self._on_shortcut = on_shortcut
         self._mouse_jitter_px = max(2, int(mouse_jitter_px))
         self._mouse_cooldown_s = max(0.3, mouse_cooldown_ms / 1000.0)
         self._double_esc_window_s = max(0.25, double_esc_window_ms / 1000.0)
@@ -144,6 +165,12 @@ class InputArbiter:
         self._last_physical_input_mono = 0.0
         self._anchor_mouse: tuple[int, int] | None = None
         self._last_esc_mono = 0.0
+
+        # Global Right Alt chord state (protected by self._lock)
+        self._ralt_down = False
+        self._ptt_held = False
+        self._toggle_chord_held = False
+        self._swallowed_vks: set[int] = set()
 
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
@@ -317,19 +344,121 @@ class InputArbiter:
             return "preempted:physical_mouse"
         return None
 
-    def process_key_event(
+    def release_ptt_if_held(self) -> bool:
+        """Safety release for Push-to-Talk on disconnect, stop, or shutdown.
+
+        Returns:
+            True if a held PTT state was cleared and `ptt_up` was dispatched.
+        """
+        fire_up = False
+        with self._lock:
+            if self._ptt_held:
+                self._ptt_held = False
+                fire_up = True
+            self._ralt_down = False
+            self._toggle_chord_held = False
+            self._swallowed_vks.clear()
+        if fire_up and self._on_shortcut:
+            try:
+                self._on_shortcut("ptt_up")
+            except Exception:
+                pass
+        return fire_up
+
+    def evaluate_key_event(
         self,
         *,
         msg: int,
         vk_code: int,
         flags: int,
+        scan_code: int = 0,
         now_mono: float | None = None,
-    ) -> str | None:
-        """Process one low-level keyboard event for double-Esc kill switch & human typing preemption."""
-        if msg not in (WM_KEYDOWN, WM_SYSKEYDOWN):
-            return None
+    ) -> tuple[str | None, bool]:
+        """Evaluate one low-level keyboard event for shortcuts, double-Esc, and preemption.
+
+        Handles `Right Alt + ,` (hold-to-talk PTT) and `Right Alt + .` (session toggle)
+        without triggering Computer Use keyboard preemption, and returns whether the
+        event should be swallowed from the foreground application.
+
+        Args:
+            msg: Win32 keyboard message (`WM_KEYDOWN`, `WM_SYSKEYDOWN`, `WM_KEYUP`, `WM_SYSKEYUP`).
+            vk_code: Win32 virtual-key code from `KBDLLHOOKSTRUCT.vkCode`.
+            flags: Win32 hook flags from `KBDLLHOOKSTRUCT.flags`.
+            scan_code: Hardware scan code from `KBDLLHOOKSTRUCT.scanCode` (used for AltGr guard).
+            now_mono: Optional monotonic timestamp override for deterministic unit tests.
+
+        Returns:
+            Tuple of `(event_name, suppress_keystroke)`.
+        """
         if flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED):
-            return None  # Agent's own SendInput — never self-trigger!
+            return None, False  # Agent's own SendInput — never self-trigger!
+
+        is_down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
+        is_up = msg in (WM_KEYUP, WM_SYSKEYUP)
+        if not is_down and not is_up:
+            return None, False
+
+        # Ignore synthetic AltGr VK_LCONTROL prefix so AltGr never pauses Computer Use
+        if vk_code == VK_LCONTROL and scan_code == ALTGR_SYNTH_LCTRL_SCANCODE:
+            return None, False
+
+        # 0. Track Right Alt (VK_RMENU) & global chord shortcuts before preemption logic
+        shortcut_event: ShortcutEvent | None = None
+        suppress = False
+        handled_shortcut = False
+
+        with self._lock:
+            if vk_code == VK_RMENU:
+                if is_down:
+                    self._ralt_down = True
+                    # Never let holding Right Alt itself preempt Computer Use
+                    handled_shortcut = True
+                elif is_up:
+                    self._ralt_down = False
+                    if self._ptt_held:
+                        self._ptt_held = False
+                        shortcut_event = "ptt_up"
+                    self._toggle_chord_held = False
+                    handled_shortcut = True
+            elif vk_code == VK_OEM_COMMA:
+                if is_down and self._ralt_down:
+                    suppress = True
+                    handled_shortcut = True
+                    self._swallowed_vks.add(VK_OEM_COMMA)
+                    if not self._ptt_held:
+                        self._ptt_held = True
+                        shortcut_event = "ptt_down"
+                elif is_up and (self._ptt_held or VK_OEM_COMMA in self._swallowed_vks):
+                    suppress = VK_OEM_COMMA in self._swallowed_vks
+                    self._swallowed_vks.discard(VK_OEM_COMMA)
+                    handled_shortcut = True
+                    if self._ptt_held:
+                        self._ptt_held = False
+                        shortcut_event = "ptt_up"
+            elif vk_code == VK_OEM_PERIOD:
+                if is_down and self._ralt_down:
+                    suppress = True
+                    handled_shortcut = True
+                    self._swallowed_vks.add(VK_OEM_PERIOD)
+                    if not self._toggle_chord_held:
+                        self._toggle_chord_held = True
+                        shortcut_event = "toggle_session"
+                elif is_up and (self._toggle_chord_held or VK_OEM_PERIOD in self._swallowed_vks):
+                    suppress = VK_OEM_PERIOD in self._swallowed_vks
+                    self._swallowed_vks.discard(VK_OEM_PERIOD)
+                    self._toggle_chord_held = False
+                    handled_shortcut = True
+
+        if handled_shortcut:
+            if shortcut_event and self._on_shortcut:
+                try:
+                    self._on_shortcut(shortcut_event)
+                except Exception:
+                    pass
+            return shortcut_event, suppress
+
+        if not is_down:
+            return None, False
 
         now = time.monotonic() if now_mono is None else now_mono
 
@@ -340,7 +469,7 @@ class InputArbiter:
                 # Honor Skydive's draft caveat when idle inside Pill text box
                 if not self._agent_active and self._pill_text_focused:
                     self._last_esc_mono = 0.0
-                    return None
+                    return None, False
                 if self._last_esc_mono > 0.0 and (now - self._last_esc_mono) <= self._double_esc_window_s:
                     self._last_esc_mono = 0.0
                     fire_kill = True
@@ -352,18 +481,18 @@ class InputArbiter:
                         self._on_double_esc()
                     except Exception:
                         pass
-                return "double_esc_stop"
-            return None
+                return "double_esc_stop", False
+            return None, False
 
         # 2. Physical non-Esc keystroke during active agent run -> yield keyboard immediately!
         fire_preempt = False
         with self._lock:
             self._last_esc_mono = 0.0
             if not self._agent_active:
-                return None
+                return None, False
             # If user is typing follow-up steering in the Pill text box, don't trap them in a preemption modal
             if self._pill_text_focused:
-                return None
+                return None, False
             self._last_physical_input_mono = now
             if not self._preempted or self._trigger != "physical_keyboard":
                 self._preempted = True
@@ -378,8 +507,27 @@ class InputArbiter:
                     self._on_preempt("physical_keyboard")
                 except Exception:
                     pass
-            return "preempted:physical_keyboard"
-        return None
+            return "preempted:physical_keyboard", False
+        return None, False
+
+    def process_key_event(
+        self,
+        *,
+        msg: int,
+        vk_code: int,
+        flags: int,
+        scan_code: int = 0,
+        now_mono: float | None = None,
+    ) -> str | None:
+        """Process one low-level keyboard event (backward-compatible wrapper)."""
+        event, _suppress = self.evaluate_key_event(
+            msg=msg,
+            vk_code=vk_code,
+            flags=flags,
+            scan_code=scan_code,
+            now_mono=now_mono,
+        )
+        return event
 
     # ------------------------------------------------------------------
     # Win32 Low-Level Hook Thread Lifecycle
@@ -398,7 +546,8 @@ class InputArbiter:
         return self._hooks_installed
 
     def stop(self) -> None:
-        """Unregister hooks and exit the background Win32 message-pump thread cleanly."""
+        """Unregister hooks, release any held PTT state, and exit the hook thread cleanly."""
+        self.release_ptt_if_held()
         if self._thread_id:
             user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
         if self._thread and self._thread.is_alive():
@@ -425,16 +574,20 @@ class InputArbiter:
             return int(user32.CallNextHookEx(None, code, wparam, lparam))
 
         def _kbd_cb(code: int, wparam: int, lparam: int) -> int:
+            suppress = False
             if code == HC_ACTION and lparam:
                 try:
                     info = ctypes.cast(lparam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
-                    self.process_key_event(
+                    _event, suppress = self.evaluate_key_event(
                         msg=int(wparam),
                         vk_code=int(info.vkCode),
                         flags=int(info.flags),
+                        scan_code=int(info.scanCode),
                     )
                 except Exception:
-                    pass
+                    suppress = False
+            if suppress:
+                return 1  # Swallow only the exact Right Alt + ,/. chord keystroke
             return int(user32.CallNextHookEx(None, code, wparam, lparam))
 
         self._mouse_proc_ref = HOOKPROC(_mouse_cb)

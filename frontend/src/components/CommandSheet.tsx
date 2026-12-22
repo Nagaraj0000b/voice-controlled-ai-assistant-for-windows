@@ -284,9 +284,12 @@ export function CommandSheet(props: CommandSheetProps) {
 
   return (
     <div className="sheet-surface pill-no-drag flex h-[540px] w-[456px] flex-col overflow-hidden rounded-2xl">
-      {/* Header (instant zero-lag tab switcher) */}
-      <div className="flex items-center justify-between border-b border-white/[0.08] px-3 py-2">
-        <div className="flex items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5">
+      {/* Header (empty space is draggable; interactive tabs & buttons stay clickable) */}
+      <div
+        className="pill-drag flex cursor-grab items-center justify-between border-b border-white/[0.08] px-3 py-2 active:cursor-grabbing"
+        title="Drag header to move window"
+      >
+        <div className="pill-no-drag flex items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5">
           {TABS.map((t) => (
             <button
               key={t.id}
@@ -306,7 +309,7 @@ export function CommandSheet(props: CommandSheetProps) {
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="pill-no-drag flex items-center gap-2">
           <span className="tabular font-mono text-[10px] text-zinc-500">
             {metrics.ttfaMs !== null ? `${metrics.ttfaMs}ms` : '--'}
             {' · '}
@@ -1034,6 +1037,11 @@ export function CommandSheet(props: CommandSheetProps) {
                   <option value="vad">Hands-Free VAD</option>
                   <option value="ptt">Push-to-Talk</option>
                 </select>
+                <p className="text-[10px] leading-tight text-zinc-500">
+                  Hold <kbd className="rounded bg-white/10 px-1 text-[9px] text-zinc-300">RAlt+,</kbd> PTT ·{' '}
+                  <kbd className="rounded bg-white/10 px-1 text-[9px] text-zinc-300">RAlt+.</kbd> Session ·{' '}
+                  <kbd className="rounded bg-white/10 px-1 text-[9px] text-zinc-300">Ctrl+Shift+Space</kbd> Mute
+                </p>
               </div>
             </div>
 
