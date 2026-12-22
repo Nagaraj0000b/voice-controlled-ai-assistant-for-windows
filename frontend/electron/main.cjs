@@ -33,11 +33,11 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 const MIN_BRIDGE_MAJOR = 1;
-const MIN_BRIDGE_MINOR = 7;
+const MIN_BRIDGE_MINOR = 8;
 
 /**
  * Return true when the running backend bridge reports a compatible 1.x version
- * (`>= 1.7.0`), preventing the dashboard from loading an older UI bundle.
+ * (`>= 1.8.0`), preventing the dashboard from loading an older UI bundle.
  */
 function isCompatibleBridgeVersion(version) {
   if (typeof version !== 'string') return false;
@@ -63,9 +63,12 @@ const WATCHDOG_BACKOFF_MS = [1000, 2000, 5000, 5000, 5000];
 const PILL_SIZE = { width: 380, height: 84 };        // includes soft drop-shadow padding
 const ALERT_SIZE = { width: 428, height: 128 };      // compact hands-free voice approval HUD
 const EXPANDED_SIZE = { width: 484, height: 648 };   // full 5-tab Command Sheet with clean shadow margin
+const DASHBOARD_SIZE = { width: 460, height: 620 };
+const DASHBOARD_MARGIN = 8;
 
 let mainWindow = null;
 let dashboardWindow = null;
+let latestPillState = null;
 let tray = null;
 let backendProc = null;
 let backendRestartTimer = null;
@@ -158,10 +161,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    if (app.isReady()) showDashboard();
   });
 }
 
@@ -496,8 +496,8 @@ function resetPillPosition() {
 }
 
 function sendToRenderer(channel, payload) {
-  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
-    mainWindow.webContents.send(channel, payload);
+  if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+    dashboardWindow.webContents.send(channel, payload);
   }
 }
 
@@ -517,9 +517,10 @@ function createWindow() {
     skipTaskbar: false,
     hasShadow: false,
     show: false,
-    title: 'Gemini Live',
+    title: 'Gemini Live Pill',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
+      additionalArguments: ['--gemini-pill'],
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false,
@@ -529,6 +530,7 @@ function createWindow() {
 
   // Stay cleanly above maximized Chrome/VS Code/apps on Windows 11
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
+  mainWindow.on('page-title-updated', (event) => event.preventDefault());
 
   // Exclude the floating Pill from screen capture & Computer Use screenshots (WDA_EXCLUDEFROMCAPTURE)
   // unless PILL_ALLOW_CAPTURE=1 is explicitly set for local UI screenshot verification.
@@ -561,7 +563,7 @@ function createWindow() {
       const isAudioOnly =
         permission === 'media' &&
         (!Array.isArray(details.mediaTypes) || details.mediaTypes.every((t) => t === 'audio'));
-      if (wc === mainWindow?.webContents && reqOrigin === allowedOrigin && (isAudioOnly || permission === 'clipboard-sanitized-write')) {
+      if (wc === dashboardWindow?.webContents && reqOrigin === allowedOrigin && (isAudioOnly || permission === 'clipboard-sanitized-write')) {
         return callback(true);
       }
     } catch {}
@@ -577,7 +579,7 @@ function createWindow() {
     }
   );
 
-  // Enforce restrictive CSP and disable external navigation/popups
+  // Disable external navigation and popups.
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, navUrl) => {
     try {
@@ -620,72 +622,81 @@ function createWindow() {
   mainWindow.loadURL(targetUrl);
 }
 
+// The dashboard is a native, independently focusable window and owns the live session.
+// Its renderer stays resident when minimized, keeping audio and the bridge alive.
+function createDashboardWindow() {
+  const child = new BrowserWindow({
+    ...DASHBOARD_SIZE,
+    frame: false, show: false, skipTaskbar: false,
+    movable: false, resizable: false, maximizable: false, fullscreenable: false,
+    backgroundColor: '#182126', title: 'Gemini Live Dashboard',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      additionalArguments: ['--gemini-dashboard'],
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+      backgroundThrottling: false, spellcheck: false,
+    },
+  });
+  dashboardWindow = child;
+  child.on('page-title-updated', (event) => event.preventDefault());
+  if (process.env.PILL_ALLOW_CAPTURE !== '1') {
+    try { child.setContentProtection(true); } catch {}
+  }
+  const origin = new URL(IS_DEV ? DEV_URL : bridgeUrl).origin;
+  child.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  child.webContents.on('will-navigate', (event, url) => {
+    try { if (new URL(url).origin !== origin) event.preventDefault(); }
+    catch { event.preventDefault(); }
+  });
+  child.on('blur', () => sendToRenderer('dashboard:blur'));
+  child.on('minimize', minimizeDashboard);
+  child.on('close', (event) => {
+    if (!quitting) { event.preventDefault(); minimizeDashboard(); }
+  });
+  child.on('closed', () => { dashboardWindow = null; });
+  positionDashboard();
+  child.loadURL(`${IS_DEV ? DEV_URL : bridgeUrl}/#dashboard`);
+  return child;
+}
+
 function positionDashboard() {
   if (!dashboardWindow || dashboardWindow.isDestroyed()) return;
   const anchor = tray?.getBounds();
   const point = anchor && (anchor.width || anchor.height)
     ? { x: anchor.x, y: anchor.y }
-    : screen.getCursorScreenPoint();
+    : screen.getPrimaryDisplay().bounds;
   const work = screen.getDisplayNearestPoint(point).workArea;
-  const bounds = dashboardWindow.getBounds();
-  const width = Math.min(bounds.width, work.width);
-  const height = Math.min(bounds.height, work.height);
-  const x = Math.max(work.x, Math.min(point.x + (anchor?.width || 0) - width, work.x + work.width - width));
-  const y = Math.max(work.y, Math.min(point.y - height, work.y + work.height - height));
+  const width = Math.min(DASHBOARD_SIZE.width, work.width);
+  const height = Math.min(DASHBOARD_SIZE.height, work.height);
+  const x = Math.max(work.x, work.x + work.width - width - DASHBOARD_MARGIN);
+  const y = Math.max(work.y, work.y + work.height - height - DASHBOARD_MARGIN);
   dashboardWindow.setBounds({ x, y, width, height });
 }
 
+function minimizeDashboard() {
+  if (!dashboardWindow || dashboardWindow.isDestroyed()) return;
+  dashboardWindow.hide();
+  sendToRenderer('dashboard:blur');
+}
+
 function toggleDashboard() {
-  if (dashboardWindow && !dashboardWindow.isDestroyed()) {
-    if (dashboardWindow.isVisible()) {
-      dashboardWindow.hide();
-      sendToRenderer('dashboard:action', { type: 'focus', focused: false });
-    } else {
-      positionDashboard();
-      dashboardWindow.show();
-      dashboardWindow.focus();
-      sendToRenderer('dashboard:request-state');
-    }
-    return;
-  }
-  dashboardWindow = new BrowserWindow({
-    width: 460, height: 620, minWidth: 340, minHeight: 400,
-    frame: false, show: false, skipTaskbar: false, resizable: true,
-    backgroundColor: '#182126', title: 'Gemini Live Dashboard',
-    webPreferences: {
-      preload: path.join(__dirname, 'dashboard-preload.cjs'),
-      contextIsolation: true, nodeIntegration: false, sandbox: true,
-    },
-  });
-  if (process.env.PILL_ALLOW_CAPTURE !== '1') {
-    try { dashboardWindow.setContentProtection(true); } catch {}
-  }
-  const origin = new URL(IS_DEV ? DEV_URL : bridgeUrl).origin;
-  dashboardWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  dashboardWindow.webContents.on('will-navigate', (event, url) => {
-    try { if (new URL(url).origin !== origin) event.preventDefault(); }
-    catch { event.preventDefault(); }
-  });
-  dashboardWindow.on('blur', () => sendToRenderer('dashboard:action', { type: 'focus', focused: false }));
-  dashboardWindow.on('close', (event) => {
-    if (!quitting) { event.preventDefault(); dashboardWindow.hide(); }
-    sendToRenderer('dashboard:action', { type: 'focus', focused: false });
-  });
-  dashboardWindow.on('closed', () => { dashboardWindow = null; });
-  dashboardWindow.once('ready-to-show', () => {
-    positionDashboard();
-    dashboardWindow?.show();
-    sendToRenderer('dashboard:request-state');
-  });
-  dashboardWindow.loadURL(`${IS_DEV ? DEV_URL : bridgeUrl}/#dashboard`);
+  if (dashboardWindow?.isVisible() && !dashboardWindow.isMinimized()) minimizeDashboard();
+  else showDashboard();
+}
+
+function showDashboard() {
+  if (!dashboardWindow || dashboardWindow.isDestroyed()) createDashboardWindow();
+  positionDashboard();
+  if (dashboardWindow.isMinimized()) dashboardWindow.restore();
+  dashboardWindow.show();
+  dashboardWindow.focus();
 }
 
 function refreshTrayMenu() {
   if (!tray) return;
   const menu = Menu.buildFromTemplate([
-    { label: 'Open Dashboard', click: () => toggleDashboard() },
-    { label: 'Show / Hide Pill  (Ctrl+Shift+L)', click: () => toggleVisibility() },
-    { label: 'Toggle Expand', click: () => { isExpanded = !isExpanded; applyWindowSize(); sendToRenderer('pill:state', { expanded: isExpanded }); } },
+    { label: 'Open Dashboard  (Ctrl+Shift+L)', click: showDashboard },
+    { label: 'Show / Hide Pill', click: () => toggleVisibility() },
     { label: 'Reset Position', click: () => resetPillPosition() },
     { type: 'separator' },
     {
@@ -731,28 +742,17 @@ function registerGlobalHotkeys() {
   const micOk = globalShortcut.register('CommandOrControl+Shift+Space', () => {
     sendToRenderer('pill:hotkey', 'toggle_mic');
   });
-  const panelOk = globalShortcut.register('CommandOrControl+Shift+L', () => {
-    if (!mainWindow) return;
-    if (!mainWindow.isVisible()) {
-      mainWindow.show();
-      mainWindow.focus();
-      return;
-    }
-    isExpanded = !isExpanded;
-    applyWindowSize();
-    sendToRenderer('pill:state', { expanded: isExpanded });
-    if (isExpanded) mainWindow.focus();
-  });
+  const panelOk = globalShortcut.register('CommandOrControl+Shift+L', toggleDashboard);
   if (!micOk || !panelOk) {
     console.warn('[Pill] Global hotkey registration partial:', { micOk, panelOk });
   }
 }
 
-function isTrustedIpcSender(event) {
+function isTrustedIpcSender(event, owner = dashboardWindow) {
   try {
     const allowedOrigin = new URL(IS_DEV ? DEV_URL : bridgeUrl).origin;
     const senderUrl = event.senderFrame?.url || event.sender?.getURL() || '';
-    return event.sender === mainWindow?.webContents && event.senderFrame === mainWindow.webContents.mainFrame && new URL(senderUrl).origin === allowedOrigin;
+    return event.sender === owner?.webContents && event.senderFrame === owner.webContents.mainFrame && new URL(senderUrl).origin === allowedOrigin;
   } catch {
     return false;
   }
@@ -800,49 +800,55 @@ function listenForApproval(id, prompt, listen) {
 }
 
 function registerIpc() {
-  ipcMain.handle('dashboard:open', (event) => {
-    if (isTrustedIpcSender(event)) toggleDashboard();
-  });
-  const actionSchema = z.discriminatedUnion('type', [
-    z.object({ type: z.literal('send'), text: z.string().trim().min(1).max(10000) }),
-    z.object({ type: z.literal('focus'), focused: z.boolean() }),
-    ...['setup', 'toggle-session', 'close'].map((type) => z.object({ type: z.literal(type) })),
-  ]);
-  const stateSchema = z.object({
+  // Only the dashboard can publish session status. The compact pill can send a
+  // small, validated set of user actions; it never receives credentials or owns audio.
+  const pillStateSchema = z.object({
     connectionState: z.enum(['idle', 'connecting', 'live', 'resuming', 'error']),
-    bridgeConnected: z.boolean(),
+    interactionStatus: z.string().max(200), activeToolVerb: z.string().max(500).nullable(),
     computerUseActive: z.boolean(),
-    messages: z.array(z.object({
-      id: z.string().max(200), kind: z.enum(['user', 'model', 'system']),
-      text: z.string().max(50000), timestamp: z.string().max(100),
-    })).max(120),
-    approval: z.object({ label: z.string().max(500) }).nullable(),
+    preemptState: z.object({ preempted: z.boolean(), trigger: z.enum(['physical_mouse', 'physical_keyboard']).nullable(), requiresExplicitResume: z.boolean() }),
+    bridgeConnected: z.boolean(), hasApiKey: z.boolean(), micMuted: z.boolean(),
+    triggerMode: z.enum(['vad', 'ptt']), pttActive: z.boolean(),
+    dockPosition: z.enum(['top', 'bottom']),
+    ttfaMs: z.number().nullable(), lastToolMs: z.number().nullable(),
+    screenStreamActive: z.boolean(), emergencyStopped: z.boolean(),
+    approval: z.object({ callId: z.string().max(200), toolName: z.string().max(500),
+      args: z.object({ reason: z.string().max(500).optional() }), risk: z.enum(['safe', 'destructive']),
+      createdAt: z.number(), kind: z.enum(['tool', 'budget', 'preempt']).optional(),
+      approveHint: z.string().max(100).optional(), denyHint: z.string().max(100).optional(),
+    }).nullable(),
+    voiceStatus: z.object({ state: z.enum(['speaking_prompt', 'listening', 'hearing', 'checking', 'retry', 'approved', 'denied', 'muted', 'fallback']), message: z.string().max(500).optional() }).nullable(),
   });
-  ipcMain.on('dashboard:state', (event, state) => {
-    const result = stateSchema.safeParse(state);
-    if (isTrustedIpcSender(event) && result.success && dashboardWindow && !dashboardWindow.isDestroyed()) {
-      dashboardWindow.webContents.send('dashboard:state', result.data);
-    }
-  });
-  ipcMain.on('dashboard:request-state', (event) => {
-    if (event.sender === dashboardWindow?.webContents && event.senderFrame === dashboardWindow.webContents.mainFrame) sendToRenderer('dashboard:request-state');
-  });
-  ipcMain.on('dashboard:action', (event, action) => {
-    if (event.sender !== dashboardWindow?.webContents || event.senderFrame !== dashboardWindow.webContents.mainFrame) return;
-    const result = actionSchema.safeParse(action);
+  const meterSchema = z.object({ mic: z.number().min(0).max(1), speaker: z.number().min(0).max(1), speaking: z.boolean() });
+  const actionSchema = z.discriminatedUnion('type', [
+    ...['start-stop', 'mute', 'ptt-down', 'ptt-up', 'vision', 'cancel', 'resume', 'rearm'].map(type => z.object({ type: z.literal(type) })),
+    z.object({ type: z.literal('deny'), callId: z.string().max(200) }),
+  ]);
+  ipcMain.on('pill:publish', (event, payload) => {
+    if (!isTrustedIpcSender(event)) return;
+    const result = pillStateSchema.safeParse(payload);
     if (!result.success) return;
-    action = result.data;
-    if (action.type === 'send' && typeof action.text === 'string' && action.text.trim() && action.text.length <= 10000) {
-      sendToRenderer('dashboard:action', { type: 'send', text: action.text });
-    } else if (action.type === 'focus' && typeof action.focused === 'boolean') {
-      sendToRenderer('dashboard:action', { type: 'focus', focused: action.focused });
-    } else if (['setup', 'toggle-session'].includes(action.type)) {
-      sendToRenderer('dashboard:action', { type: action.type });
-      if (action.type === 'setup') { mainWindow?.show(); mainWindow?.focus(); }
-    } else if (action.type === 'close') {
-      dashboardWindow.hide();
-      sendToRenderer('dashboard:action', { type: 'focus', focused: false });
-    }
+    latestPillState = result.data;
+    mainWindow?.webContents.send('pill:snapshot', result.data);
+  });
+  ipcMain.on('pill:meter', (event, payload) => {
+    if (!isTrustedIpcSender(event)) return;
+    const result = meterSchema.safeParse(payload);
+    if (result.success && mainWindow?.isVisible()) mainWindow.webContents.send('pill:meter', result.data);
+  });
+  ipcMain.on('pill:request', (event) => {
+    if (isTrustedIpcSender(event, mainWindow) && latestPillState) event.sender.send('pill:snapshot', latestPillState);
+  });
+  ipcMain.on('pill:action', (event, payload) => {
+    if (!isTrustedIpcSender(event, mainWindow)) return;
+    const result = actionSchema.safeParse(payload);
+    if (result.success) sendToRenderer('pill:action', result.data);
+  });
+  ipcMain.handle('dashboard:minimize', (event) => {
+    if (isTrustedIpcSender(event)) minimizeDashboard();
+  });
+  ipcMain.handle('dashboard:open', (event) => {
+    if (isTrustedIpcSender(event, mainWindow)) showDashboard();
   });
   ipcMain.handle('pill:voice-approval', (event, id, prompt, listen) => {
     if (!isTrustedIpcSender(event) || typeof id !== 'string' || id.length > 100 ||
@@ -883,7 +889,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('pill:drag-start', (event) => {
-    if (!isTrustedIpcSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    if (!isTrustedIpcSender(event, mainWindow) || !mainWindow || mainWindow.isDestroyed()) return;
     const cursor = screen.getCursorScreenPoint();
     const bounds = mainWindow.getBounds();
     dragState = {
@@ -897,7 +903,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('pill:drag-move', (event) => {
-    if (!isTrustedIpcSender(event) || !dragState || !mainWindow || mainWindow.isDestroyed()) return;
+    if (!isTrustedIpcSender(event, mainWindow) || !dragState || !mainWindow || mainWindow.isDestroyed()) return;
     const cursor = screen.getCursorScreenPoint();
     const nx = Math.round(dragState.startWinX + (cursor.x - dragState.startCursorX));
     const ny = Math.round(dragState.startWinY + (cursor.y - dragState.startCursorY));
@@ -909,13 +915,13 @@ function registerIpc() {
   });
 
   ipcMain.handle('pill:drag-end', (event) => {
-    if (!isTrustedIpcSender(event)) return;
+    if (!isTrustedIpcSender(event, mainWindow)) return;
     dragState = null;
     saveWindowPositionNow();
   });
 
   ipcMain.handle('pill:move-by', (event, dx, dy) => {
-    if (!isTrustedIpcSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    if (!isTrustedIpcSender(event, mainWindow) || !mainWindow || mainWindow.isDestroyed()) return;
     const b = mainWindow.getBounds();
     const nx = Math.round(b.x + Number(dx || 0));
     const ny = Math.round(b.y + Number(dy || 0));
@@ -928,7 +934,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('pill:hide', (event) => {
-    if (!isTrustedIpcSender(event)) return;
+    if (!isTrustedIpcSender(event, mainWindow)) return;
     mainWindow?.hide();
   });
 
@@ -969,6 +975,10 @@ app.whenReady().then(async () => {
   registerIpc();
   createWindow();
   createTray();
+  createDashboardWindow();
+  screen.on('display-metrics-changed', positionDashboard);
+  screen.on('display-removed', positionDashboard);
+  screen.on('display-added', positionDashboard);
   registerGlobalHotkeys();
 });
 

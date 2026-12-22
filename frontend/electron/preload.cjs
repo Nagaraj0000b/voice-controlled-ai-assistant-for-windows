@@ -6,17 +6,32 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('pillBridge', {
   isElectron: true,
+  role: process.argv.includes('--gemini-dashboard') ? 'dashboard' : 'pill',
   openDashboard: () => ipcRenderer.invoke('dashboard:open'),
-  publishDashboardState: (state) => ipcRenderer.send('dashboard:state', state),
-  onDashboardRequest: (callback) => {
-    const listener = () => callback();
-    ipcRenderer.on('dashboard:request-state', listener);
-    return () => ipcRenderer.removeListener('dashboard:request-state', listener);
+  minimizeDashboard: () => ipcRenderer.invoke('dashboard:minimize'),
+  publishPillState: (state) => ipcRenderer.send('pill:publish', state),
+  publishPillMeter: (meter) => ipcRenderer.send('pill:meter', meter),
+  requestPillState: () => ipcRenderer.send('pill:request'),
+  sendPillAction: (action) => ipcRenderer.send('pill:action', action),
+  onPillState: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('pill:snapshot', listener);
+    return () => ipcRenderer.removeListener('pill:snapshot', listener);
   },
-  onDashboardAction: (callback) => {
+  onPillMeter: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('pill:meter', listener);
+    return () => ipcRenderer.removeListener('pill:meter', listener);
+  },
+  onPillAction: (callback) => {
     const listener = (_event, action) => callback(action);
-    ipcRenderer.on('dashboard:action', listener);
-    return () => ipcRenderer.removeListener('dashboard:action', listener);
+    ipcRenderer.on('pill:action', listener);
+    return () => ipcRenderer.removeListener('pill:action', listener);
+  },
+  onDashboardBlur: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('dashboard:blur', listener);
+    return () => ipcRenderer.removeListener('dashboard:blur', listener);
   },
   voiceApproval: (id, prompt, listen) => ipcRenderer.invoke('pill:voice-approval', id, prompt, Boolean(listen)),
   cancelVoiceApproval: (id) => ipcRenderer.invoke('pill:cancel-voice-approval', id),

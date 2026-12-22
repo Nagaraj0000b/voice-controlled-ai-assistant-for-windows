@@ -2,12 +2,31 @@
  * Ambient TypeScript declarations for the Electron `window.pillBridge` API.
  */
 
+import type { PillBarProps } from '../components/PillBar';
+import type { PendingApproval, VoiceApprovalStatus } from './app';
+
+export type PillSnapshot = Omit<PillBarProps, 'isSpeakingRef' | 'micRmsRef' | 'speakerRmsRef' | 'expanded' | 'compactOnly' | 'onStartStop' | 'onToggleMute' | 'onPttDown' | 'onPttUp' | 'onToggleVision' | 'onToggleExpand' | 'onOpenSetup' | 'onOpenDashboard' | 'onCancelComputerUse' | 'onResumePreempt' | 'onRearmEmergencyStop' | 'onHidePill'> & {
+  dockPosition: 'top' | 'bottom';
+  approval: PendingApproval | null;
+  voiceStatus: VoiceApprovalStatus | null;
+};
+
+export type PillMeter = { mic: number; speaker: number; speaking: boolean };
+export type PillAction = { type: 'start-stop' | 'mute' | 'ptt-down' | 'ptt-up' | 'vision' | 'cancel' | 'resume' | 'rearm' } | { type: 'deny'; callId: string };
+
 export interface PillBridgeAPI {
   isElectron: boolean;
+  role: 'dashboard' | 'pill';
   openDashboard: () => Promise<void>;
-  publishDashboardState: (state: DashboardState) => void;
-  onDashboardRequest: (callback: () => void) => () => void;
-  onDashboardAction: (callback: (action: DashboardAction) => void) => () => void;
+  minimizeDashboard: () => Promise<void>;
+  publishPillState: (state: PillSnapshot) => void;
+  publishPillMeter: (meter: PillMeter) => void;
+  requestPillState: () => void;
+  sendPillAction: (action: PillAction) => void;
+  onPillState: (callback: (state: PillSnapshot) => void) => () => void;
+  onPillMeter: (callback: (meter: PillMeter) => void) => () => void;
+  onPillAction: (callback: (action: PillAction) => void) => () => void;
+  onDashboardBlur: (callback: () => void) => () => void;
   voiceApproval: (id: string, prompt: string, listen: boolean) => Promise<{ id: string; decision: 'approve' | 'deny' | 'unavailable' }>;
   cancelVoiceApproval: (id: string) => Promise<void>;
   setExpanded: (expanded: boolean) => Promise<{ expanded: boolean }>;
@@ -30,27 +49,9 @@ export interface PillBridgeAPI {
   onBackendStatus?: (cb: (status: { status: 'running' | 'restarting' | 'crashed'; detail?: string; attempt?: number }) => void) => () => void;
 }
 
-export interface DashboardState {
-  connectionState: string;
-  bridgeConnected: boolean;
-  computerUseActive: boolean;
-  messages: Array<{ id: string; kind: string; text: string; timestamp: string }>;
-  approval: { label: string } | null;
-}
-
-export type DashboardAction =
-  | { type: 'send'; text: string }
-  | { type: 'focus'; focused: boolean }
-  | { type: 'setup' | 'toggle-session' | 'close' };
-
 declare global {
   interface Window {
     pillBridge?: PillBridgeAPI;
-    dashboardBridge?: {
-      send: (action: DashboardAction) => void;
-      requestState: () => void;
-      onState: (callback: (state: DashboardState) => void) => () => void;
-    };
   }
 }
 
