@@ -17,6 +17,7 @@ Implements Astra Master Plan Phases 0-5:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
@@ -201,6 +202,9 @@ class BridgeRuntime:
             arbiter=self.arbiter,
         )
         self.clients: set[WebSocket] = set()
+        self._ws_owners: dict[WebSocket, str] = {}
+        self._direct_cancel_lock = threading.Lock()
+        self._direct_cancel_events: dict[tuple[str, str], threading.Event] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.hotkeys = GlobalHotkeyManager(on_hotkey=self._handle_global_hotkey)
         self.process_recorder = SessionProcessRecorder()
@@ -304,6 +308,7 @@ class BridgeRuntime:
 
     def _handle_global_hotkey(self, action: str) -> None:
         if action == "emergency_stop":
+            self.cancel_direct_requests()
             self.run_manager.emergency_stop_global()
             self.controller.emergency_stop()
         if self.loop and not self.loop.is_closed():
@@ -311,6 +316,147 @@ class BridgeRuntime:
                 self.broadcast({"v": 2, "type": "hotkey", "action": action}),
                 self.loop,
             )
+
+    def register_direct_cancel_event(self, owner_id: str, request_id: str) -> threading.Event:
+        """Create and store a per-request cancellation event for a direct confirmation wait.
+
+        Parameters
+        ----------
+        owner_id:
+            WebSocket session owner identifier.
+        request_id:
+            Unique identifier of the tool execution request awaiting confirmation.
+
+        Returns
+        -------
+        threading.Event
+            Event that will be set if the request, owner session, or emergency stop cancels it.
+        """
+        ev = threading.Event()
+        with self._direct_cancel_lock:
+            self._direct_cancel_events[(owner_id, request_id)] = ev
+        return ev
+
+    def clear_direct_cancel_event(self, owner_id: str, request_id: str) -> None:
+        """Remove a direct request cancellation event once confirmation wait finishes."""
+        with self._direct_cancel_lock:
+            self._direct_cancel_events.pop((owner_id, request_id), None)
+
+    def cancel_direct_requests(self, owner_id: str | None = None, request_id: str | None = None) -> int:
+        """Signal cancellation for matching direct-tool confirmation waits.
+
+        Parameters
+        ----------
+        owner_id:
+            When provided, limits cancellation to this owner; when ``None``, cancels all
+            in-flight direct confirmations (e.g. global emergency stop).
+        request_id:
+            Optional specific request ID to cancel when ``owner_id`` is also provided.
+
+        Returns
+        -------
+        int
+            Number of pending direct confirmation events signalled.
+        """
+        count = 0
+        with self._direct_cancel_lock:
+            for (o_id, r_id), ev in list(self._direct_cancel_events.items()):
+                if owner_id is not None and o_id != owner_id:
+                    continue
+                if request_id is not None and r_id != request_id:
+                    continue
+                if not ev.is_set():
+                    ev.set()
+                    count += 1
+        return count
+
+    def build_active_ws_confirm_callback(
+        self, request_id: str
+    ) -> Callable[[str, str, dict[str, Any]], bool] | None:
+        """Build a voice-confirmation callback bound to an active connected Pill WebSocket.
+
+        Used by REST-triggered routine/playbook executions so confirmation-gated steps
+        prompt the user hands-free through the Pill instead of silently auto-denying.
+        Fails closed (returns ``None``) if no Pill WebSocket client is currently attached.
+
+        Parameters
+        ----------
+        request_id:
+            Correlation ID emitted on ``computer_use_confirm`` and ``computer_use_confirm_done``.
+
+        Returns
+        -------
+        Callable[[str, str, dict[str, Any]], bool] | None
+            Synchronous confirmation callback or ``None`` when no UI channel is available.
+        """
+        if not self.loop or self.loop.is_closed():
+            return None
+        ws: WebSocket | None = None
+        owner_id: str | None = None
+        for candidate in list(self.clients):
+            cand_owner = self._ws_owners.get(candidate)
+            if cand_owner:
+                ws = candidate
+                owner_id = cand_owner
+                break
+        if ws is None or owner_id is None:
+            return None
+
+        target_ws = ws
+        target_owner = owner_id
+
+        def _ws_on_confirm(explanation: str, action: str, args: dict[str, Any]) -> bool:
+            if not self.loop or self.loop.is_closed() or target_ws not in self.clients:
+                return False
+            act_digest = compute_digest({"action": action, "args": args})
+            conf = self.run_manager.create_confirmation(
+                owner_id=target_owner,
+                run_id=request_id,
+                revision=1,
+                action_digest=act_digest,
+                ttl_seconds=45.0,
+            )
+            cancel_ev = self.register_direct_cancel_event(target_owner, request_id)
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    target_ws.send_json(
+                        {
+                            "v": 2,
+                            "type": "computer_use_confirm",
+                            "request_id": request_id,
+                            "run_id": request_id,
+                            "revision": 1,
+                            "confirm_id": conf.confirm_id,
+                            "action_id": act_digest[:12],
+                            "action": action,
+                            "target": action[:100],
+                            "effect_preview": explanation,
+                            "explanation": explanation,
+                            "expires_in_ms": 45000,
+                            "args": args,
+                        }
+                    ),
+                    self.loop,
+                )
+                approved, _ = self.run_manager.wait_for_confirmation(conf, cancel_ev)
+                if target_ws in self.clients and not self.loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(
+                        target_ws.send_json(
+                            {
+                                "v": 2,
+                                "type": "computer_use_confirm_done",
+                                "request_id": request_id,
+                                "confirm_id": conf.confirm_id,
+                                "approved": approved,
+                            }
+                        ),
+                        self.loop,
+                    )
+                return approved
+            finally:
+                self.clear_direct_cancel_event(target_owner, request_id)
+
+        return _ws_on_confirm
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         stale: list[WebSocket] = []
@@ -321,6 +467,7 @@ class BridgeRuntime:
                 stale.append(ws)
         for ws in stale:
             self.clients.discard(ws)
+            self._ws_owners.pop(ws, None)
 
     def push_steer(self, run_id: str, instruction: str) -> None:
         with self._steer_lock:
@@ -529,7 +676,7 @@ class BridgeRuntime:
             stamped = self.events.append(lease.run_id, ev_payload, state="awaiting_approval", pending_approval=ev_payload)
             _send_ws(stamped)
             approved, _reason = self.run_manager.wait_for_confirmation(conf, lease.cancel_event)
-            done_ev = self.events.append(lease.run_id, {"type": "computer_use_confirm_done", "confirm_id": conf.confirm_id, "approved": approved}, clear_approval=True)
+            done_ev = self.events.append(lease.run_id, {"type": "computer_use_confirm_done", "request_id": req.request_id, "confirm_id": conf.confirm_id, "approved": approved}, clear_approval=True)
             _send_ws(done_ev)
             return approved
 
@@ -996,39 +1143,44 @@ class BridgeRuntime:
                 action_digest=act_digest,
                 ttl_seconds=45.0,
             )
-            asyncio.run_coroutine_threadsafe(
-                websocket.send_json(
-                    {
-                        "v": 2,
-                        "type": "computer_use_confirm",
-                        "request_id": req.request_id,
-                        "run_id": run_ref,
-                        "revision": rev_ref,
-                        "confirm_id": conf.confirm_id,
-                        "action_id": act_digest[:12],
-                        "action": action,
-                        "target": action[:100],
-                        "effect_preview": explanation,
-                        "explanation": explanation,
-                        "expires_in_ms": 45000,
-                        "args": args,
-                    }
-                ),
-                self.loop,
-            )
-            approved, _ = self.run_manager.wait_for_confirmation(conf, None)
-            asyncio.run_coroutine_threadsafe(
-                websocket.send_json(
-                    {
-                        "v": 2,
-                        "type": "computer_use_confirm_done",
-                        "confirm_id": conf.confirm_id,
-                        "approved": approved,
-                    }
-                ),
-                self.loop,
-            )
-            return approved
+            cancel_ev = self.register_direct_cancel_event(owner_id, req.request_id)
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    websocket.send_json(
+                        {
+                            "v": 2,
+                            "type": "computer_use_confirm",
+                            "request_id": req.request_id,
+                            "run_id": run_ref,
+                            "revision": rev_ref,
+                            "confirm_id": conf.confirm_id,
+                            "action_id": act_digest[:12],
+                            "action": action,
+                            "target": action[:100],
+                            "effect_preview": explanation,
+                            "explanation": explanation,
+                            "expires_in_ms": 45000,
+                            "args": args,
+                        }
+                    ),
+                    self.loop,
+                )
+                approved, _ = self.run_manager.wait_for_confirmation(conf, cancel_ev)
+                asyncio.run_coroutine_threadsafe(
+                    websocket.send_json(
+                        {
+                            "v": 2,
+                            "type": "computer_use_confirm_done",
+                            "request_id": req.request_id,
+                            "confirm_id": conf.confirm_id,
+                            "approved": approved,
+                        }
+                    ),
+                    self.loop,
+                )
+                return approved
+            finally:
+                self.clear_direct_cancel_event(owner_id, req.request_id)
 
         decision = authorize_effect(
             tool_name=name,
@@ -1215,7 +1367,7 @@ class BridgeRuntime:
                                 }
                             )
                             approved, _ = self.run_manager.wait_for_confirmation(conf, lease.cancel_event)
-                            _bt_send_ws({"v": 2, "type": "computer_use_confirm_done", "confirm_id": conf.confirm_id, "approved": approved})
+                            _bt_send_ws({"v": 2, "type": "computer_use_confirm_done", "request_id": req.request_id, "confirm_id": conf.confirm_id, "approved": approved})
                             return approved
 
                         cu_res = self.computer_use.run(
@@ -1267,7 +1419,7 @@ class BridgeRuntime:
                             }), self.loop)
                             approved, _ = self.run_manager.wait_for_confirmation(conf, lease.cancel_event)
                             asyncio.run_coroutine_threadsafe(websocket.send_json({
-                                "v": 2, "type": "computer_use_confirm_done", "confirm_id": conf.confirm_id, "approved": approved,
+                                "v": 2, "type": "computer_use_confirm_done", "request_id": req.request_id, "confirm_id": conf.confirm_id, "approved": approved,
                             }), self.loop)
                             return approved
 
@@ -1406,6 +1558,7 @@ class BridgeRuntime:
                                 {
                                     "v": 2,
                                     "type": "computer_use_confirm_done",
+                                    "request_id": req.request_id,
                                     "confirm_id": conf.confirm_id,
                                     "approved": approved,
                                 }
@@ -1948,6 +2101,7 @@ async def classify_voice_approval_api(
         raise HTTPException(status_code=400, detail=scrub_sensitive_text(str(exc), max_len=200)) from exc
     except Exception as exc:
         diag = extract_provider_diagnostic(exc, stage="predict", extra_secrets=(resolved_key,))
+        runtime.record_tool_error("voice_approval", diag.safe_message)
         raise HTTPException(status_code=502, detail=diag.safe_message) from exc
 
 
@@ -2032,7 +2186,8 @@ async def run_playbook_api(playbook_id: str, request: Request) -> dict[str, Any]
     api_key = request.headers.get("x-gemini-api-key")
     cred_id = request.headers.get("x-credential-id")
     resolved_key = runtime.vault.resolve(cred_id) if cred_id else (api_key or (runtime.vault.resolve(runtime.vault._default_id) if runtime.vault._default_id else None))
-    result = await asyncio.to_thread(runtime.routine_runner.run, temp_r, api_key=resolved_key)
+    pb_confirm = runtime.build_active_ws_confirm_callback(f"playbook_{pb.id}_{uuid.uuid4().hex[:8]}")
+    result = await asyncio.to_thread(runtime.routine_runner.run, temp_r, api_key=resolved_key, on_confirm=pb_confirm)
     runtime.memory.record_playbook_outcome(pb.id, succeeded=bool(result.get("ok")))
     return result
 
@@ -2089,7 +2244,8 @@ async def run_routine_api(routine_id: str, request: Request) -> dict[str, Any]:
     api_key = request.headers.get("x-gemini-api-key")
     cred_id = request.headers.get("x-credential-id")
     resolved_key = runtime.vault.resolve(cred_id) if cred_id else (api_key or (runtime.vault.resolve(runtime.vault._default_id) if runtime.vault._default_id else None))
-    result = await asyncio.to_thread(runtime.routine_runner.run, found, api_key=resolved_key)
+    rt_confirm = runtime.build_active_ws_confirm_callback(f"routine_{found.id}_{uuid.uuid4().hex[:8]}")
+    result = await asyncio.to_thread(runtime.routine_runner.run, found, api_key=resolved_key, on_confirm=rt_confirm)
     return result
 
 
@@ -2266,6 +2422,7 @@ async def forget_credential(request: Request) -> dict[str, Any]:
 @app.post("/api/emergency-stop")
 async def http_emergency_stop(request: Request) -> dict[str, Any]:
     _require_http_auth(request)
+    runtime.cancel_direct_requests()
     fence = runtime.run_manager.emergency_stop_global()
     status = await asyncio.to_thread(runtime.controller.emergency_stop)
     await runtime.broadcast({"v": 2, "type": "hotkey", "action": "emergency_stop"})
@@ -2332,6 +2489,7 @@ async def control_websocket(websocket: WebSocket) -> None:
     await websocket.accept()
     owner_id = f"ws_{uuid.uuid4().hex[:12]}"
     runtime.clients.add(websocket)
+    runtime._ws_owners[websocket] = owner_id
     stream_task: asyncio.Task[None] | None = None
     tool_tasks: set[asyncio.Task[None]] = set()
     # Serialize mutating direct tools per WS owner so multi-tool Gemini turns execute cleanly
@@ -2521,6 +2679,7 @@ async def control_websocket(websocket: WebSocket) -> None:
                 await websocket.send_json({"v": 2, "type": "surface_control_ack", "action": "return_control", **res_rc})
 
             elif msg_type == "cancel_computer_use":
+                runtime.cancel_direct_requests(owner_id=owner_id, request_id=message.get("request_id"))
                 ok_c, reason_c = runtime.run_manager.cancel_run(
                     owner_id,
                     run_id=message.get("run_id"),
@@ -2644,6 +2803,7 @@ async def control_websocket(websocket: WebSocket) -> None:
 
             elif msg_type == "emergency_stop":
                 await _stop_stream()
+                runtime.cancel_direct_requests()
                 fence = runtime.run_manager.emergency_stop_global()
                 status = await asyncio.to_thread(runtime.controller.emergency_stop)
                 await websocket.send_json({"v": 2, "type": "emergency_stop_ack", **status, "fence": fence})
@@ -2661,10 +2821,12 @@ async def control_websocket(websocket: WebSocket) -> None:
     finally:
         await _stop_stream()
         # Phase 1: Disconnect cancels ONLY THIS owner's work — never touches another client's run!
+        runtime.cancel_direct_requests(owner_id=owner_id)
         runtime.run_manager.cancel_owner_disconnect(owner_id)
         for task in list(tool_tasks):
             task.cancel()
         runtime.clients.discard(websocket)
+        runtime._ws_owners.pop(websocket, None)
         if not runtime.clients:
             runtime.arbiter.release_ptt_if_held()
             runtime.run_manager.input_guard.release_all_owned()

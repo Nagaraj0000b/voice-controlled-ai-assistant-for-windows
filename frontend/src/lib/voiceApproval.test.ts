@@ -3,6 +3,7 @@ import {
   VoiceApprovalController,
   classifyTypedApprovalText,
   encodePcm16ChunksToWavBase64,
+  formatSpokenApprovalPrompt,
 } from './voiceApproval';
 
 function makePcmChunkBase64(samples = 512, value = 1000): string {
@@ -76,5 +77,128 @@ describe('voiceApproval', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(classify).toHaveBeenCalledTimes(2);
     expect(onDecision).toHaveBeenCalledWith('approve', 'yes go ahead');
+  });
+
+  it('uses adaptive noise-floor VAD for quiet speech and steady fan noise', async () => {
+    const classify = vi.fn().mockResolvedValue({
+      decision: 'approve',
+      transcript: 'yes',
+      confidence: 0.9,
+      reason: 'explicit_approve',
+    });
+    const onDecision = vi.fn();
+
+    const ctrlQuiet = new VoiceApprovalController({
+      actionSummary: 'close_window: Notepad',
+      classify,
+      onDecision,
+      startupSuppressMs: 0,
+      endSilenceMs: 60,
+    });
+
+    const quietRoom = makePcmChunkBase64(512, 20);
+    const softSpeech = makePcmChunkBase64(512, 400);
+    for (let i = 0; i < 6; i++) ctrlQuiet.pushMicChunk(quietRoom, 0.002);
+    // Quiet 128 ms speech (rms = 0.012) must open VAD and NOT be dropped by minSpeechMs!
+    for (let i = 0; i < 4; i++) ctrlQuiet.pushMicChunk(softSpeech, 0.012);
+    for (let i = 0; i < 3; i++) ctrlQuiet.pushMicChunk(quietRoom, 0.002);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(classify).toHaveBeenCalledTimes(1);
+    expect(onDecision).toHaveBeenCalledWith('approve', 'yes');
+  });
+
+  it('suppresses TTS speaker echo during prompt playback while allowing sustained barge-in', async () => {
+    const classify = vi.fn().mockResolvedValue({
+      decision: 'deny',
+      transcript: 'no',
+      confidence: 0.92,
+      reason: 'explicit_deny',
+    });
+    const onBargeIn = vi.fn();
+    const onDecision = vi.fn();
+
+    const ctrl = new VoiceApprovalController({
+      actionSummary: 'run_command',
+      classify,
+      onBargeIn,
+      onDecision,
+      startupSuppressMs: 0,
+      endSilenceMs: 60,
+      minSpeechMs: 60,
+    });
+
+    const echo = makePcmChunkBase64(512, 900);
+    const loud = makePcmChunkBase64(512, 3000);
+    const quiet = makePcmChunkBase64(512, 10);
+
+    ctrl.setPromptSpeaking(true);
+    for (let i = 0; i < 6; i++) ctrl.pushMicChunk(echo, 0.03);
+    expect(onBargeIn).not.toHaveBeenCalled();
+
+    // 3 consecutive loud frames (>= 0.065) break through TTS echo guard cleanly
+    for (let i = 0; i < 4; i++) ctrl.pushMicChunk(loud, 0.085);
+    expect(onBargeIn).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 3; i++) ctrl.pushMicChunk(quiet, 0.002);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(classify).toHaveBeenCalledTimes(1);
+    expect(onDecision).toHaveBeenCalledWith('deny', 'no');
+  });
+
+  it('retries transient classifier errors and respects setPaused', async () => {
+    const classify = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network blip 1'))
+      .mockRejectedValueOnce(new Error('network blip 2'))
+      .mockRejectedValueOnce(new Error('network down'));
+    const onClassifierError = vi.fn();
+    const onStatus = vi.fn();
+
+    const ctrl = new VoiceApprovalController({
+      actionSummary: 'close_window',
+      classify,
+      onDecision: vi.fn(),
+      onStatus,
+      onClassifierError,
+      startupSuppressMs: 0,
+      endSilenceMs: 60,
+      minSpeechMs: 60,
+      maxTransientErrors: 2,
+    });
+
+    const loud = makePcmChunkBase64(512, 2500);
+    const quiet = makePcmChunkBase64(512, 10);
+    const speakOnce = async () => {
+      for (let i = 0; i < 4; i++) ctrl.pushMicChunk(loud, 0.08);
+      for (let i = 0; i < 3; i++) ctrl.pushMicChunk(quiet, 0.002);
+      await new Promise((r) => setTimeout(r, 20));
+    };
+
+    // Paused audio must be ignored completely (no classifier race with fallback)
+    ctrl.setPaused(true);
+    await speakOnce();
+    expect(classify).not.toHaveBeenCalled();
+
+    ctrl.setPaused(false);
+    await speakOnce();
+    expect(onClassifierError).not.toHaveBeenCalled();
+    await speakOnce();
+    expect(onClassifierError).not.toHaveBeenCalled();
+    await speakOnce();
+    expect(onClassifierError).toHaveBeenCalledTimes(1);
+  });
+
+  it('formats crisp spoken prompts for tools, budget, and preemption', () => {
+    expect(formatSpokenApprovalPrompt('close_window', { title_or_process: 'Notepad' })).toBe(
+      'Approve closing Notepad?'
+    );
+    expect(formatSpokenApprovalPrompt('run_command', { command: 'Get-Process' })).toBe(
+      'Approve running PowerShell command?'
+    );
+    expect(formatSpokenApprovalPrompt('budget_confirm', { pct: 50 }, 'budget')).toContain(
+      '50 percent'
+    );
+    expect(formatSpokenApprovalPrompt('preempt_resume', {}, 'preempt')).toContain(
+      'Say resume or cancel.'
+    );
   });
 });

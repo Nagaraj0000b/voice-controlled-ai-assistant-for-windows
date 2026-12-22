@@ -120,6 +120,7 @@ export interface ComputerUseConfirmEvent {
   action_id?: string;
   action: string;
   explanation: string;
+  expires_in_ms?: number;
   args: Record<string, unknown>;
 }
 
@@ -232,7 +233,7 @@ export interface BridgeListeners {
   onComputerUseAccepted?: (ev: ComputerUseAcceptedEvent) => void;
   onComputerUseProgress?: (progress: ComputerUseProgressEvent) => void;
   onComputerUseConfirm?: (confirm: ComputerUseConfirmEvent) => void;
-  onComputerUseConfirmDone?: (confirmId: string) => void;
+  onComputerUseConfirmDone?: (confirmId: string, requestId?: string, approved?: boolean) => void;
   onHeartbeat?: (runId: string, revision: number, seq: number, elapsedMs: number) => void;
   onSurfaceBound?: (ev: SurfaceBoundEvent) => void;
   onCursorUpdate?: (ev: CursorUpdateWireEvent) => void;
@@ -252,8 +253,15 @@ export class WindowsBridgeClient {
   private listeners: BridgeListeners;
   private pending = new Map<
     string,
-    { resolve: (res: ToolResultPayload) => void; reject: (err: Error) => void; timer: number }
+    {
+      resolve: (res: ToolResultPayload) => void;
+      reject: (err: Error) => void;
+      timer: number;
+      timeoutMs: number;
+      toolName: string;
+    }
   >();
+  private confirmToRequestId = new Map<string, string>();
   private reconnectTimer: number | null = null;
   private closedManually = false;
 
@@ -383,19 +391,47 @@ export class WindowsBridgeClient {
             mode: msg.mode ? String(msg.mode) : undefined,
           });
         } else if (type === 'computer_use_confirm') {
+          const confirmId = String(msg.confirm_id ?? '');
+          const reqId = String(msg.request_id ?? '');
+          const expiresInMs = typeof msg.expires_in_ms === 'number' ? msg.expires_in_ms : 45000;
+          if (confirmId && reqId) {
+            this.confirmToRequestId.set(confirmId, reqId);
+          }
+          const inflight = reqId ? this.pending.get(reqId) : undefined;
+          if (inflight) {
+            window.clearTimeout(inflight.timer);
+            inflight.timer = this.scheduleToolTimeout(
+              reqId,
+              inflight.toolName,
+              Math.max(expiresInMs + 25000, inflight.timeoutMs)
+            );
+          }
           this.listeners.onComputerUseConfirm?.({
-            request_id: String(msg.request_id ?? ''),
+            request_id: reqId,
             run_id: msg.run_id ? String(msg.run_id) : undefined,
             seq: typeof msg.seq === 'number' ? msg.seq : undefined,
             revision: typeof msg.revision === 'number' ? msg.revision : undefined,
-            confirm_id: String(msg.confirm_id ?? ''),
+            confirm_id: confirmId,
             action_id: msg.action_id ? String(msg.action_id) : undefined,
             action: String(msg.action ?? 'action'),
             explanation: String(msg.effect_preview ?? msg.explanation ?? 'Confirm sensitive action'),
+            expires_in_ms: expiresInMs,
             args: (msg.args as Record<string, unknown>) ?? {},
           });
         } else if (type === 'computer_use_confirm_done') {
-          this.listeners.onComputerUseConfirmDone?.(String(msg.confirm_id ?? ''));
+          const confirmId = String(msg.confirm_id ?? '');
+          const reqId = String(msg.request_id ?? '') || this.confirmToRequestId.get(confirmId) || '';
+          this.confirmToRequestId.delete(confirmId);
+          const inflight = reqId ? this.pending.get(reqId) : undefined;
+          if (inflight) {
+            window.clearTimeout(inflight.timer);
+            inflight.timer = this.scheduleToolTimeout(reqId, inflight.toolName, inflight.timeoutMs);
+          }
+          this.listeners.onComputerUseConfirmDone?.(
+            confirmId,
+            reqId || undefined,
+            typeof msg.approved === 'boolean' ? msg.approved : undefined
+          );
         } else if (type === 'surface_bound') {
           this.listeners.onSurfaceBound?.({
             run_id: String(msg.run_id ?? ''),
@@ -478,6 +514,7 @@ export class WindowsBridgeClient {
 
     ws.onclose = () => {
       this.listeners.onConnectionChange?.(false);
+      this.confirmToRequestId.clear();
       for (const [id, entry] of this.pending.entries()) {
         window.clearTimeout(entry.timer);
         entry.reject(new Error('Windows bridge disconnected.'));
@@ -536,17 +573,9 @@ export class WindowsBridgeClient {
 
     const requestId = opts?.requestId || `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     return new Promise<ToolResultPayload>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        this.pending.delete(requestId);
-        // Phase 1: NEVER abandon an active CU worker on client timeout — send targeted stop + query state!
-        if (toolName === 'computer_use' || toolName === 'browser_task' || toolName === 'draw_in_canvas') {
-          this.cancelComputerUse({ requestId, reason: 'client_timeout' });
-          this.getRun(requestId, 0);
-        }
-        reject(new Error(`${toolName} timed out (${timeoutMs}ms) — targeted stop sent; stop unconfirmed until acknowledged.`));
-      }, timeoutMs);
+      const timer = this.scheduleToolTimeout(requestId, toolName, timeoutMs);
 
-      this.pending.set(requestId, { resolve, reject, timer });
+      this.pending.set(requestId, { resolve, reject, timer, timeoutMs, toolName });
       const payload: Record<string, unknown> = {
         v: 2,
         type: 'execute_tool',
@@ -564,6 +593,33 @@ export class WindowsBridgeClient {
       }
       this.ws?.send(JSON.stringify(payload));
     });
+  }
+
+  /**
+   * Schedule or reschedule a client-side tool execution timeout, ensuring
+   * interactive automation runs emit a targeted stop when a deadline expires.
+   *
+   * @param requestId - Unique in-flight tool request identifier.
+   * @param toolName - Name of the tool executing on the bridge.
+   * @param timeoutMs - Timeout duration in milliseconds.
+   * @returns Browser timer handle for cancellation or rescheduling.
+   */
+  private scheduleToolTimeout(requestId: string, toolName: string, timeoutMs: number): number {
+    return window.setTimeout(() => {
+      const inflight = this.pending.get(requestId);
+      if (!inflight) return;
+      this.pending.delete(requestId);
+      // Phase 1: NEVER abandon an active CU worker on client timeout — send targeted stop + query state!
+      if (toolName === 'computer_use' || toolName === 'browser_task' || toolName === 'draw_in_canvas') {
+        this.cancelComputerUse({ requestId, reason: 'client_timeout' });
+        this.getRun(requestId, 0);
+      } else {
+        this.cancelComputerUse({ requestId, reason: 'client_timeout' });
+      }
+      inflight.reject(
+        new Error(`${toolName} timed out (${timeoutMs}ms) — targeted stop sent; stop unconfirmed until acknowledged.`)
+      );
+    }, timeoutMs);
   }
 
   cancelComputerUse(opts?: { requestId?: string; runId?: string; revision?: number; reason?: string }): void {

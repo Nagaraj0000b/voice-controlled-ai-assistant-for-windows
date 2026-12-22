@@ -37,36 +37,47 @@ export interface VoiceApprovalControllerOptions {
   classify: (audioWavBase64: string, actionSummary: string) => Promise<VoiceApprovalClassifyResult>;
   /** Fired on every state transition for live ApprovalStrip feedback. */
   onStatus?: (event: VoiceApprovalStatusEvent) => void;
+  /** Fired continuously with incoming mic RMS (`0..1`) for live level metering. */
+  onLevel?: (rms: number) => void;
   /** Fired when user voice is detected so pending TTS cue can barge-in immediately. */
   onBargeIn?: () => void;
   /** Fired once when a clear `approve` or `deny` decision is reached. */
   onDecision: (decision: 'approve' | 'deny', transcript: string) => void;
-  /** Fired if backend classification fails so caller can optionally invoke offline fallback. */
+  /** Fired after repeated classifier failures so caller can invoke offline fallback. */
   onClassifierError?: (err: unknown) => void;
   /** Action description passed as classifier context. */
   actionSummary: string;
+  /** Spoken approval keyword hint shown to user (default `"Approve"`). */
+  approveHint?: string;
+  /** Spoken deny keyword hint shown to user (default `"Deny"`). */
+  denyHint?: string;
   /** Sample rate of incoming 16-bit LE mono PCM chunks (default 16000 Hz). */
   sampleRate?: number;
-  /** VAD RMS threshold to open speech capture (default 0.022). */
+  /**
+   * Optional fixed VAD RMS threshold. When omitted, adaptive noise-floor VAD
+   * tracks room ambience and opens cleanly on quiet laptop/headset mics.
+   */
   speechThresholdRms?: number;
-  /** Pre-roll audio retained before VAD trigger in milliseconds (default 320 ms). */
+  /** Pre-roll audio retained before VAD trigger in milliseconds (default 360 ms). */
   preRollMs?: number;
-  /** Trailing silence required to end an utterance in milliseconds (default 420 ms). */
+  /** Trailing silence required to end an utterance in milliseconds (default 360 ms). */
   endSilenceMs?: number;
-  /** Minimum utterance length required to dispatch to classifier (default 220 ms). */
+  /** Minimum utterance length required to dispatch to classifier (default 100 ms). */
   minSpeechMs?: number;
-  /** Maximum utterance length before forcing dispatch (default 3800 ms). */
+  /** Maximum utterance length before forcing dispatch (default 4200 ms). */
   maxSpeechMs?: number;
   /** Optional startup echo suppression window in milliseconds (default 150 ms). */
   startupSuppressMs?: number;
+  /** Maximum consecutive transient classifier errors retried before escalating (default 2). */
+  maxTransientErrors?: number;
 }
 
 const TYPED_NEGATION_RE =
-  /\b(?:don['’]?t|do\s+not|not|never|wait|hold\s+on|maybe|later|no|nope|nah|deny|cancel|stop|reject|abort|refuse|decline)\b/i;
+  /\b(?:don['’]?t|do\s+not|not|never|wait|hold\s+on|maybe|later|no|nope|nah|deny|cancel|stop|pause|reject|abort|refuse|decline)\b/i;
 const TYPED_DENY_RE =
-  /\b(?:no|nope|nah|deny|denied|cancel|stop|don['’]?t|do\s+not|reject|abort|refuse|decline|never\s+mind)\b/i;
+  /\b(?:no|nope|nah|deny|denied|cancel|stop|pause|block|skip|don['’]?t|do\s+not|reject|abort|refuse|decline|never\s+mind)\b/i;
 const TYPED_APPROVE_RE =
-  /^(?:yes|yeah|yep|yup|approve|approved|allow|allowed|go\s+ahead|proceed|confirm|confirmed|do\s+it|run\s+it|sure|ok|okay|ok(?:ay)?,?\s+go\s+ahead|yes,?\s+go\s+ahead|yes,?\s+approve(?:\s+this\s+action)?|approve\s+this\s+action|go\s+for\s+it)[.!?]*$/i;
+  /^(?:yes|yeah|yep|yup|approve|approved|allow|allowed|go\s+ahead|proceed|confirm|confirmed|continue|resume|grant|accept|do\s+it|run\s+it|sure|ok|okay|ok(?:ay)?,?\s+go\s+ahead|yes,?\s+go\s+ahead|yes,?\s+approve(?:\s+this\s+action)?|approve\s+this\s+action|go\s+for\s+it)[.!?]*$/i;
 
 /**
  * Decode a Base64 string into a raw `Uint8Array`.
@@ -159,20 +170,68 @@ export function classifyTypedApprovalText(text: string): 'approve' | 'deny' | nu
 }
 
 /**
- * Stateful, local-VAD voice approval listener that continuously captures utterances
- * and retries cleanly on `'unclear'` until resolved or cancelled.
+ * Format a technical pending approval payload into a short, natural spoken prompt
+ * optimized for low-latency TTS cues without reading raw JSON or long paths.
+ *
+ * @param toolName - Tool or confirmation identifier awaiting user verdict.
+ * @param args - Sanitized arguments attached to the confirmation.
+ * @param kind - Optional semantic category (`'tool'`, `'budget'`, `'preempt'`).
+ * @returns Crisp spoken confirmation question.
+ */
+export function formatSpokenApprovalPrompt(
+  toolName: string,
+  args: Record<string, unknown>,
+  kind?: 'tool' | 'budget' | 'preempt'
+): string {
+  if (kind === 'budget' || toolName === 'budget_confirm') {
+    const pct = typeof args.pct === 'number' && Number.isFinite(args.pct) ? Math.round(args.pct) : null;
+    return pct !== null
+      ? `Session budget reached ${pct} percent. Say continue or pause.`
+      : 'Session budget checkpoint. Say continue or pause.';
+  }
+  if (kind === 'preempt' || toolName === 'preempt_resume') {
+    return 'Paused because you typed. Say resume or cancel.';
+  }
+  if (toolName === 'close_window') {
+    const target = String(args.title_or_process ?? args.reason ?? 'this window').trim().slice(0, 60);
+    return `Approve closing ${target}?`;
+  }
+  if (toolName === 'run_command') {
+    return 'Approve running PowerShell command?';
+  }
+  if (toolName === 'system_power') {
+    const act = String(args.action ?? 'power action').replace(/_/g, ' ').trim();
+    return `Approve ${act}?`;
+  }
+  if (toolName === 'launch_app') {
+    const target = String(args.target ?? 'this app').trim().slice(0, 50);
+    return `Approve launching ${target}?`;
+  }
+  const rawSummary =
+    (typeof args.reason === 'string' && args.reason.trim()) ||
+    toolName.replace(/^computer_use:/, '').replace(/[_:]/g, ' ').trim() ||
+    'this action';
+  const summary = rawSummary.slice(0, 90);
+  return `Approve ${summary}? Say approve or deny.`;
+}
+
+/**
+ * Stateful, adaptive-VAD voice approval listener with TTS echo guard, continuous
+ * retry loop on `'unclear'`, and transient classifier error resilience.
  */
 export class VoiceApprovalController {
   private readonly opts: Required<
     Pick<
       VoiceApprovalControllerOptions,
       | 'sampleRate'
-      | 'speechThresholdRms'
       | 'preRollMs'
       | 'endSilenceMs'
       | 'minSpeechMs'
       | 'maxSpeechMs'
       | 'startupSuppressMs'
+      | 'approveHint'
+      | 'denyHint'
+      | 'maxTransientErrors'
     >
   > &
     VoiceApprovalControllerOptions;
@@ -186,29 +245,88 @@ export class VoiceApprovalController {
   private silenceMs = 0;
   private busyClassifying = false;
   private disposed = false;
+  private paused = false;
   private startedAtMs = Date.now();
   private bargedIn = false;
+  private noiseFloor = 0.005;
+  private promptSpeaking = false;
+  private promptTailUntilMs = 0;
+  private bargeInChunks = 0;
+  private consecutiveErrors = 0;
 
   /**
    * Create a new `VoiceApprovalController`.
    *
-   * @param options - Classifier hook, thresholds, and callbacks.
+   * @param options - Classifier hook, thresholds, hints, and callbacks.
    */
   constructor(options: VoiceApprovalControllerOptions) {
     this.opts = {
       sampleRate: 16000,
-      speechThresholdRms: 0.022,
-      preRollMs: 320,
-      endSilenceMs: 420,
-      minSpeechMs: 220,
-      maxSpeechMs: 3800,
+      preRollMs: 360,
+      endSilenceMs: 360,
+      minSpeechMs: 100,
+      maxSpeechMs: 4200,
       startupSuppressMs: 150,
+      approveHint: 'Approve',
+      denyHint: 'Deny',
+      maxTransientErrors: 2,
       ...options,
     };
-    this.opts.onStatus?.({
-      state: 'listening',
-      message: 'Listening · Say "Approve" or "Deny"',
-    });
+    this.emitListening();
+  }
+
+  /**
+   * Notify the controller whether local TTS is actively speaking the approval prompt
+   * so speaker bleed never self-triggers VAD or interrupts the spoken question.
+   * Deliberate loud user speech still triggers barge-in cleanly.
+   *
+   * @param speaking - `true` when TTS playback begins; `false` when it ends or errors.
+   */
+  setPromptSpeaking(speaking: boolean): void {
+    if (this.disposed) return;
+    if (speaking) {
+      this.promptSpeaking = true;
+      this.bargeInChunks = 0;
+      this.inSpeech = false;
+      this.utterance = [];
+      this.utteranceBytes = 0;
+      this.speechMs = 0;
+      this.silenceMs = 0;
+      this.opts.onStatus?.({
+        state: 'speaking_prompt',
+        message: 'Speaking prompt…',
+      });
+      return;
+    }
+    this.promptSpeaking = false;
+    this.bargeInChunks = 0;
+    this.promptTailUntilMs = Date.now() + 240;
+    if (!this.busyClassifying && !this.paused) {
+      this.emitListening();
+    }
+  }
+
+  /**
+   * Temporarily pause or resume VAD capture (used around offline SAPI fallback so
+   * two microphone recognizers never race).
+   *
+   * @param paused - `true` to pause listening; `false` to resume.
+   */
+  setPaused(paused: boolean): void {
+    if (this.disposed) return;
+    this.paused = paused;
+    if (paused) {
+      this.inSpeech = false;
+      this.utterance = [];
+      this.utteranceBytes = 0;
+      this.speechMs = 0;
+      this.silenceMs = 0;
+      this.bargeInChunks = 0;
+      return;
+    }
+    if (!this.busyClassifying) {
+      this.emitListening();
+    }
   }
 
   /**
@@ -223,6 +341,20 @@ export class VoiceApprovalController {
     this.inSpeech = false;
   }
 
+  private getOpenThreshold(): number {
+    if (typeof this.opts.speechThresholdRms === 'number') {
+      return this.opts.speechThresholdRms;
+    }
+    return Math.max(0.009, Math.min(0.045, this.noiseFloor * 2.6));
+  }
+
+  private emitListening(): void {
+    this.opts.onStatus?.({
+      state: 'listening',
+      message: `Listening · Say "${this.opts.approveHint}" or "${this.opts.denyHint}"`,
+    });
+  }
+
   /**
    * Feed a single 16 kHz 16-bit LE mono PCM Base64 chunk from `LiveAudioEngine`.
    *
@@ -230,7 +362,8 @@ export class VoiceApprovalController {
    * @param rms - Chunk root-mean-square energy (`0..1`).
    */
   pushMicChunk(base64Pcm: string, rms: number): void {
-    if (this.disposed || this.busyClassifying) return;
+    if (this.disposed || this.paused) return;
+    this.opts.onLevel?.(rms);
     if (Date.now() - this.startedAtMs < this.opts.startupSuppressMs) return;
 
     let bytes: Uint8Array;
@@ -245,15 +378,60 @@ export class VoiceApprovalController {
     const chunkMs = bytes.byteLength / bytesPerMs;
     const maxPreRollBytes = Math.ceil(this.opts.preRollMs * bytesPerMs);
 
-    if (!this.inSpeech) {
+    const pushPreRoll = () => {
       this.preRoll.push(bytes);
       this.preRollBytes += bytes.byteLength;
       while (this.preRollBytes > maxPreRollBytes && this.preRoll.length > 1) {
         const dropped = this.preRoll.shift()!;
         this.preRollBytes -= dropped.byteLength;
       }
+    };
 
-      if (rms >= this.opts.speechThresholdRms) {
+    // Keep pre-roll fresh while a previous utterance is in flight so immediate retries aren't clipped.
+    if (this.busyClassifying) {
+      pushPreRoll();
+      return;
+    }
+
+    const openThreshold = this.getOpenThreshold();
+
+    // Suppress speaker echo during TTS prompt playback while allowing sustained loud barge-in.
+    if (this.promptSpeaking || Date.now() < this.promptTailUntilMs) {
+      const bargeInThreshold = Math.max(openThreshold * 2.8, 0.065);
+      if (rms >= bargeInThreshold) {
+        this.bargeInChunks += 1;
+        pushPreRoll();
+        if (this.bargeInChunks >= 3) {
+          this.promptSpeaking = false;
+          this.promptTailUntilMs = 0;
+          this.bargeInChunks = 0;
+          if (!this.bargedIn) {
+            this.bargedIn = true;
+            this.opts.onBargeIn?.();
+          }
+          this.inSpeech = true;
+          this.utterance = [...this.preRoll];
+          this.utteranceBytes = this.preRollBytes;
+          this.speechMs = chunkMs;
+          this.silenceMs = 0;
+          this.opts.onStatus?.({
+            state: 'hearing',
+            message: 'Hearing you…',
+          });
+        }
+      } else {
+        this.bargeInChunks = 0;
+      }
+      return;
+    }
+
+    if (!this.inSpeech) {
+      if (typeof this.opts.speechThresholdRms !== 'number' && rms < openThreshold) {
+        this.noiseFloor = Math.max(0.002, Math.min(0.03, this.noiseFloor * 0.92 + Math.min(rms, 0.05) * 0.08));
+      }
+      pushPreRoll();
+
+      if (rms >= openThreshold) {
         this.inSpeech = true;
         if (!this.bargedIn) {
           this.bargedIn = true;
@@ -263,6 +441,10 @@ export class VoiceApprovalController {
         this.utteranceBytes = this.preRollBytes;
         this.speechMs = chunkMs;
         this.silenceMs = 0;
+        this.opts.onStatus?.({
+          state: 'hearing',
+          message: 'Hearing you…',
+        });
       }
       return;
     }
@@ -271,7 +453,7 @@ export class VoiceApprovalController {
     this.utteranceBytes += bytes.byteLength;
     this.speechMs += chunkMs;
 
-    if (rms >= this.opts.speechThresholdRms * 0.72) {
+    if (rms >= openThreshold * 0.65) {
       this.silenceMs = 0;
     } else {
       this.silenceMs += chunkMs;
@@ -287,6 +469,7 @@ export class VoiceApprovalController {
       this.silenceMs = 0;
 
       if (durMs < this.opts.minSpeechMs || captured.length === 0) {
+        this.emitListening();
         return;
       }
       void this.dispatchUtterance(captured);
@@ -305,6 +488,7 @@ export class VoiceApprovalController {
       const wavB64 = encodePcm16ChunksToWavBase64(chunks, this.opts.sampleRate);
       const res = await this.opts.classify(wavB64, this.opts.actionSummary);
       if (this.disposed) return;
+      this.consecutiveErrors = 0;
 
       if (res.decision === 'approve' || res.decision === 'deny') {
         this.disposed = true;
@@ -322,11 +506,19 @@ export class VoiceApprovalController {
       this.opts.onStatus?.({
         state: 'retry',
         transcript: res.transcript,
-        message: `${heard}say Approve or Deny`,
+        message: `${heard}say ${this.opts.approveHint} or ${this.opts.denyHint}`,
       });
     } catch (err) {
       if (this.disposed) return;
-      this.opts.onClassifierError?.(err);
+      this.consecutiveErrors += 1;
+      if (this.consecutiveErrors <= this.opts.maxTransientErrors) {
+        this.opts.onStatus?.({
+          state: 'retry',
+          message: `Retrying voice check — say ${this.opts.approveHint} or ${this.opts.denyHint}`,
+        });
+      } else {
+        this.opts.onClassifierError?.(err);
+      }
     } finally {
       this.busyClassifying = false;
     }

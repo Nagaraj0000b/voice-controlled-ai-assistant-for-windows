@@ -425,22 +425,19 @@ export function CommandSheet(props: CommandSheetProps) {
                   {props.preferences.session_budget_usd.toFixed(2)})
                 </span>
                 <div className="flex shrink-0 items-center gap-1">
-                  {props.budgetToast.needsConfirm && (
+                  {props.budgetToast.needsConfirm ? (
+                    <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                      Say &ldquo;Continue&rdquo; or &ldquo;Pause&rdquo;
+                    </span>
+                  ) : (
                     <button
                       type="button"
-                      onClick={props.onPauseForBudget}
-                      className="rounded border border-white/15 px-2 py-0.5 text-[10px] text-zinc-200 hover:bg-white/10"
+                      onClick={props.onDismissBudgetToast}
+                      className="rounded bg-white px-2 py-0.5 text-[10px] font-semibold text-zinc-950 hover:bg-zinc-200"
                     >
-                      Pause
+                      OK
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={props.onDismissBudgetToast}
-                    className="rounded bg-white px-2 py-0.5 text-[10px] font-semibold text-zinc-950 hover:bg-zinc-200"
-                  >
-                    {props.budgetToast.needsConfirm ? 'Continue' : 'OK'}
-                  </button>
                 </div>
               </div>
             )}
