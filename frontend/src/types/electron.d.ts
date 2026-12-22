@@ -12,6 +12,10 @@ export type PillSnapshot = Omit<PillBarProps, 'isSpeakingRef' | 'micRmsRef' | 's
 };
 
 export type PillMeter = { mic: number; speaker: number; speaking: boolean };
+export type GlassTone = 'dark' | 'light';
+export type GlassSurfaceState = { native: boolean; pillTone: GlassTone; approvalTone: GlassTone };
+export type GlassClientRect = { x: number; y: number; width: number; height: number };
+export type GlassRectsPayload = { pill: GlassClientRect | null; approval: GlassClientRect | null };
 export type WindowVisibility = { dashboard: boolean; pill: boolean };
 export type PillAction = { type: 'start-stop' | 'mute' | 'ptt-down' | 'ptt-up' | 'vision' | 'cancel' | 'resume' | 'rearm' } | { type: 'deny'; callId: string };
 
@@ -23,6 +27,9 @@ export interface PillBridgeAPI {
   publishPillState: (state: PillSnapshot) => void;
   publishPillMeter: (meter: PillMeter) => void;
   requestPillState: () => void;
+  getGlassState?: () => Promise<GlassSurfaceState>;
+  onGlassState?: (callback: (state: GlassSurfaceState) => void) => () => void;
+  setGlassRects?: (rects: GlassRectsPayload) => void;
   getWindowVisibility: () => Promise<WindowVisibility>;
   onWindowVisibility: (callback: (visibility: WindowVisibility) => void) => () => void;
   sendPillAction: (action: PillAction) => void;
