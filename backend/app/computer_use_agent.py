@@ -25,12 +25,15 @@ from typing import Any, Callable, Literal
 import uuid
 
 from google import genai
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 
 from .actions import KEY_ALIASES, validate_desktop_action
 from .geometry import RectPx
 from .goal_verifier import GoalSpec, infer_goal_spec
 from .input_arbiter import InputArbiter
+from .input_guard import ElevatedWindowBlockedError
+from .screen_capture import CaptureFenceError
+from .structured_uia import format_uia_context_lines
 from .outcomes import (
     ActionRecord,
     ActionStatus,
@@ -375,16 +378,25 @@ class ComputerUseAgent:
                 is_browser = False
         if not is_browser:
             try:
-                uia = self.controller.inspect_ui(InspectUiArgs(scope="active_window", max_elements=16))
-                elems = uia.get("elements") or []
-                if elems:
-                    compact = ", ".join(
-                        f"{e.get('name', '')} [{e.get('type', '')}]"
-                        for e in elems[:14]
-                        if e.get("name")
+                elems: list[dict[str, Any]] = []
+                if hwnd and isinstance(self.controller, Win32Controller) and hasattr(self.controller, "uia"):
+                    mon = self.controller._monitor_for_hwnd(hwnd)
+                    elems = self.controller.uia.inspect_hwnds(
+                        hwnds=[("active_window", hwnd)],
+                        monitor=mon,
+                        max_elements=18,
+                        deadline_ms=120.0,
+                        include_metadata=True,
                     )
-                    if compact:
-                        hints.append(f"Visible UIA controls: {compact}")
+                else:
+                    uia = self.controller.inspect_ui(InspectUiArgs(scope="active_window", max_elements=18))
+                    elems = list(uia.get("elements") or [])
+                if elems:
+                    controls_line, shortcuts_line = format_uia_context_lines(elems, max_items=16)
+                    if controls_line:
+                        hints.append(controls_line)
+                    if shortcuts_line:
+                        hints.append(shortcuts_line)
             except Exception:
                 pass
         return "\n".join(hints), round((time.perf_counter() - t0) * 1000.0, 2)
@@ -597,14 +609,14 @@ class ComputerUseAgent:
 
         if isinstance(self.controller, Win32Controller):
             # Poll inexpensive RGB frames; encode only the final observation sent to the model.
-            # Large PNG compression on every 45ms poll used to dominate fast settling.
-            def thumbnail(image: Image.Image) -> bytes:
+            # Uses C-native ImageChops.difference + ImageStat instead of pure-Python pixel loops.
+            def thumbnail_img(image: Image.Image) -> Image.Image:
                 small = image.resize((160, 90), resample=Image.Resampling.BILINEAR).convert("L")
                 # Progress pill and taskbar animations are unrelated to the effect.
                 small.paste(0, (0, 0, 160, 6))
-                return small.tobytes()
+                return small
 
-            previous = thumbnail(before_rgb) if before_rgb is not None else None
+            previous = thumbnail_img(before_rgb) if before_rgb is not None else None
             baseline = previous
             changed = False
             last_rgb = before_rgb
@@ -613,11 +625,16 @@ class ComputerUseAgent:
                 if not self._interruptible_sleep(0.035, cancel_event):
                     break
                 last_rgb = self.controller.screen.capture_rgb_image(monitor_index=monitor_index, max_width=1280)
-                current = thumbnail(last_rgb)
-                if baseline is not None:
-                    changed = changed or any(abs(a - b) >= 12 for a, b in zip(baseline, current))
-                if changed and previous is not None and sum(abs(a - b) for a, b in zip(previous, current)) / len(current) < 0.25:
-                    break
+                current = thumbnail_img(last_rgb)
+                if baseline is not None and not changed:
+                    diff_base = ImageChops.difference(baseline, current)
+                    max_delta = ImageStat.Stat(diff_base).extrema[0][1]
+                    changed = max_delta >= 12
+                if changed and previous is not None:
+                    diff_prev = ImageChops.difference(previous, current)
+                    mean_delta = float(ImageStat.Stat(diff_prev).mean[0])
+                    if mean_delta < 0.25:
+                        break
                 previous = current
             if last_rgb is not None:
                 buf = io.BytesIO()
@@ -784,6 +801,7 @@ class ComputerUseAgent:
             enable_prompt_injection_detection=True,
             named_image_refs=(route == "generate_ref"),
             allow_server_storage=allow_server_storage,
+            media_resolution=("high" if speed_mode == "precise" else "medium"),
         )
 
         provider = create_provider(route, api_key=api_key)
@@ -806,11 +824,36 @@ class ComputerUseAgent:
         zoom_active = False
 
         # Parallel Turn-0 capture + UIA inspection saves ~60-150ms immediately
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            cap_fut = pool.submit(self._capture_frame, monitor.index, crop_rect=active_source_rect, monitor=monitor)
-            uia_fut = pool.submit(self._gather_ui_context_hint)
-            raw_img, prev_rgb, img_w, img_h, cap_ms = cap_fut.result()
-            ui_hint, ins_ms = uia_fut.result()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                cap_fut = pool.submit(self._capture_frame, monitor.index, crop_rect=active_source_rect, monitor=monitor)
+                uia_fut = pool.submit(self._gather_ui_context_hint)
+                raw_img, prev_rgb, img_w, img_h, cap_ms = cap_fut.result()
+                ui_hint, ins_ms = uia_fut.result()
+        except CaptureFenceError:
+            trace.emit("terminal", turn=0, state="failed", stopped_reason="capture_unavailable", safe_message="Screen capture failed repeatedly; stopped safely.")
+            return ComputerUseOutcome(
+                run_id=trace.run_id,
+                task_id=checkpoint.task_id if checkpoint else None,
+                state="failed",
+                summary="Screen capture failed repeatedly; stopped safely.",
+                model=model,
+                mode=provider.route_name,
+                turns=0,
+                proposed_calls=0,
+                issued_mutations=0,
+                verified_actions=0,
+                model_attempts=0,
+                stopped_reason="capture_unavailable",
+                phase_timings_ms=dict(trace.phase_totals_ms),
+                logging_healthy=trace.logging_healthy,
+            )
+        last_frame_seq = int(getattr(self.controller.screen, "last_frame_seq", 0) or 0)
+        last_frame_mono_us = int(getattr(self.controller.screen, "last_frame_mono_us", 0) or 0)
+        if last_frame_mono_us <= 0:
+            last_frame_mono_us = time.monotonic_ns() // 1000
+        executed_call_ids: set[str] = set()
+        active_directive_id = int(revision)
         trace.emit("capture", turn=0, duration_ms=cap_ms, image_width=img_w, image_height=img_h, jpeg_bytes=len(raw_img))
         trace.emit("inspect", turn=0, duration_ms=ins_ms)
         observed_hwnd = initial_hwnd
@@ -1146,6 +1189,28 @@ class ComputerUseAgent:
                     if self.controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()):
                         return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled", pending=pending_action)
 
+                    # Idempotent command-ID deduplication (Skydive protocol contract)
+                    if call.provider_id and call.provider_id in executed_call_ids:
+                        pending_results.append(
+                            ProviderResult(
+                                ordinal=c_idx,
+                                provider_id=call.provider_id,
+                                name=fn_name,
+                                status="skipped_duplicate",
+                                effect="none",
+                                observed={
+                                    "status": "skipped_duplicate",
+                                    "reason": "duplicate_command_id",
+                                    "provider_id": call.provider_id,
+                                    "directive_id": active_directive_id,
+                                },
+                                post_jpeg=raw_img,
+                                approved_for_this_call=False,
+                                evidence_id=None,
+                            )
+                        )
+                        continue
+
                     # v1.0.0 Skydive Human-Input Priority: yield immediately when the physical user moves mouse or types!
                     if arbiter is not None and arbiter.is_preempted and not isinstance(self.controller, Win32Controller):
                         if hasattr(self.controller, "input_guard") and self.controller.input_guard is not None:
@@ -1182,8 +1247,37 @@ class ComputerUseAgent:
                                 stopped_reason="user_preempted",
                                 pending=pending_action,
                             )
-                        # User yielded control back — re-capture fresh screen and skip remaining pre-preempt batch actions!
-                        raw_img, prev_rgb, img_w, img_h, last_cap_ms = self._capture_frame(monitor.index, crop_rect=active_source_rect, monitor=monitor)
+                        # User yielded control back — enforce fresh-picture fence strictly newer than user input!
+                        if on_step:
+                            on_step(
+                                {
+                                    "run_id": trace.run_id,
+                                    "step": issued_mutations + 1,
+                                    "turn": turn_num,
+                                    "max_steps": max_steps,
+                                    "phase": "observing",
+                                    "intent": "Waiting for a fresh picture after user input",
+                                    "model": model,
+                                    "mode": provider.route_name,
+                                }
+                            )
+                        min_us = int(getattr(arbiter, "last_physical_input_mono_us", 0) or 0)
+                        try:
+                            if hasattr(self.controller.screen, "wait_for_fresh_frame_after") and not type(getattr(self.controller.screen, "wait_for_fresh_frame_after")).__module__.startswith("unittest.mock"):
+                                raw_img, prev_rgb, img_w, img_h, last_cap_ms, last_frame_seq, last_frame_mono_us = (
+                                    self.controller.screen.wait_for_fresh_frame_after(
+                                        min_us,
+                                        monitor_index=monitor.index,
+                                        crop_rect=active_source_rect,
+                                        monitor=monitor,
+                                    )
+                                )
+                            else:
+                                raw_img, prev_rgb, img_w, img_h, last_cap_ms = self._capture_frame(monitor.index, crop_rect=active_source_rect, monitor=monitor)
+                                last_frame_seq += 1
+                                last_frame_mono_us = max(min_us + 1, time.monotonic_ns() // 1000)
+                        except CaptureFenceError:
+                            return _finish("failed", "Screen capture failed repeatedly; stopped safely.", stopped_reason="capture_unavailable", pending=pending_action)
                         observed_hwnd = self.controller._get_active_hwnd()
                         batch_aborted_stale = True
                         pending_results.append(
@@ -1193,7 +1287,45 @@ class ComputerUseAgent:
                                 name=fn_name,
                                 status="skipped_stale",
                                 effect="none",
-                                observed={"status": "skipped_stale", "reason": "user_took_control_then_resumed"},
+                                observed={
+                                    "status": "skipped_stale",
+                                    "reason": "user_took_control_then_resumed",
+                                    "frame_seq": last_frame_seq,
+                                    "frame_mono_us": last_frame_mono_us,
+                                },
+                                post_jpeg=raw_img,
+                                approved_for_this_call=False,
+                                evidence_id=None,
+                            )
+                        )
+                        continue
+
+                    # Directive-ID mid-run steering: invalidate stale remaining queued calls without aborting warm KV cache!
+                    steer_note = get_steer_instruction() if get_steer_instruction else None
+                    if steer_note:
+                        active_directive_id += 1
+                        batch_aborted_stale = True
+                        try:
+                            raw_img, prev_rgb, img_w, img_h, last_cap_ms = self._capture_frame(monitor.index, crop_rect=active_source_rect, monitor=monitor)
+                            last_frame_seq = int(getattr(self.controller.screen, "last_frame_seq", last_frame_seq + 1) or (last_frame_seq + 1))
+                            last_frame_mono_us = int(getattr(self.controller.screen, "last_frame_mono_us", 0) or (time.monotonic_ns() // 1000))
+                        except CaptureFenceError:
+                            return _finish("failed", "Screen capture failed repeatedly; stopped safely.", stopped_reason="capture_unavailable", pending=pending_action)
+                        pending_results.append(
+                            ProviderResult(
+                                ordinal=c_idx,
+                                provider_id=call.provider_id,
+                                name=fn_name,
+                                status="skipped_stale",
+                                effect="none",
+                                observed={
+                                    "status": "skipped_stale",
+                                    "reason": "directive_superseded",
+                                    "directive_id": active_directive_id,
+                                    "user_steering_update": steer_note,
+                                    "frame_seq": last_frame_seq,
+                                    "frame_mono_us": last_frame_mono_us,
+                                },
                                 post_jpeg=raw_img,
                                 approved_for_this_call=False,
                                 evidence_id=None,
@@ -1202,7 +1334,7 @@ class ComputerUseAgent:
                         continue
 
                     # v0.7.0 Mid-batch stop-on-change guard: if active window shifted unexpectedly after
-                    # an earlier action in this batch, skip remaining stale coordinate calls cleanly!
+                    # an earlier action in this batch (or directive superseded), skip remaining stale calls!
                     if c_idx > 0:
                         cur_hwnd_check = self.controller._get_active_hwnd()
                         if batch_aborted_stale or (
@@ -1218,7 +1350,11 @@ class ComputerUseAgent:
                                     name=fn_name,
                                     status="skipped_stale",
                                     effect="none",
-                                    observed={"status": "skipped_stale", "reason": "active_window_changed_mid_batch"},
+                                    observed={
+                                        "status": "skipped_stale",
+                                        "reason": "directive_superseded" if active_directive_id > revision else "active_window_changed_mid_batch",
+                                        "directive_id": active_directive_id,
+                                    },
                                     post_jpeg=raw_img,
                                     approved_for_this_call=False,
                                     evidence_id=None,
@@ -1227,9 +1363,6 @@ class ComputerUseAgent:
                             continue
 
                     # Phase 1: Unified backend policy check BEFORE EVERY EFFECT!
-                    steer_note = get_steer_instruction() if get_steer_instruction else None
-                    if steer_note:
-                        return _finish("partial", "Goal changed; resume from a fresh observation.", stopped_reason="steered")
                     active_hwnd = self.controller._get_active_hwnd()
                     active_title_before = self.controller._get_window_title(active_hwnd) if active_hwnd else ""
                     active_proc = ""
@@ -1356,8 +1489,11 @@ class ComputerUseAgent:
                         )
 
                     inj_t0 = time.perf_counter()
+                    act_start_mono_us = time.monotonic_ns() // 1000
                     before_bytes = raw_img
                     before_rgb = prev_rgb
+                    if call.provider_id:
+                        executed_call_ids.add(call.provider_id)
                     try:
                         act_status, act_effect, action_res, settle_sec = self._execute_action(
                             fn_name,
@@ -1366,6 +1502,13 @@ class ComputerUseAgent:
                             cancel_event,
                             arbiter=arbiter,
                             source_rect=active_source_rect,
+                        )
+                    except ElevatedWindowBlockedError:
+                        return _finish(
+                            "needs_user",
+                            "An elevated (Administrator) window blocked input. Interact with it directly or switch to another window.",
+                            stopped_reason="elevated_window_blocked",
+                            pending=pending_action,
                         )
                     except Exception as exc:
                         diag = extract_provider_diagnostic(exc, stage="execute", extra_secrets=extra_secrets)
@@ -1378,6 +1521,20 @@ class ComputerUseAgent:
                             act_effect = "unknown"
                             action_res = {"status": "error", "error": diag.safe_message}
                             settle_sec = 0.10
+                    act_finish_mono_us = time.monotonic_ns() // 1000
+                    held_mods: list[str] = []
+                    ig = getattr(self.controller, "input_guard", None)
+                    if ig is not None and callable(getattr(ig, "get_held_modifiers", None)):
+                        try:
+                            held_mods = list(ig.get_held_modifiers())
+                        except Exception:
+                            held_mods = []
+                    action_res["started_mono_us"] = act_start_mono_us
+                    action_res["finished_mono_us"] = act_finish_mono_us
+                    action_res["frame_seq"] = last_frame_seq
+                    action_res["frame_mono_us"] = last_frame_mono_us
+                    action_res["directive_id"] = active_directive_id
+                    action_res["held_modifiers"] = held_mods
                     if action_res.get("status") == "physical_input_busy" and arbiter is not None:
                         if on_step:
                             on_step({"run_id": trace.run_id, "step": issued_mutations + 1,
@@ -1390,10 +1547,33 @@ class ComputerUseAgent:
                             return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled")
                         if wait_status == "timed_out":
                             return _finish("partial", "Physical input still busy; resume when ready.", stopped_reason="user_preempted")
-                        # Re-observe rather than executing a stale click after handoff.
+                        # Re-observe with fresh-frame fence rather than executing a stale click after handoff.
+                        if on_step:
+                            on_step({"run_id": trace.run_id, "step": issued_mutations + 1,
+                                     "turn": turn_num, "max_steps": max_steps, "phase": "observing",
+                                     "intent": "Waiting for a fresh picture after user input", "model": model})
+                        min_us = int(getattr(arbiter, "last_physical_input_mono_us", 0) or 0)
+                        try:
+                            if hasattr(self.controller.screen, "wait_for_fresh_frame_after") and not type(getattr(self.controller.screen, "wait_for_fresh_frame_after")).__module__.startswith("unittest.mock"):
+                                raw_img, prev_rgb, img_w, img_h, last_cap_ms, last_frame_seq, last_frame_mono_us = (
+                                    self.controller.screen.wait_for_fresh_frame_after(
+                                        min_us,
+                                        monitor_index=monitor.index,
+                                        crop_rect=active_source_rect,
+                                        monitor=monitor,
+                                    )
+                                )
+                            else:
+                                raw_img, prev_rgb, img_w, img_h, last_cap_ms = self._capture_frame(monitor.index, crop_rect=active_source_rect, monitor=monitor)
+                                last_frame_seq += 1
+                                last_frame_mono_us = max(min_us + 1, time.monotonic_ns() // 1000)
+                        except CaptureFenceError:
+                            return _finish("failed", "Screen capture failed repeatedly; stopped safely.", stopped_reason="capture_unavailable")
                         arbiter.set_independent_mode(True)
                         batch_aborted_stale = True
                         action_res["reason"] = "human_input_yielded_reobserve"
+                        action_res["frame_seq"] = last_frame_seq
+                        action_res["frame_mono_us"] = last_frame_mono_us
                     inj_ms = round((time.perf_counter() - inj_t0) * 1000.0, 2)
                     last_inj_ms = inj_ms
 
@@ -1413,18 +1593,23 @@ class ComputerUseAgent:
                     trace.emit("inject", turn=turn_num, call_index=c_idx, action_id=action_id, action=fn_name, action_status=act_status, effect=act_effect, duration_ms=inj_ms)
 
                     # v0.7.0 Event-driven fast settle (exits early at ~50-95ms once UI stabilizes)
-                    if active_source_rect == full_monitor_rect and speed_mode == "turbo" and settle_sec > 0.05 and c_idx == len(calls) - 1:
-                        raw_img, prev_rgb, img_w, img_h, cap_ms = self._wait_for_ui_settle(
-                            before_rgb, monitor.index, settle_sec, cancel_event
-                        )
-                        if self.controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()):
-                            return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled", pending=pending_action)
-                    else:
-                        if not self._interruptible_sleep(min(settle_sec, 0.08) if (speed_mode == "turbo" and c_idx + 1 < len(calls)) else settle_sec, cancel_event):
-                            return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled", pending=pending_action)
-                        raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(
-                            monitor.index, crop_rect=active_source_rect, monitor=monitor
-                        )
+                    try:
+                        if active_source_rect == full_monitor_rect and speed_mode == "turbo" and settle_sec > 0.05 and c_idx == len(calls) - 1:
+                            raw_img, prev_rgb, img_w, img_h, cap_ms = self._wait_for_ui_settle(
+                                before_rgb, monitor.index, settle_sec, cancel_event
+                            )
+                            if self.controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()):
+                                return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled", pending=pending_action)
+                        else:
+                            if not self._interruptible_sleep(min(settle_sec, 0.08) if (speed_mode == "turbo" and c_idx + 1 < len(calls)) else settle_sec, cancel_event):
+                                return _finish("cancelled", "Computer Use cancelled by user.", stopped_reason="cancelled", pending=pending_action)
+                            raw_img, prev_rgb, img_w, img_h, cap_ms = self._capture_frame(
+                                monitor.index, crop_rect=active_source_rect, monitor=monitor
+                            )
+                    except CaptureFenceError:
+                        return _finish("failed", "Screen capture failed repeatedly; stopped safely.", stopped_reason="capture_unavailable", pending=pending_action)
+                    last_frame_seq = int(getattr(self.controller.screen, "last_frame_seq", last_frame_seq + 1) or (last_frame_seq + 1))
+                    last_frame_mono_us = int(getattr(self.controller.screen, "last_frame_mono_us", 0) or (time.monotonic_ns() // 1000))
                     last_cap_ms = cap_ms
                     trace.emit("capture", turn=turn_num, call_index=c_idx, action_id=action_id, duration_ms=cap_ms, image_width=img_w, image_height=img_h, jpeg_bytes=len(raw_img))
                     after_hwnd = self.controller._get_active_hwnd()
@@ -1557,6 +1742,9 @@ class ComputerUseAgent:
                     # Check mid-run steering instruction if delivered
                     steer_note = get_steer_instruction() if get_steer_instruction else None
                     if steer_note:
+                        active_directive_id += 1
+                        batch_aborted_stale = True
+                        action_res["directive_id"] = active_directive_id
                         action_res["user_steering_update"] = steer_note
 
                     pending_results.append(

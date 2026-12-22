@@ -23,7 +23,7 @@ from .base import (
     ProviderResult,
     ProviderTurn,
 )
-from .generate_cu import _THINKING_MAP, parse_gc_response
+from .generate_cu import _MEDIA_RESOLUTION_MAP, _THINKING_MAP, parse_gc_response
 
 
 def _to_fast_vision_jpeg(raw_bytes: bytes, mime_type: str, *, quality: int = 72, max_width: int = 1024) -> tuple[bytes, str]:
@@ -214,13 +214,21 @@ class VisionToolsProvider(ComputerUseProvider):
             if profile.thinking_level and profile.thinking_level.lower() in _THINKING_MAP
             else None
         )
-        self._config = types.GenerateContentConfig(
-            system_instruction=profile.system_instruction,
-            tools=[VISION_TOOL],
-            thinking_config=thinking_cfg,
-            temperature=profile.temperature,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        media_res = (
+            _MEDIA_RESOLUTION_MAP.get(profile.media_resolution.lower())
+            if profile.media_resolution
+            else None
         )
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": profile.system_instruction,
+            "tools": [VISION_TOOL],
+            "thinking_config": thinking_cfg,
+            "temperature": profile.temperature,
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+        }
+        if media_res is not None:
+            cfg_kwargs["media_resolution"] = media_res
+        self._config = types.GenerateContentConfig(**cfg_kwargs)
         fast_bytes, fast_mime = _to_fast_vision_jpeg(jpeg_bytes, image_mime_type)
         self._history = [
             types.Content(

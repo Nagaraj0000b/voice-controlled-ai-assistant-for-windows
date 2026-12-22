@@ -124,6 +124,7 @@ class PreemptionState:
     cooldown_remaining_ms: int = 0
     agent_active: bool = False
     hooks_installed: bool = False
+    last_physical_input_mono_us: int = 0
 
 
 class InputArbiter:
@@ -163,6 +164,7 @@ class InputArbiter:
         self._trigger: PreemptTrigger | None = None
         self._requires_explicit_resume = False
         self._last_physical_input_mono = 0.0
+        self._last_physical_input_mono_us = 0
         self._anchor_mouse: tuple[int, int] | None = None
         self._last_esc_mono = 0.0
 
@@ -225,6 +227,12 @@ class InputArbiter:
                 pass
         return was
 
+    @property
+    def last_physical_input_mono_us(self) -> int:
+        """Return the monotonic microsecond timestamp of the latest physical user input."""
+        with self._lock:
+            return self._last_physical_input_mono_us
+
     def get_state(self, now_mono: float | None = None) -> PreemptionState:
         """Return a thread-safe snapshot of current preemption state."""
         now = time.monotonic() if now_mono is None else now_mono
@@ -240,6 +248,7 @@ class InputArbiter:
                 cooldown_remaining_ms=rem_ms,
                 agent_active=self._agent_active,
                 hooks_installed=self._hooks_installed,
+                last_physical_input_mono_us=self._last_physical_input_mono_us,
             )
 
     @property
@@ -303,6 +312,7 @@ class InputArbiter:
             return None  # Agent's own SendInput — never self-preempt!
 
         now = time.monotonic() if now_mono is None else now_mono
+        now_us = int(round(now_mono * 1_000_000)) if now_mono is not None else (time.monotonic_ns() // 1000)
         fire_preempt = False
 
         with self._lock:
@@ -313,6 +323,7 @@ class InputArbiter:
             is_click = msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL)
             if is_click:
                 self._last_physical_input_mono = now
+                self._last_physical_input_mono_us = now_us
                 if not self._preempted:
                     self._preempted = True
                     self._trigger = "physical_mouse"
@@ -328,6 +339,7 @@ class InputArbiter:
                     return None
                 self._anchor_mouse = (x, y)
                 self._last_physical_input_mono = now
+                self._last_physical_input_mono_us = now_us
                 if not self._preempted:
                     self._preempted = True
                     self._trigger = "physical_mouse"
@@ -494,6 +506,9 @@ class InputArbiter:
             if self._pill_text_focused:
                 return None, False
             self._last_physical_input_mono = now
+            self._last_physical_input_mono_us = (
+                int(round(now_mono * 1_000_000)) if now_mono is not None else (time.monotonic_ns() // 1000)
+            )
             if not self._preempted or self._trigger != "physical_keyboard":
                 self._preempted = True
                 self._trigger = "physical_keyboard"

@@ -125,6 +125,22 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
       }).ok
     ).toBe(true);
     expect(validateToolArgs('draw_on_screen', { action: 'clear' }).ok).toBe(true);
+    expect(validateToolArgs('draw_on_screen', { action: 'erase', shape_id: 'sh_1' }).ok).toBe(true);
+    expect(
+      validateToolArgs('draw_on_screen', {
+        action: 'batch',
+        items: [
+          { action: 'highlight_box', x: 100, y: 100, x2: 300, y2: 200 },
+          { action: 'label', x: 200, y: 80, label: 'Click here' },
+        ],
+      }).ok
+    ).toBe(true);
+    expect(
+      validateToolArgs('draw_on_screen', {
+        action: 'batch',
+        items: Array.from({ length: 13 }, (_, i) => ({ action: 'circle', x: i * 50, y: 100 })),
+      }).ok
+    ).toBe(false);
     expect(formatToolVerb('open_url', { browser: 'edge' })).toBe('Opening URL in edge…');
     expect(formatToolVerb('computer_use', { goal: 'Play chess' })).toContain('Agent:');
   });

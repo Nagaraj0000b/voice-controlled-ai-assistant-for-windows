@@ -932,7 +932,7 @@ export class WindowsBridgeClient {
     await fetch(`${BRIDGE_HTTP_URL}/api/credentials`, { method: 'DELETE' }).catch(() => undefined);
   }
 
-  startScreenStream(monitorIndex: number, fps: number): void {
+  startScreenStream(monitorIndex: number, fps: number, options?: { adaptiveFps?: boolean }): void {
     if (!this.isConnected()) return;
     this.ws?.send(
       JSON.stringify({
@@ -943,6 +943,7 @@ export class WindowsBridgeClient {
           max_width: 960,
           jpeg_quality: 62,
           skip_if_unchanged: true,
+          adaptive_fps: options?.adaptiveFps ?? true,
         },
       })
     );

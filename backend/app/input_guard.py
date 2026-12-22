@@ -24,6 +24,11 @@ from typing import Any
 from .desktop_session import attach_thread_to_input_desktop
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+try:
+    advapi32: Any = ctypes.WinDLL("advapi32", use_last_error=True)
+except Exception:
+    advapi32 = None
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -39,6 +44,13 @@ KEYEVENTF_UNICODE = 0x0004
 
 DESKTOP_READOBJECTS = 0x0001
 DESKTOP_WRITEOBJECTS = 0x0080
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x0008
+TOKEN_ELEVATION = 20
+ERROR_ACCESS_DENIED = 5
+GA_ROOT = 2
+
+_CURRENT_PROCESS_ELEVATED: bool | None = None
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -74,6 +86,33 @@ user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWOR
 user32.OpenInputDesktop.restype = ctypes.c_void_p
 user32.CloseDesktop.argtypes = [ctypes.c_void_p]
 user32.CloseDesktop.restype = wintypes.BOOL
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+kernel32.GetCurrentProcess.argtypes = []
+kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+kernel32.GetCurrentProcessId.argtypes = []
+kernel32.GetCurrentProcessId.restype = wintypes.DWORD
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = ctypes.c_void_p
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+if advapi32 is not None:
+    advapi32.OpenProcessToken.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
 
 
 class InputFenceRevokedError(RuntimeError):
@@ -82,6 +121,80 @@ class InputFenceRevokedError(RuntimeError):
 
 class DesktopInaccessibleError(RuntimeError):
     """Raised when the interactive desktop is locked, secure (UAC/Winlogon), or inaccessible."""
+
+
+class ElevatedWindowBlockedError(RuntimeError):
+    """Raised when Windows UIPI blocks unelevated input toward an elevated (Administrator) window."""
+
+
+def _query_handle_elevated(process_handle: Any) -> bool:
+    """Return True if the given Windows process handle holds an elevated token."""
+    if advapi32 is None or not process_handle:
+        return False
+    token = ctypes.c_void_p(0)
+    if not advapi32.OpenProcessToken(process_handle, TOKEN_QUERY, ctypes.byref(token)):
+        return False
+    try:
+        elev = wintypes.DWORD(0)
+        ret_len = wintypes.DWORD(0)
+        ok = advapi32.GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            ctypes.byref(elev),
+            ctypes.sizeof(elev),
+            ctypes.byref(ret_len),
+        )
+        return bool(ok and elev.value != 0)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def is_current_process_elevated() -> bool:
+    """Return whether the current Python bridge process is running elevated (cached once)."""
+    global _CURRENT_PROCESS_ELEVATED
+    if _CURRENT_PROCESS_ELEVATED is not None:
+        return _CURRENT_PROCESS_ELEVATED
+    try:
+        _CURRENT_PROCESS_ELEVATED = _query_handle_elevated(kernel32.GetCurrentProcess())
+    except Exception:
+        _CURRENT_PROCESS_ELEVATED = False
+    return _CURRENT_PROCESS_ELEVATED
+
+
+def is_hwnd_elevated(hwnd: int) -> bool:
+    """Check whether the owning process of `hwnd` is elevated (Administrator).
+
+    Returns False for invalid handles, the current process, or non-elevated targets.
+    If `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` fails with `ERROR_ACCESS_DENIED`
+    while this process is unelevated, conservatively treats the target as protected/elevated.
+    """
+    if not hwnd or int(hwnd) <= 0:
+        return False
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+    pid_val = int(pid.value)
+    if pid_val <= 0 or pid_val == int(kernel32.GetCurrentProcessId()):
+        return False
+    ctypes.set_last_error(0)
+    proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
+    if not proc:
+        err = ctypes.get_last_error()
+        return err == ERROR_ACCESS_DENIED and not is_current_process_elevated()
+    try:
+        return _query_handle_elevated(proc)
+    finally:
+        kernel32.CloseHandle(proc)
+
+
+def is_point_blocked_by_elevated_window(px: int, py: int) -> bool:
+    """Return True if unelevated input at `(px, py)` would be silently dropped by UIPI."""
+    if is_current_process_elevated():
+        return False
+    hwnd = user32.WindowFromPoint(wintypes.POINT(int(px), int(py)))
+    if not hwnd:
+        return False
+    root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+    return is_hwnd_elevated(int(root))
 
 
 @dataclass
@@ -215,6 +328,32 @@ class InputGuard:
                 if self._owned_stack[idx][0] == kind and self._owned_stack[idx][1] == code:
                     self._owned_stack.pop(idx)
                     break
+
+    def get_held_modifiers(self) -> list[str]:
+        """Return a snapshot of currently held owned buttons/keys (e.g. `['key:ctrl', 'mouse:left']`)."""
+        vk_names = {
+            0x10: "shift",
+            0x11: "ctrl",
+            0x12: "alt",
+            0x5B: "lwin",
+            0x5C: "rwin",
+            0xA0: "lshift",
+            0xA1: "rshift",
+            0xA2: "lctrl",
+            0xA3: "rctrl",
+            0xA4: "lalt",
+            0xA5: "ralt",
+        }
+        with self._gate_lock:
+            items = list(self._owned_stack)
+        out: list[str] = []
+        for kind, code, _ext in items:
+            if kind == "mouse":
+                out.append(f"mouse:{code}")
+            else:
+                label = vk_names.get(int(code), str(code)) if isinstance(code, int) else str(code)
+                out.append(f"key:{label}")
+        return out
 
     def release_all_owned(self) -> list[str]:
         """Release all currently owned buttons/keys in reverse order without revoking emergency state."""

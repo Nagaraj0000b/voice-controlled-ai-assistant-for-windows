@@ -150,7 +150,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.4.0"
+BRIDGE_VERSION = "1.5.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -2208,6 +2208,7 @@ async def rea_diagnostics(request: Request) -> dict[str, Any]:
             "hooks_installed": runtime.arbiter.get_state().hooks_installed,
             "preempted": runtime.arbiter.is_preempted,
         },
+        "overlay_capture_excluded": runtime.overlay.capture_exclusion_status(),
         "memory_stats": runtime.memory.stats(),
         "recent_errors": recent,
     }
@@ -2381,7 +2382,10 @@ async def control_websocket(websocket: WebSocket) -> None:
                 await websocket.send_json({"v": 2, "type": "error", "message": f"Screen capture error: {scrub_sensitive_text(str(exc))}"})
                 return
             elapsed = time.perf_counter() - started
-            await asyncio.sleep(max(0.05, interval - elapsed))
+            if cfg.adaptive_fps and frame.unchanged:
+                await asyncio.sleep(max(interval, 1.0))
+            else:
+                await asyncio.sleep(max(0.05, interval - elapsed))
 
     async def _run_tool_task(req: ToolExecutionRequest) -> None:
         try:
@@ -2449,6 +2453,7 @@ async def control_websocket(websocket: WebSocket) -> None:
                     "hooks_installed": runtime.arbiter.get_state().hooks_installed,
                     "preempted": runtime.arbiter.is_preempted,
                 },
+                "overlay_capture_excluded": runtime.overlay.capture_exclusion_status(),
                 "rea_tools": probe_re_tools().model_dump(),
             }
         )
@@ -2662,6 +2667,8 @@ async def control_websocket(websocket: WebSocket) -> None:
         runtime.clients.discard(websocket)
         if not runtime.clients:
             runtime.arbiter.release_ptt_if_held()
+            runtime.run_manager.input_guard.release_all_owned()
+            runtime.overlay.clear()
 
 
 if (FRONTEND_DIST_DIR / "assets").is_dir():

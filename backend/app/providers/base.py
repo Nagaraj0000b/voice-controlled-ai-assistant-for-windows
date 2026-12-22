@@ -89,6 +89,7 @@ class ProviderProfile:
     enable_prompt_injection_detection: bool = True
     named_image_refs: bool = False
     allow_server_storage: bool = False
+    media_resolution: Literal["low", "medium", "high"] | None = None
     custom_tools: tuple[dict[str, Any], ...] = ()
 
 

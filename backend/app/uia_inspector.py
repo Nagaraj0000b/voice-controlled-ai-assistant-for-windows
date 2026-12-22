@@ -51,10 +51,20 @@ UIA_SCROLL_PATTERN_ID = 10004
 UIA_TOGGLE_PATTERN_ID = 10015
 UIA_SELECTION_ITEM_PATTERN_ID = 10010
 TREE_SCOPE_DESCENDANTS = 4
+UIA_BOUNDING_RECTANGLE_PROPERTY_ID = 30001
 UIA_CONTROL_TYPE_PROPERTY_ID = 30003
-UIA_IS_OFFSCREEN_PROPERTY_ID = 30022
+UIA_NAME_PROPERTY_ID = 30005
+UIA_ACCELERATOR_KEY_PROPERTY_ID = 30006
+UIA_ACCESS_KEY_PROPERTY_ID = 30007
 UIA_IS_ENABLED_PROPERTY_ID = 30010
+UIA_AUTOMATION_ID_PROPERTY_ID = 30011
 UIA_IS_PASSWORD_PROPERTY_ID = 30019
+UIA_IS_OFFSCREEN_PROPERTY_ID = 30022
+UIA_IS_INVOKE_PATTERN_AVAILABLE_PROPERTY_ID = 30031
+UIA_IS_SCROLL_PATTERN_AVAILABLE_PROPERTY_ID = 30034
+UIA_IS_SELECTION_ITEM_PATTERN_AVAILABLE_PROPERTY_ID = 30036
+UIA_IS_TOGGLE_PATTERN_AVAILABLE_PROPERTY_ID = 30041
+UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID = 30043
 
 
 class UIAutomationEngine:
@@ -334,6 +344,23 @@ class UIAutomationEngine:
                 return receipt
         return None
 
+    def _build_cache_request(self, uia: Any, *, include_metadata: bool) -> Any:
+        """Build a UIA `CacheRequest` to fetch element properties in one COM IPC round-trip."""
+        req = uia.CreateCacheRequest()
+        req.AddProperty(UIA_NAME_PROPERTY_ID)
+        req.AddProperty(UIA_CONTROL_TYPE_PROPERTY_ID)
+        req.AddProperty(UIA_BOUNDING_RECTANGLE_PROPERTY_ID)
+        if include_metadata:
+            req.AddProperty(UIA_AUTOMATION_ID_PROPERTY_ID)
+            req.AddProperty(UIA_ACCELERATOR_KEY_PROPERTY_ID)
+            req.AddProperty(UIA_ACCESS_KEY_PROPERTY_ID)
+            req.AddProperty(UIA_IS_INVOKE_PATTERN_AVAILABLE_PROPERTY_ID)
+            req.AddProperty(UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID)
+            req.AddProperty(UIA_IS_TOGGLE_PATTERN_AVAILABLE_PROPERTY_ID)
+            req.AddProperty(UIA_IS_SELECTION_ITEM_PATTERN_AVAILABLE_PROPERTY_ID)
+            req.AddProperty(UIA_IS_SCROLL_PATTERN_AVAILABLE_PROPERTY_ID)
+        return req
+
     def inspect_hwnds(
         self,
         hwnds: list[tuple[str, int]],
@@ -343,20 +370,42 @@ class UIAutomationEngine:
         deadline_ms: float = 450.0,
         include_metadata: bool = False,
     ) -> list[dict[str, Any]]:
-        """Enumerate visible interactive controls across one or more `(source_label, hwnd)` roots."""
+        """Enumerate visible interactive controls across one or more `(source_label, hwnd)` roots.
+
+        Uses `IUIAutomationCacheRequest` + `FindAllBuildCache` when available to read
+        names, control types, bounds, metadata, and pattern flags in a single IPC pass,
+        transparently falling back to `FindAll` if the COM provider rejects caching.
+        """
         started = time.perf_counter()
         _mod, uia = self._get_uia()
         cond = self._build_interactive_condition(uia)
         needle = filter_query.strip().lower() if filter_query else None
         results: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str, int, int]] = set()
+        pattern_specs = (
+            (UIA_INVOKE_PATTERN_ID, UIA_IS_INVOKE_PATTERN_AVAILABLE_PROPERTY_ID, "invoke"),
+            (UIA_VALUE_PATTERN_ID, UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID, "value"),
+            (UIA_TOGGLE_PATTERN_ID, UIA_IS_TOGGLE_PATTERN_AVAILABLE_PROPERTY_ID, "toggle"),
+            (UIA_SELECTION_ITEM_PATTERN_ID, UIA_IS_SELECTION_ITEM_PATTERN_AVAILABLE_PROPERTY_ID, "select"),
+            (UIA_SCROLL_PATTERN_ID, UIA_IS_SCROLL_PATTERN_AVAILABLE_PROPERTY_ID, "scroll"),
+        )
 
         for source_label, hwnd in hwnds:
             if not hwnd or (time.perf_counter() - started) * 1000.0 > deadline_ms:
                 break
+            use_cache = False
+            collection = None
             try:
                 root = uia.ElementFromHandle(hwnd)
-                collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond) if root else None
+                if not root:
+                    continue
+                try:
+                    cache_req = self._build_cache_request(uia, include_metadata=include_metadata)
+                    collection = root.FindAllBuildCache(TREE_SCOPE_DESCENDANTS, cond, cache_req)
+                    use_cache = collection is not None
+                except Exception:
+                    collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond)
+                    use_cache = False
             except Exception:
                 continue
             if not collection:
@@ -368,16 +417,17 @@ class UIAutomationEngine:
                     break
                 try:
                     el = collection.GetElement(idx)
-                    raw_name = (el.CurrentName or "").strip()
+                    raw_name = ((el.CachedName if use_cache else el.CurrentName) or "").strip()
                     if not raw_name or len(raw_name) > 96:
                         continue
                     if needle and needle not in raw_name.lower():
                         continue
-                    ct_id = int(el.CurrentControlType)
+                    ct_id = int(el.CachedControlType if use_cache else el.CurrentControlType)
                     ct_name = INTERACTIVE_CONTROL_TYPES.get(ct_id, "control")
+                    rect = el.CachedBoundingRectangle if use_cache else el.CurrentBoundingRectangle
                     # Windows 11 auto-hide taskbar slides ~55px off the screen edge until hovered
                     margin = 100 if source_label == "taskbar" else 12
-                    norm = self._normalize_rect(el.CurrentBoundingRectangle, monitor, allow_edge_margin=margin)
+                    norm = self._normalize_rect(rect, monitor, allow_edge_margin=margin)
                     if norm is None:
                         continue
                     cx, cy, nw, nh = norm
@@ -395,9 +445,16 @@ class UIAutomationEngine:
                         "h": nh,
                     }
                     if include_metadata:
-                        auto_id = (getattr(el, "CurrentAutomationId", "") or "").strip()
-                        accel = (getattr(el, "CurrentAcceleratorKey", "") or "").strip()
-                        access = (getattr(el, "CurrentAccessKey", "") or "").strip()
+                        entry["element_id"] = f"el_{len(results) + 1}"
+                        entry["pixel_bounds"] = [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)]
+                        if use_cache:
+                            auto_id = (getattr(el, "CachedAutomationId", "") or "").strip()
+                            accel = (getattr(el, "CachedAcceleratorKey", "") or "").strip()
+                            access = (getattr(el, "CachedAccessKey", "") or "").strip()
+                        else:
+                            auto_id = (getattr(el, "CurrentAutomationId", "") or "").strip()
+                            accel = (getattr(el, "CurrentAcceleratorKey", "") or "").strip()
+                            access = (getattr(el, "CurrentAccessKey", "") or "").strip()
                         if auto_id:
                             entry["automation_id"] = auto_id[:64]
                         if accel:
@@ -405,15 +462,12 @@ class UIAutomationEngine:
                         if access:
                             entry["access_key"] = access[:32]
                         pats: list[str] = []
-                        for pid, pname in (
-                            (UIA_INVOKE_PATTERN_ID, "invoke"),
-                            (UIA_VALUE_PATTERN_ID, "value"),
-                            (UIA_TOGGLE_PATTERN_ID, "toggle"),
-                            (UIA_SELECTION_ITEM_PATTERN_ID, "select"),
-                            (UIA_SCROLL_PATTERN_ID, "scroll"),
-                        ):
+                        for pid, avail_prop_id, pname in pattern_specs:
                             try:
-                                if el.GetCurrentPattern(pid):
+                                if use_cache:
+                                    if bool(el.GetCachedPropertyValue(avail_prop_id)):
+                                        pats.append(pname)
+                                elif el.GetCurrentPattern(pid):
                                     pats.append(pname)
                             except Exception:
                                 pass

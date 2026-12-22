@@ -414,7 +414,11 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
         'line',
         'freehand',
         'clear',
+        'erase',
+        'batch',
       ]),
+      shape_id: z.string().max(64).optional(),
+      items: z.array(z.record(z.unknown())).max(12).optional(),
       x: z.number().int().min(0).max(1000).optional(),
       y: z.number().int().min(0).max(1000).optional(),
       x2: z.number().int().min(0).max(1000).optional(),
@@ -1111,7 +1115,7 @@ const BASE_TOOL_DECLARATIONS = [
   {
     name: 'draw_on_screen',
     description:
-      'Draw crisp, high-DPI click-through text boxes, scalable banners, labels, boxes, circles, ellipses, arrows, lines, or freehand strokes ANYWHERE on screen — including over the Windows Taskbar! For big text or a big text box, ALWAYS use action="text_box" with large normalized bounds (e.g. x=150, y=220, x2=850, y2=780) and auto_fit=true (or explicit font_size up to 240). For standalone big labels, pass a large font_size (e.g. 48..140). Use action="clear" to erase.',
+      'Draw crisp, high-DPI click-through text boxes, scalable banners, labels, boxes, circles, ellipses, arrows, lines, or freehand strokes ANYWHERE on screen — including over the Windows Taskbar! For big text or a big text box, ALWAYS use action="text_box" with large normalized bounds (e.g. x=150, y=220, x2=850, y2=780) and auto_fit=true (or explicit font_size up to 240). For standalone big labels, pass a large font_size (e.g. 48..140). Use action="batch" with items (up to 12) to paint multiple shapes in one call, action="erase" with shape_id to remove one shape, or action="clear" to erase all.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -1128,8 +1132,12 @@ const BASE_TOOL_DECLARATIONS = [
             'line',
             'freehand',
             'clear',
+            'erase',
+            'batch',
           ],
         },
+        shape_id: { type: 'STRING', description: 'Target annotation ID returned by a prior draw_on_screen call (for action="erase").' },
+        items: { type: 'ARRAY', description: 'Up to 12 shape objects to draw in one repaint (for action="batch").', items: { type: 'OBJECT' } },
         x: { type: 'INTEGER', description: 'Top-left (or center for circle/label) normalized X (0-1000).' },
         y: { type: 'INTEGER', description: 'Top-left (or center) normalized Y (0-1000; taskbar is ~955-1000).' },
         x2: { type: 'INTEGER', description: 'Bottom-right normalized X (0-1000) for text_box/rectangle/highlight_box/arrow/line/ellipse.' },
