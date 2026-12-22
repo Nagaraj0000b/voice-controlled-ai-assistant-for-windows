@@ -1,0 +1,127 @@
+{
+  "suite": "real10",
+  "mode": "offline",
+  "saved_utc": "2026-12-22T07:32:41.741925+00:00",
+  "rows": [
+    {
+      "task_id": "T01_notepad_poem",
+      "suite": "real10:T01_notepad_poem",
+      "category": "native_editor",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 0.44,
+      "p95_ms": 0.44,
+      "notes": "schema + window identity + 4-line poem readback contract"
+    },
+    {
+      "task_id": "T02_calculator_math",
+      "suite": "real10:T02_calculator_math",
+      "category": "native_app",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 66.06,
+      "p95_ms": 66.06,
+      "notes": "485 * 37 -> UIA CalculatorResults=17945 contract"
+    },
+    {
+      "task_id": "T03_youtube_search_play",
+      "suite": "real10:T03_youtube_search_play",
+      "category": "web_media",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 1.14,
+      "p95_ms": 1.14,
+      "notes": "YouTube WebSearch/OpenUrl schema + agent_browser routing verified"
+    },
+    {
+      "task_id": "T04_windows_settings_display",
+      "suite": "real10:T04_windows_settings_display",
+      "category": "os_settings",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 1.25,
+      "p95_ms": 1.25,
+      "notes": "allowlisted ms-settings:display dispatch contract"
+    },
+    {
+      "task_id": "T05_paint_draw_house",
+      "suite": "real10:T05_paint_draw_house",
+      "category": "canvas_draw",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 881.2,
+      "p95_ms": 881.2,
+      "notes": "house 3 strokes cov=1.000 stray=0.000 oob=0"
+    },
+    {
+      "task_id": "T06_screen_annotate_callout",
+      "suite": "real10:T06_screen_annotate_callout",
+      "category": "ink_overlay",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 31.84,
+      "p95_ms": 31.84,
+      "notes": "batch(2) + 720p premul BGRA + erase(1) + clear"
+    },
+    {
+      "task_id": "T07_web_research_compare",
+      "suite": "real10:T07_web_research_compare",
+      "category": "web_research",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 2.59,
+      "p95_ms": 2.59,
+      "notes": "2 in-budget laptops verified; \u20b982,500 rejected"
+    },
+    {
+      "task_id": "T08_organize_windows_snap",
+      "suite": "real10:T08_organize_windows_snap",
+      "category": "window_mgmt",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 2.73,
+      "p95_ms": 2.73,
+      "notes": "side_by_side snapped left=[0,960] right=[960,1920]"
+    },
+    {
+      "task_id": "T09_file_search_and_clipboard",
+      "suite": "real10:T09_file_search_and_clipboard",
+      "category": "files_clipboard",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 19.25,
+      "p95_ms": 19.25,
+      "notes": "found 2 match(es) incl. README.md"
+    },
+    {
+      "task_id": "T10_memory_and_screen_read",
+      "suite": "real10:T10_memory_and_screen_read",
+      "category": "memory_vision",
+      "route": "offline_harness",
+      "passed": 1,
+      "total": 1,
+      "calls": 0,
+      "p50_ms": 183.32,
+      "p95_ms": 183.32,
+      "notes": "temp MemoryStore + secret block + 720p box & diff verified"
+    }
+  ]
+}

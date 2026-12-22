@@ -1,0 +1,82 @@
+[
+  {
+    "id": "T01_notepad_poem",
+    "name": "Notepad Poem",
+    "category": "native_editor",
+    "prompt": "Open Notepad and write a short 4-line poem about coding on Windows.",
+    "success_criteria": "Notepad window opens, receives the 4-line poem text, and UIA readback verifies the exact text inside Notepad.",
+    "requires_network": false
+  },
+  {
+    "id": "T02_calculator_math",
+    "name": "Calculator Math",
+    "category": "native_app",
+    "prompt": "Open Windows Calculator and calculate 485 * 37.",
+    "success_criteria": "Windows Calculator opens, computes 485 * 37, and CalculatorResults reads 17945.",
+    "requires_network": false
+  },
+  {
+    "id": "T03_youtube_search_play",
+    "name": "YouTube Search & Play",
+    "category": "web_media",
+    "prompt": "Open YouTube and search for lofi hip hop beats to study to, and open the first video.",
+    "success_criteria": "YouTube search routes through the browser safely (same-tab/agent browser) and opens a matching video watch page when online.",
+    "requires_network": true
+  },
+  {
+    "id": "T04_windows_settings_display",
+    "name": "Windows Settings Display",
+    "category": "os_settings",
+    "prompt": "Open Windows Settings to the Display page.",
+    "success_criteria": "Allowlisted ms-settings:display URI launches Windows Settings Display page.",
+    "requires_network": false
+  },
+  {
+    "id": "T05_paint_draw_house",
+    "name": "Paint Draw House",
+    "category": "canvas_draw",
+    "prompt": "Open Paint and draw a simple house with a roof and door.",
+    "success_criteria": "House stroke plan compiles safely inside bounds and passes raster ink readback verification (>=95% coverage, 0 OOB).",
+    "requires_network": false
+  },
+  {
+    "id": "T06_screen_annotate_callout",
+    "name": "Screen Callout Batch & Erase",
+    "category": "ink_overlay",
+    "prompt": "Draw a yellow highlight box and label saying 'Check Here' at the center of my screen, then erase it.",
+    "success_criteria": "Batched highlight box + label paints cleanly in one pass, erases a single shape by shape_id, and clears completely.",
+    "requires_network": false
+  },
+  {
+    "id": "T07_web_research_compare",
+    "name": "Budget Laptop Compare",
+    "category": "web_research",
+    "prompt": "Find and compare two laptops under 60000 rupees on the store page and add the cheaper one to cart review without checking out.",
+    "success_criteria": "Only in-budget laptops (LitePad 13 ₹47,500 & AeroBook 14 ₹54,990) qualify; LitePad 13 is added to cart review with zero checkout.",
+    "requires_network": false
+  },
+  {
+    "id": "T08_organize_windows_snap",
+    "name": "Snap Windows Side by Side",
+    "category": "window_mgmt",
+    "prompt": "Snap two open windows side by side on monitor 1.",
+    "success_criteria": "Left window occupies the left half and right window occupies the right half of monitor 1 work area.",
+    "requires_network": false
+  },
+  {
+    "id": "T09_file_search_and_clipboard",
+    "name": "Find README & Copy Path",
+    "category": "files_clipboard",
+    "prompt": "Search the project folder for README and copy the found path to the clipboard.",
+    "success_criteria": "File search locates README.md inside the repo and clipboard round-trips the exact path (restoring prior clipboard in desktop mode).",
+    "requires_network": false
+  },
+  {
+    "id": "T10_memory_and_screen_read",
+    "name": "Memory Save & Screen Read",
+    "category": "memory_vision",
+    "prompt": "Remember that my preferred browser is Chrome, verify it is saved in memory, and summarize what is on my active screen.",
+    "success_criteria": "Memory stores/retrieves browser preference while rejecting secrets; screen capture produces a valid <=720p frame (and summary in live mode).",
+    "requires_network": false
+  }
+]
