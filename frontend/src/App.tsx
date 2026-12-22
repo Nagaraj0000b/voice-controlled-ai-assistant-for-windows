@@ -5,6 +5,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { PillAction } from './types/electron';
 import { ApprovalStrip } from './components/ApprovalStrip';
 import { CommandSheet, type SheetTab } from './components/CommandSheet';
 import { PillBar } from './components/PillBar';
@@ -288,8 +289,6 @@ export function App() {
   allowServerStorageRef.current = allowServerStorage;
   const credentialIdRef = useRef(credentialId);
   credentialIdRef.current = credentialId;
-  const expandedRef = useRef(expanded);
-  expandedRef.current = expanded;
 
   const runStoreRef = useRef<RunStore>(new RunStore());
   const cursorStoreRef = useRef<CursorStore>(new CursorStore());
@@ -306,10 +305,6 @@ export function App() {
   const bridgeRef = useRef<WindowsBridgeClient | null>(null);
   const geminiRef = useRef<GeminiLiveController | null>(null);
   const audioRef = useRef<LiveAudioEngine | null>(null);
-
-  useEffect(() => {
-    void window.pillBridge?.setExpanded(expanded);
-  }, [expanded]);
 
   useEffect(() => {
     void window.pillBridge?.setAlertMode(pendingApprovals.length > 0);
@@ -694,13 +689,11 @@ export function App() {
       liveCallByRequestIdRef.current.set(requestId, call.id);
       requestIdByLiveCallRef.current.set(call.id, requestId);
 
-      let wasExpandedBeforeCU = false;
       if (isInteractiveAutomation && !activeAutomationRequestRef.current) {
         activeAutomationRequestRef.current = requestId;
         setComputerUseActive(true);
-        if (isElectron && expandedRef.current) {
-          wasExpandedBeforeCU = true;
-          setExpanded(false);
+        if (isElectron && document.visibilityState === 'visible') {
+          void window.pillBridge?.minimizeDashboard();
         }
       }
 
@@ -737,7 +730,6 @@ export function App() {
           setComputerUseActive(false);
           activeCuRunRef.current = null;
           setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
-          if (wasExpandedBeforeCU) setExpanded(true);
         }
         if (
           call.name === 'memory_manage' ||
@@ -847,7 +839,6 @@ export function App() {
           setComputerUseActive(false);
           activeCuRunRef.current = null;
           setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
-          if (wasExpandedBeforeCU) setExpanded(true);
         }
         if (
           call.name === 'memory_manage' ||
@@ -1648,47 +1639,416 @@ export function App() {
   }, [approvalVoiceId, approvalVoiceDescription]);
   const alignClass = dockPosition === 'bottom' ? 'flex-col-reverse justify-start' : 'flex-col justify-start';
 
+  const cancelActiveTask = () => {
+    bridgeRef.current?.cancelComputerUse({ requestId: activeAutomationRequestRef.current ?? undefined });
+    activeAutomationRequestRef.current = null;
+    setComputerUseActive(false);
+    activeCuRunRef.current = null;
+    setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+    setActiveToolVerb(null);
+  };
+  const resumePreempt = () => {
+    bridgeRef.current?.resumePreempt();
+    setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+  };
+  const rearm = () => {
+    bridgeRef.current?.rearmEmergencyStop();
+    setEmergencyStopped(false);
+  };
+
+  const pillActionRef = useRef<(action: PillAction) => void>(() => {});
+  pillActionRef.current = (action) => {
+    switch (action.type) {
+      case 'start-stop': handleStartStop(); break;
+      case 'mute': handleToggleMute(); break;
+      case 'ptt-down': handlePttDown(); break;
+      case 'ptt-up': handlePttUp(); break;
+      case 'vision': handleToggleVision(); break;
+      case 'cancel': cancelActiveTask(); break;
+      case 'resume': resumePreempt(); break;
+      case 'rearm': rearm(); break;
+      case 'deny': if (activeApproval?.callId === action.callId) handleDenyAction(action.callId); break;
+    }
+  };
+
   useEffect(() => {
     const bridge = window.pillBridge;
     if (!bridge) return;
-    const publish = () => bridge.publishDashboardState({
-      connectionState,
-      bridgeConnected,
-      computerUseActive,
-      messages: feed.filter((item) => item.kind !== 'tool').slice(-120).map((item) => ({
-        id: item.id,
-        kind: item.kind,
-        text: 'text' in item ? item.text.slice(-50000) : '',
-        timestamp: item.timestamp,
-      })),
-      approval: activeApproval ? { label: activeApproval.toolName.replace(/[_:]/g, ' ').slice(0, 500) } : null,
+    const offAction = bridge.onPillAction((action) => pillActionRef.current(action));
+    const offBlur = bridge.onDashboardBlur(() => bridgeRef.current?.setPillTextFocused(false));
+    const timer = window.setInterval(() => {
+      bridge.publishPillMeter({
+        mic: Math.min(1, Math.max(0, micRmsRef.current)),
+        speaker: Math.min(1, Math.max(0, speakerRmsRef.current)),
+        speaking: isSpeakingRef.current,
+      });
+    }, 80);
+    return () => { offAction(); offBlur(); window.clearInterval(timer); };
+  }, []);
+
+  useEffect(() => {
+    window.pillBridge?.publishPillState({
+      connectionState, interactionStatus,
+      activeToolVerb: activeToolVerb?.slice(0, 500) ?? null,
+      computerUseActive, preemptState, bridgeConnected,
+      hasApiKey: Boolean(apiKey.trim() || credentialId), micMuted, triggerMode, pttActive,
+      dockPosition,
+      ttfaMs: metrics.ttfaMs, lastToolMs: metrics.lastToolMs,
+      screenStreamActive, emergencyStopped,
+      approval: activeApproval ? {
+        ...activeApproval,
+        args: { reason: typeof activeApproval.args.reason === 'string' ? activeApproval.args.reason.slice(0, 500) : undefined },
+      } : null,
+      voiceStatus: voiceApprovalStatus ? { state: voiceApprovalStatus.state, message: voiceApprovalStatus.message?.slice(0, 500) } : null,
     });
-    const offRequest = bridge.onDashboardRequest(publish);
-    const offAction = bridge.onDashboardAction((action) => {
-      if (action.type === 'focus') bridgeRef.current?.setPillTextFocused(action.focused);
-      if (action.type === 'setup') { setExpanded(true); setActiveTab('setup'); }
-      if (action.type === 'toggle-session') handleStartStopRef.current();
-      if (action.type !== 'send') return;
-      const txt = action.text.trim();
-      if (!txt || (!computerUseActive && connectionState !== 'live' && connectionState !== 'resuming')) return;
-      appendTranscriptChunk('user', txt);
-      if (activeApproval) {
-        const decision = classifyTypedApprovalText(txt);
-        if (decision === 'approve') { handleApproveAction(activeApproval.callId); return; }
-        if (decision === 'deny') { handleDenyAction(activeApproval.callId); return; }
-      }
-      if (computerUseActive && activeCuRunRef.current) {
-        const { runId, revision } = activeCuRunRef.current;
-        bridgeRef.current?.steerComputerUse(runId, revision, txt);
-        activeCuRunRef.current = { runId, revision: revision + 1 };
-        appendSystemNotice('Sent live steering update to active task.');
-        return;
-      }
-      geminiRef.current?.sendText(txt);
-    });
-    publish();
-    return () => { offRequest(); offAction(); };
-  }, [connectionState, bridgeConnected, computerUseActive, feed, activeApproval, appendTranscriptChunk, appendSystemNotice]);
+  }, [connectionState, interactionStatus, activeToolVerb, computerUseActive, preemptState, bridgeConnected, apiKey, credentialId,
+    micMuted, triggerMode, pttActive, dockPosition, metrics.ttfaMs, metrics.lastToolMs, screenStreamActive, emergencyStopped, activeApproval, voiceApprovalStatus]);
+
+  const commandSheet = (
+    <CommandSheet
+      dashboard={isElectron}
+      activeTab={activeTab}
+      onTabChange={setActiveTab}
+      connectionState={connectionState}
+      connectionError={connectionError}
+      bridgeConnected={bridgeConnected}
+      metrics={metrics}
+      feed={feed}
+      onClearFeed={() => setFeed([])}
+      textDraft={textDraft}
+      onTextDraftChange={setTextDraft}
+      onTextFocusChange={(focused) => bridgeRef.current?.setPillTextFocused(focused)}
+      textInputFocusNonce={textInputFocusNonce}
+      computerUseActive={computerUseActive}
+      budgetToast={budgetToast}
+      onDismissBudgetToast={() => setBudgetToast(null)}
+      onPauseForBudget={() => {
+        setBudgetToast(null);
+        bridgeRef.current?.cancelComputerUse({ reason: 'budget_pause' });
+        setComputerUseActive(false);
+        appendSystemNotice('Paused task at session budget checkpoint.');
+      }}
+      onSendText={(txt) => {
+        appendTranscriptChunk('user', txt);
+        if (activeApproval) {
+          const typedDecision = classifyTypedApprovalText(txt);
+          if (typedDecision === 'approve') {
+            handleApproveAction(activeApproval.callId);
+            return;
+          }
+          if (typedDecision === 'deny') {
+            handleDenyAction(activeApproval.callId);
+            return;
+          }
+        }
+        if (computerUseActive && activeCuRunRef.current) {
+          const { runId, revision } = activeCuRunRef.current;
+          bridgeRef.current?.steerComputerUse(runId, revision, txt);
+          activeCuRunRef.current = { runId, revision: revision + 1 };
+          appendSystemNotice('Sent live steering update to active task.');
+          return;
+        }
+        geminiRef.current?.sendText(txt);
+      }}
+      windows={windows}
+      volumePercent={volumePercent}
+      isMuted={isMuted}
+      onVolumeChange={(pct) => {
+        setVolumePercent(pct);
+        setIsMuted(pct === 0);
+        bridgeRef.current?.setVolume(pct);
+      }}
+      onRefreshWindows={() => bridgeRef.current?.requestWindowsSnapshot()}
+      onFocusWindow={(hwnd) => {
+        void bridgeRef.current?.executeTool('focus_window', { hwnd }).then(() => {
+          bridgeRef.current?.requestWindowsSnapshot();
+        });
+      }}
+      onSnapWindow={(hwnd, action) => {
+        void bridgeRef.current?.executeTool('manage_window', { hwnd, action }).then(() => {
+          bridgeRef.current?.requestWindowsSnapshot();
+        });
+      }}
+      onCloseWindow={(hwnd) => {
+        void bridgeRef.current?.executeTool('close_window', { hwnd }).then(() => {
+          bridgeRef.current?.requestWindowsSnapshot();
+        });
+      }}
+      monitors={monitors}
+      selectedMonitor={selectedMonitor}
+      onSelectMonitor={(idx) => {
+        setSelectedMonitor(idx);
+        geminiRef.current?.updateMonitorContext(idx);
+        if (screenStreamActive) bridgeRef.current?.startScreenStream(idx, screenFpsRef.current);
+      }}
+      screenStreamActive={screenStreamActive}
+      onToggleScreenStream={handleToggleVision}
+      screenFps={screenFps}
+      onScreenFpsChange={(fps) => {
+        setScreenFps(fps);
+        if (screenStreamActive) bridgeRef.current?.startScreenStream(selectedMonitorRef.current, fps);
+      }}
+      proactiveVideo={proactiveVideo}
+      onProactiveVideoChange={setProactiveVideo}
+      onCaptureScreen={() => bridgeRef.current?.captureScreen(selectedMonitor)}
+      onInspectUi={() => void handleInspectUi()}
+      onClearOverlay={() => bridgeRef.current?.clearOverlay()}
+      uiaElements={uiaElements}
+      latestFrameBase64={latestFrameBase64}
+      apiKey={apiKey}
+      onApiKeyChange={setApiKey}
+      rememberKey={rememberKey}
+      onRememberKeyChange={setRememberKey}
+      useEphemeralTokens={useEphemeralTokens}
+      onUseEphemeralTokensChange={setUseEphemeralTokens}
+      keyStatus={keyStatus}
+      keyStatusMessage={keyStatusMessage}
+      onVerifyKey={() => void handleVerifyKey()}
+      model={model}
+      onModelChange={setModel}
+      computerUseModel={computerUseModel}
+      onComputerUseModelChange={setComputerUseModel}
+      cuProvider={cuProvider}
+      onCuProviderChange={setCuProvider}
+      cuSpeedMode={cuSpeedMode}
+      onCuSpeedModeChange={setCuSpeedMode}
+      allowServerStorage={allowServerStorage}
+      onAllowServerStorageChange={setAllowServerStorage}
+      telemetry={telemetry}
+      workflows={workflows}
+      onRunWorkflow={(wf) => {
+        if (wf.tool_shortcut === 'open_agent_tab') {
+          setActiveTab('agent');
+          return;
+        }
+        if (wf.tool_shortcut === 'organize_windows') {
+          void bridgeRef.current?.executeTool('organize_windows', { layout: 'side_by_side' });
+          return;
+        }
+        if (wf.tool_shortcut === 'open_windows_setting') {
+          void bridgeRef.current?.executeTool('open_windows_setting', { page: 'home' });
+          return;
+        }
+        if (wf.tool_shortcut === 'inspect_app_capabilities') {
+          void bridgeRef.current
+            ?.inspectAppCard(undefined, false)
+            .then((res) => {
+              setMemoryStats(res.stats);
+              refreshMemoryList();
+              const proc = String(res.report.process_name ?? 'app');
+              const stack = String(res.report.ui_stack ?? 'unknown');
+              appendSystemNotice(`Mapped App Card: ${proc} (${stack})`);
+            })
+            .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+          return;
+        }
+        if (connectionState === 'live' || connectionState === 'resuming') {
+          appendTranscriptChunk('user', wf.prompt);
+          geminiRef.current?.sendText(wf.prompt);
+        } else {
+          appendSystemNotice(`Start Live session to run "${wf.label}".`);
+        }
+      }}
+      onCreateWorkflow={(input) => {
+        void bridgeRef.current?.createWorkflow(input).then((created) => {
+          setWorkflows((prev) => [...prev, created]);
+        }).catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+      }}
+      onDeleteWorkflow={(id) => {
+        void bridgeRef.current?.deleteWorkflow(id).then(() => {
+          setWorkflows((prev) => prev.filter((w) => w.id !== id));
+        });
+      }}
+      agentBrowserAvailable={agentBrowserAvailable}
+      surfaceState={surfaceState}
+      cursorState={cursorState}
+      agentPreviewBase64={agentPreviewBase64}
+      agentPreviewFrameId={agentPreviewFrameId}
+      agentLastEffect={agentLastEffect}
+      onAgentPause={() => {
+        bridgeRef.current?.pauseRun();
+        cursorStoreRef.current.setPaused(true, false);
+        setSurfaceState(cursorStoreRef.current.getSurface());
+        setCursorState(cursorStoreRef.current.getCursor());
+      }}
+      onAgentResume={() => {
+        bridgeRef.current?.resumeRun();
+        cursorStoreRef.current.setPaused(false, false);
+        setSurfaceState(cursorStoreRef.current.getSurface());
+      }}
+      onAgentTakeOver={() => {
+        bridgeRef.current?.takeOverSurface();
+        cursorStoreRef.current.setPaused(true, true);
+        setSurfaceState(cursorStoreRef.current.getSurface());
+        setCursorState(cursorStoreRef.current.getCursor());
+      }}
+      onAgentReturnControl={() => {
+        bridgeRef.current?.returnSurfaceControl();
+        cursorStoreRef.current.setPaused(false, false);
+        setSurfaceState(cursorStoreRef.current.getSurface());
+      }}
+      onAgentStop={() => {
+        bridgeRef.current?.cancelComputerUse({ reason: 'agent_view_stop' });
+        cursorStoreRef.current.reset();
+        setSurfaceState(null);
+        setCursorState(null);
+      }}
+      emergencyStopped={emergencyStopped}
+      onRearmEmergencyStop={() => {
+        bridgeRef.current?.rearmEmergencyStop();
+        setEmergencyStopped(false);
+      }}
+      voices={voices}
+      selectedVoice={selectedVoice}
+      onSelectVoice={setSelectedVoice}
+      reasoningLevel={reasoningLevel}
+      onReasoningLevelChange={setReasoningLevel}
+      vadSpeed={vadSpeed}
+      onVadSpeedChange={setVadSpeed}
+      triggerMode={triggerMode}
+      onTriggerModeChange={setTriggerMode}
+      safetyMode={safetyMode}
+      onSafetyModeChange={setSafetyMode}
+      enableGoogleSearch={enableGoogleSearch}
+      onEnableGoogleSearchChange={setEnableGoogleSearch}
+      dockPosition={dockPosition}
+      onDockPositionChange={setDockPosition}
+      preferences={preferences}
+      onUpdatePreferences={handleUpdatePreferences}
+      memoryItems={memoryItems}
+      memoryStats={memoryStats}
+      reaTools={reaTools}
+      onRefreshMemory={refreshMemoryList}
+      onDeleteMemoryItem={(id) => {
+        void bridgeRef.current?.deleteMemory(id).then((st) => {
+          if (st) setMemoryStats(st);
+          setMemoryItems((prev) => prev.filter((item) => item.id !== id));
+        });
+      }}
+      onResetMemory={(scope: MemoryResetScope) => {
+        void bridgeRef.current
+          ?.resetMemory(scope)
+          .then((res) => {
+            setMemoryStats(res.stats);
+            refreshMemoryList();
+            appendSystemNotice(`Reset memory (${scope}): removed ${res.deleted_count} item(s).`);
+          })
+          .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+      }}
+      onInspectActiveApp={() => {
+        void bridgeRef.current
+          ?.inspectAppCard(undefined, true)
+          .then((res) => {
+            setMemoryStats(res.stats);
+            refreshMemoryList();
+            appendSystemNotice(
+              `Saved App Card for ${String(res.report.process_name ?? 'active app')} (${String(res.report.ui_stack ?? 'unknown')})`
+            );
+          })
+          .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+      }}
+      errorLessons={errorLessons}
+      playbooks={playbooks}
+      onDeleteLesson={(id) => {
+        void bridgeRef.current?.deleteErrorLesson(id).then(() => {
+          setErrorLessons((prev) => prev.filter((l) => l.id !== id));
+        });
+      }}
+      onRunPlaybook={(id) => {
+        void bridgeRef.current
+          ?.runPlaybook(id)
+          .then((res) => {
+            appendSystemNotice(res.summary || 'Playbook executed.');
+            refreshMemoryList();
+          })
+          .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+      }}
+      onPromotePlaybook={(id) => {
+        void bridgeRef.current
+          ?.promotePlaybook(id)
+          .then((saved) => {
+            setRoutines((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+            appendSystemNotice(`Promoted to One-Voice Routine "${saved.name}".`);
+          })
+          .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+      }}
+      onDeletePlaybook={(id) => {
+        void bridgeRef.current?.deletePlaybook(id).then(() => {
+          setPlaybooks((prev) => prev.filter((p) => p.id !== id));
+        });
+      }}
+      browserExtStatus={browserExtStatus}
+      onRefreshBrowserExt={() => {
+        void bridgeRef.current?.getBrowserExtStatus().then((st) => {
+          if (st) setBrowserExtStatus(st);
+        });
+      }}
+      onRotateBrowserExtToken={() => {
+        void bridgeRef.current
+          ?.rotateBrowserExtToken()
+          .then((st) => {
+            setBrowserExtStatus(st);
+            appendSystemNotice('Rotated Browser Companion pairing token.');
+          })
+          .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+      }}
+      routines={routines}
+      onRunRoutine={(id) => {
+        void bridgeRef.current
+          ?.runRoutine(id)
+          .then((res) => appendSystemNotice(res.summary || 'Routine completed.'))
+          .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+      }}
+      onCreateQuickRoutine={(name, steps: RoutineStep[]) => {
+        void bridgeRef.current
+          ?.saveRoutine({ name, steps })
+          .then((saved) => {
+            setRoutines((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+            appendSystemNotice(`Saved routine "${saved.name}".`);
+          })
+          .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
+      }}
+      onDeleteRoutine={(id) => {
+        void bridgeRef.current?.deleteRoutine(id).then(() => {
+          setRoutines((prev) => prev.filter((r) => r.id !== id));
+        });
+      }}
+      autostartEnabled={autostartEnabled}
+      onToggleAutostart={(enabled) => {
+        void window.pillBridge?.setAutostart?.(enabled).then((res) => {
+          if (res) setAutostartEnabled(res.enabled);
+          appendSystemNotice(res?.enabled ? 'Enabled silent Start with Windows.' : 'Disabled Start with Windows.');
+        });
+      }}
+      onInstallShortcuts={() => {
+        void window.pillBridge?.installShortcuts?.().then((res) => {
+          appendSystemNotice(res?.ok ? 'Installed Start Menu & Desktop shortcuts.' : (res?.message || 'Shortcut install failed.'));
+        });
+      }}
+      onEmergencyStop={handleEmergencyStop}
+      onQuit={() => void window.pillBridge?.quit()}
+    />
+  );
+
+  if (isElectron) {
+    const isLive = connectionState === 'live' || connectionState === 'resuming';
+    return (
+      <main className="flex h-full w-full flex-col gap-2 bg-[#182126] p-2.5">
+        <header className="flex items-center justify-between gap-3 px-2 pb-1 text-[#eef5f4]">
+          <div className="min-w-0">
+            <strong className="block text-[15px]">Gemini Live</strong>
+            <span className="text-xs text-[#a8bcbf]">{bridgeConnected ? connectionState : 'Bridge disconnected'}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={handleStartStop} disabled={connectionState === 'connecting'} className="rounded-md border border-white/15 px-2.5 py-1.5 text-xs hover:bg-white/10 disabled:opacity-50">{isLive ? 'End session' : 'Start session'}</button>
+            <button type="button" aria-label="Minimize dashboard" title="Minimize dashboard" onClick={() => void window.pillBridge?.minimizeDashboard()} className="rounded-md px-3 py-1 text-lg leading-none hover:bg-white/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-300">−</button>
+          </div>
+        </header>
+        {activeApproval && <ApprovalStrip approval={activeApproval} voiceStatus={voiceApprovalStatus} micRmsRef={micRmsRef} onDeny={handleDenyAction} />}
+        <div className="min-h-0 flex-1">{commandSheet}</div>
+      </main>
+    );
+  }
 
   return (
     <div
@@ -1725,26 +2085,13 @@ export function App() {
           setExpanded(true);
           setActiveTab('setup');
         }}
-        onCancelComputerUse={() => {
-          bridgeRef.current?.cancelComputerUse({ requestId: activeAutomationRequestRef.current ?? undefined });
-          activeAutomationRequestRef.current = null;
-          setComputerUseActive(false);
-          activeCuRunRef.current = null;
-          setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
-          setActiveToolVerb(null);
-        }}
-        onResumePreempt={() => {
-          bridgeRef.current?.resumePreempt();
-          setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
-        }}
-        onRearmEmergencyStop={() => {
-          bridgeRef.current?.rearmEmergencyStop();
-          setEmergencyStopped(false);
-        }}
+        onCancelComputerUse={cancelActiveTask}
+        onResumePreempt={resumePreempt}
+        onRearmEmergencyStop={rearm}
         onHidePill={isElectron ? () => void window.pillBridge?.hide() : undefined}
       />
 
-      {activeApproval && !expanded && (
+      {activeApproval && (isElectron || !expanded) && (
         <ApprovalStrip
           approval={activeApproval}
           voiceStatus={voiceApprovalStatus}
@@ -1753,7 +2100,7 @@ export function App() {
         />
       )}
 
-      {expanded && (
+      {!isElectron && expanded && (
         <div className="flex flex-col items-center gap-2">
           {activeApproval && (
             <ApprovalStrip
@@ -1763,330 +2110,10 @@ export function App() {
               onDeny={handleDenyAction}
             />
           )}
-          <CommandSheet
-            activeTab={activeTab}
-            onTabChange={setActiveTab}
-            connectionState={connectionState}
-            connectionError={connectionError}
-            bridgeConnected={bridgeConnected}
-            metrics={metrics}
-            feed={feed}
-            onClearFeed={() => setFeed([])}
-            textDraft={textDraft}
-            onTextDraftChange={setTextDraft}
-            onTextFocusChange={(focused) => bridgeRef.current?.setPillTextFocused(focused)}
-            textInputFocusNonce={textInputFocusNonce}
-            computerUseActive={computerUseActive}
-            budgetToast={budgetToast}
-            onDismissBudgetToast={() => setBudgetToast(null)}
-            onPauseForBudget={() => {
-              setBudgetToast(null);
-              bridgeRef.current?.cancelComputerUse({ reason: 'budget_pause' });
-              setComputerUseActive(false);
-              appendSystemNotice('Paused task at session budget checkpoint.');
-            }}
-            onSendText={(txt) => {
-              appendTranscriptChunk('user', txt);
-              if (activeApproval) {
-                const typedDecision = classifyTypedApprovalText(txt);
-                if (typedDecision === 'approve') {
-                  handleApproveAction(activeApproval.callId);
-                  return;
-                }
-                if (typedDecision === 'deny') {
-                  handleDenyAction(activeApproval.callId);
-                  return;
-                }
-              }
-              if (computerUseActive && activeCuRunRef.current) {
-                const { runId, revision } = activeCuRunRef.current;
-                bridgeRef.current?.steerComputerUse(runId, revision, txt);
-                activeCuRunRef.current = { runId, revision: revision + 1 };
-                appendSystemNotice('Sent live steering update to active task.');
-                return;
-              }
-              geminiRef.current?.sendText(txt);
-            }}
-            windows={windows}
-            volumePercent={volumePercent}
-            isMuted={isMuted}
-            onVolumeChange={(pct) => {
-              setVolumePercent(pct);
-              setIsMuted(pct === 0);
-              bridgeRef.current?.setVolume(pct);
-            }}
-            onRefreshWindows={() => bridgeRef.current?.requestWindowsSnapshot()}
-            onFocusWindow={(hwnd) => {
-              void bridgeRef.current?.executeTool('focus_window', { hwnd }).then(() => {
-                bridgeRef.current?.requestWindowsSnapshot();
-              });
-            }}
-            onSnapWindow={(hwnd, action) => {
-              void bridgeRef.current?.executeTool('manage_window', { hwnd, action }).then(() => {
-                bridgeRef.current?.requestWindowsSnapshot();
-              });
-            }}
-            onCloseWindow={(hwnd) => {
-              void bridgeRef.current?.executeTool('close_window', { hwnd }).then(() => {
-                bridgeRef.current?.requestWindowsSnapshot();
-              });
-            }}
-            monitors={monitors}
-            selectedMonitor={selectedMonitor}
-            onSelectMonitor={(idx) => {
-              setSelectedMonitor(idx);
-              geminiRef.current?.updateMonitorContext(idx);
-              if (screenStreamActive) bridgeRef.current?.startScreenStream(idx, screenFpsRef.current);
-            }}
-            screenStreamActive={screenStreamActive}
-            onToggleScreenStream={handleToggleVision}
-            screenFps={screenFps}
-            onScreenFpsChange={(fps) => {
-              setScreenFps(fps);
-              if (screenStreamActive) bridgeRef.current?.startScreenStream(selectedMonitorRef.current, fps);
-            }}
-            proactiveVideo={proactiveVideo}
-            onProactiveVideoChange={setProactiveVideo}
-            onCaptureScreen={() => bridgeRef.current?.captureScreen(selectedMonitor)}
-            onInspectUi={() => void handleInspectUi()}
-            onClearOverlay={() => bridgeRef.current?.clearOverlay()}
-            uiaElements={uiaElements}
-            latestFrameBase64={latestFrameBase64}
-            apiKey={apiKey}
-            onApiKeyChange={setApiKey}
-            rememberKey={rememberKey}
-            onRememberKeyChange={setRememberKey}
-            useEphemeralTokens={useEphemeralTokens}
-            onUseEphemeralTokensChange={setUseEphemeralTokens}
-            keyStatus={keyStatus}
-            keyStatusMessage={keyStatusMessage}
-            onVerifyKey={() => void handleVerifyKey()}
-            model={model}
-            onModelChange={setModel}
-            computerUseModel={computerUseModel}
-            onComputerUseModelChange={setComputerUseModel}
-            cuProvider={cuProvider}
-            onCuProviderChange={setCuProvider}
-            cuSpeedMode={cuSpeedMode}
-            onCuSpeedModeChange={setCuSpeedMode}
-            allowServerStorage={allowServerStorage}
-            onAllowServerStorageChange={setAllowServerStorage}
-            telemetry={telemetry}
-            workflows={workflows}
-            onRunWorkflow={(wf) => {
-              if (wf.tool_shortcut === 'open_agent_tab') {
-                setActiveTab('agent');
-                return;
-              }
-              if (wf.tool_shortcut === 'organize_windows') {
-                void bridgeRef.current?.executeTool('organize_windows', { layout: 'side_by_side' });
-                return;
-              }
-              if (wf.tool_shortcut === 'open_windows_setting') {
-                void bridgeRef.current?.executeTool('open_windows_setting', { page: 'home' });
-                return;
-              }
-              if (wf.tool_shortcut === 'inspect_app_capabilities') {
-                void bridgeRef.current
-                  ?.inspectAppCard(undefined, false)
-                  .then((res) => {
-                    setMemoryStats(res.stats);
-                    refreshMemoryList();
-                    const proc = String(res.report.process_name ?? 'app');
-                    const stack = String(res.report.ui_stack ?? 'unknown');
-                    appendSystemNotice(`Mapped App Card: ${proc} (${stack})`);
-                  })
-                  .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
-                return;
-              }
-              if (connectionState === 'live' || connectionState === 'resuming') {
-                appendTranscriptChunk('user', wf.prompt);
-                geminiRef.current?.sendText(wf.prompt);
-              } else {
-                appendSystemNotice(`Start Live session to run "${wf.label}".`);
-              }
-            }}
-            onCreateWorkflow={(input) => {
-              void bridgeRef.current?.createWorkflow(input).then((created) => {
-                setWorkflows((prev) => [...prev, created]);
-              }).catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
-            }}
-            onDeleteWorkflow={(id) => {
-              void bridgeRef.current?.deleteWorkflow(id).then(() => {
-                setWorkflows((prev) => prev.filter((w) => w.id !== id));
-              });
-            }}
-            agentBrowserAvailable={agentBrowserAvailable}
-            surfaceState={surfaceState}
-            cursorState={cursorState}
-            agentPreviewBase64={agentPreviewBase64}
-            agentPreviewFrameId={agentPreviewFrameId}
-            agentLastEffect={agentLastEffect}
-            onAgentPause={() => {
-              bridgeRef.current?.pauseRun();
-              cursorStoreRef.current.setPaused(true, false);
-              setSurfaceState(cursorStoreRef.current.getSurface());
-              setCursorState(cursorStoreRef.current.getCursor());
-            }}
-            onAgentResume={() => {
-              bridgeRef.current?.resumeRun();
-              cursorStoreRef.current.setPaused(false, false);
-              setSurfaceState(cursorStoreRef.current.getSurface());
-            }}
-            onAgentTakeOver={() => {
-              bridgeRef.current?.takeOverSurface();
-              cursorStoreRef.current.setPaused(true, true);
-              setSurfaceState(cursorStoreRef.current.getSurface());
-              setCursorState(cursorStoreRef.current.getCursor());
-            }}
-            onAgentReturnControl={() => {
-              bridgeRef.current?.returnSurfaceControl();
-              cursorStoreRef.current.setPaused(false, false);
-              setSurfaceState(cursorStoreRef.current.getSurface());
-            }}
-            onAgentStop={() => {
-              bridgeRef.current?.cancelComputerUse({ reason: 'agent_view_stop' });
-              cursorStoreRef.current.reset();
-              setSurfaceState(null);
-              setCursorState(null);
-            }}
-            emergencyStopped={emergencyStopped}
-            onRearmEmergencyStop={() => {
-              bridgeRef.current?.rearmEmergencyStop();
-              setEmergencyStopped(false);
-            }}
-            voices={voices}
-            selectedVoice={selectedVoice}
-            onSelectVoice={setSelectedVoice}
-            reasoningLevel={reasoningLevel}
-            onReasoningLevelChange={setReasoningLevel}
-            vadSpeed={vadSpeed}
-            onVadSpeedChange={setVadSpeed}
-            triggerMode={triggerMode}
-            onTriggerModeChange={setTriggerMode}
-            safetyMode={safetyMode}
-            onSafetyModeChange={setSafetyMode}
-            enableGoogleSearch={enableGoogleSearch}
-            onEnableGoogleSearchChange={setEnableGoogleSearch}
-            dockPosition={dockPosition}
-            onDockPositionChange={setDockPosition}
-            preferences={preferences}
-            onUpdatePreferences={handleUpdatePreferences}
-            memoryItems={memoryItems}
-            memoryStats={memoryStats}
-            reaTools={reaTools}
-            onRefreshMemory={refreshMemoryList}
-            onDeleteMemoryItem={(id) => {
-              void bridgeRef.current?.deleteMemory(id).then((st) => {
-                if (st) setMemoryStats(st);
-                setMemoryItems((prev) => prev.filter((item) => item.id !== id));
-              });
-            }}
-            onResetMemory={(scope: MemoryResetScope) => {
-              void bridgeRef.current
-                ?.resetMemory(scope)
-                .then((res) => {
-                  setMemoryStats(res.stats);
-                  refreshMemoryList();
-                  appendSystemNotice(`Reset memory (${scope}): removed ${res.deleted_count} item(s).`);
-                })
-                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
-            }}
-            onInspectActiveApp={() => {
-              void bridgeRef.current
-                ?.inspectAppCard(undefined, true)
-                .then((res) => {
-                  setMemoryStats(res.stats);
-                  refreshMemoryList();
-                  appendSystemNotice(
-                    `Saved App Card for ${String(res.report.process_name ?? 'active app')} (${String(res.report.ui_stack ?? 'unknown')})`
-                  );
-                })
-                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
-            }}
-            errorLessons={errorLessons}
-            playbooks={playbooks}
-            onDeleteLesson={(id) => {
-              void bridgeRef.current?.deleteErrorLesson(id).then(() => {
-                setErrorLessons((prev) => prev.filter((l) => l.id !== id));
-              });
-            }}
-            onRunPlaybook={(id) => {
-              void bridgeRef.current
-                ?.runPlaybook(id)
-                .then((res) => {
-                  appendSystemNotice(res.summary || 'Playbook executed.');
-                  refreshMemoryList();
-                })
-                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
-            }}
-            onPromotePlaybook={(id) => {
-              void bridgeRef.current
-                ?.promotePlaybook(id)
-                .then((saved) => {
-                  setRoutines((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
-                  appendSystemNotice(`Promoted to One-Voice Routine "${saved.name}".`);
-                })
-                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
-            }}
-            onDeletePlaybook={(id) => {
-              void bridgeRef.current?.deletePlaybook(id).then(() => {
-                setPlaybooks((prev) => prev.filter((p) => p.id !== id));
-              });
-            }}
-            browserExtStatus={browserExtStatus}
-            onRefreshBrowserExt={() => {
-              void bridgeRef.current?.getBrowserExtStatus().then((st) => {
-                if (st) setBrowserExtStatus(st);
-              });
-            }}
-            onRotateBrowserExtToken={() => {
-              void bridgeRef.current
-                ?.rotateBrowserExtToken()
-                .then((st) => {
-                  setBrowserExtStatus(st);
-                  appendSystemNotice('Rotated Browser Companion pairing token.');
-                })
-                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
-            }}
-            routines={routines}
-            onRunRoutine={(id) => {
-              void bridgeRef.current
-                ?.runRoutine(id)
-                .then((res) => appendSystemNotice(res.summary || 'Routine completed.'))
-                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
-            }}
-            onCreateQuickRoutine={(name, steps: RoutineStep[]) => {
-              void bridgeRef.current
-                ?.saveRoutine({ name, steps })
-                .then((saved) => {
-                  setRoutines((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
-                  appendSystemNotice(`Saved routine "${saved.name}".`);
-                })
-                .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
-            }}
-            onDeleteRoutine={(id) => {
-              void bridgeRef.current?.deleteRoutine(id).then(() => {
-                setRoutines((prev) => prev.filter((r) => r.id !== id));
-              });
-            }}
-            autostartEnabled={autostartEnabled}
-            onToggleAutostart={(enabled) => {
-              void window.pillBridge?.setAutostart?.(enabled).then((res) => {
-                if (res) setAutostartEnabled(res.enabled);
-                appendSystemNotice(res?.enabled ? 'Enabled silent Start with Windows.' : 'Disabled Start with Windows.');
-              });
-            }}
-            onInstallShortcuts={() => {
-              void window.pillBridge?.installShortcuts?.().then((res) => {
-                appendSystemNotice(res?.ok ? 'Installed Start Menu & Desktop shortcuts.' : (res?.message || 'Shortcut install failed.'));
-              });
-            }}
-            onEmergencyStop={handleEmergencyStop}
-            onQuit={() => void window.pillBridge?.quit()}
-          />
+          {commandSheet}
         </div>
       )}
+
     </div>
   );
 }

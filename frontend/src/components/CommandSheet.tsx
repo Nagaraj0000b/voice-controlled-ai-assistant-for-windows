@@ -67,6 +67,7 @@ import { TelemetryHud } from './TelemetryHud';
 export type SheetTab = 'chat' | 'agent' | 'windows' | 'vision' | 'setup';
 
 export interface CommandSheetProps {
+  dashboard?: boolean;
   activeTab: SheetTab;
   onTabChange: (tab: SheetTab) => void;
   connectionState: ConnectionState;
@@ -283,11 +284,11 @@ export function CommandSheet(props: CommandSheetProps) {
   const currentLangPresetId = `${props.preferences.language_mode}:${props.preferences.preferred_language_code}`;
 
   return (
-    <div className="sheet-surface pill-no-drag flex h-[540px] w-[456px] flex-col overflow-hidden rounded-2xl">
+    <div className={`sheet-surface pill-no-drag flex flex-col overflow-hidden rounded-2xl ${props.dashboard ? 'h-full w-full' : 'h-[540px] w-[456px]'}`}>
       {/* Header (empty space is draggable; interactive tabs & buttons stay clickable) */}
       <div
-        className="pill-drag flex cursor-grab items-center justify-between border-b border-white/[0.08] px-3 py-2 active:cursor-grabbing"
-        title="Drag header to move window"
+        className={`flex items-center justify-between border-b border-white/[0.08] px-3 py-2 ${props.dashboard ? 'pill-no-drag' : 'pill-drag cursor-grab active:cursor-grabbing'}`}
+        title={props.dashboard ? undefined : 'Drag header to move window'}
       >
         <div className="pill-no-drag flex items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5">
           {TABS.map((t) => (
@@ -304,23 +305,12 @@ export function CommandSheet(props: CommandSheetProps) {
               {t.id === 'agent' && props.surfaceState && (
                 <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
               )}
-              {t.label}
+              {props.dashboard && t.id === 'chat' ? 'Chat' : props.dashboard && t.id === 'setup' ? 'Settings' : t.label}
             </button>
           ))}
         </div>
 
         <div className="pill-no-drag flex items-center gap-2">
-          {window.pillBridge?.isElectron && (
-            <button
-              type="button"
-              onClick={() => void window.pillBridge?.openDashboard()}
-              title="Open dashboard"
-              aria-label="Open dashboard"
-              className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
-            >
-              <PanelLeft className="h-3.5 w-3.5" />
-            </button>
-          )}
           <span className="tabular font-mono text-[10px] text-zinc-500">
             {metrics.ttfaMs !== null ? `${metrics.ttfaMs}ms` : '--'}
             {' · '}

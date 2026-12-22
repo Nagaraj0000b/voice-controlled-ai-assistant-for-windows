@@ -37,6 +37,16 @@ function makeProps(overrides: Partial<PillBarProps> = {}): PillBarProps {
 }
 
 describe('PillBar (v1.4.0 PTT button & comfortable drag affordances)', () => {
+  it('keeps desktop pill navigation separate from the dashboard', () => {
+    const html = renderToStaticMarkup(<PillBar {...makeProps({ compactOnly: true, hasApiKey: false, onOpenDashboard: vi.fn() })} />);
+    expect(html).toContain('Set up via tray');
+    expect(html).toContain('Drag to move Pill');
+    expect(html).not.toContain('Click to expand');
+    expect(html).not.toContain('title="Expand (Ctrl+Shift+L)"');
+    expect(html).toContain('aria-label="Open dashboard"');
+    expect(html).toContain('Configure API key in dashboard from the tray');
+  });
+
   it('renders drag handle and always-visible Mic button even when idle', () => {
     const html = renderToStaticMarkup(<PillBar {...makeProps({ connectionState: 'idle' })} />);
     expect(html).toContain('aria-label="Drag handle"');

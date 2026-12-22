@@ -4,7 +4,7 @@
  * (0 React re-renders during speech), and instant mic/vision/play/expand actions.
  */
 
-import { ChevronDown, ChevronUp, Eye, GripVertical, Mic, MicOff, OctagonX, Play, RotateCcw, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Eye, GripVertical, Mic, MicOff, OctagonX, PanelTop, Play, RotateCcw, Square, X } from 'lucide-react';
 import { useEffect, useRef, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react';
 import type { ConnectionState } from '../lib/geminiLiveClient';
 import type { UserPreemptState } from '../types/app';
@@ -12,6 +12,7 @@ import type { UserPreemptState } from '../types/app';
 export const PILL_DRAG_THRESHOLD_PX = 4;
 
 export interface PillBarProps {
+  compactOnly?: boolean;
   connectionState: ConnectionState;
   interactionStatus: string;
   activeToolVerb: string | null;
@@ -35,8 +36,9 @@ export interface PillBarProps {
   onPttDown?: () => void;
   onPttUp?: () => void;
   onToggleVision: () => void;
-  onToggleExpand: () => void;
-  onOpenSetup: () => void;
+  onToggleExpand?: () => void;
+  onOpenSetup?: () => void;
+  onOpenDashboard?: () => void;
   onCancelComputerUse: () => void;
   onResumePreempt: () => void;
   onRearmEmergencyStop: () => void;
@@ -46,6 +48,7 @@ export interface PillBarProps {
 const BAR_WEIGHTS = [0.55, 0.9, 1.15, 0.85, 0.5] as const;
 
 export function PillBar({
+  compactOnly = false,
   connectionState,
   interactionStatus,
   activeToolVerb,
@@ -71,6 +74,7 @@ export function PillBar({
   onToggleVision,
   onToggleExpand,
   onOpenSetup,
+  onOpenDashboard,
   onCancelComputerUse,
   onResumePreempt,
   onRearmEmergencyStop,
@@ -158,7 +162,7 @@ export function PillBar({
       if (lastToolMs !== null) return `${lastToolMs}ms`;
       return 'Live';
     }
-    if (!hasApiKey) return 'Add API key';
+    if (!hasApiKey) return compactOnly ? 'Set up via tray' : 'Add API key';
     if (!bridgeConnected) return 'Bridge offline';
     return 'Gemini Live';
   })();
@@ -257,11 +261,12 @@ export function PillBar({
             suppressClickRef.current = false;
             return;
           }
-          if (!hasApiKey && !isLive) onOpenSetup();
-          else onToggleExpand();
+          if (compactOnly) return;
+          if (!hasApiKey && !isLive) onOpenSetup?.();
+          else onToggleExpand?.();
         }}
         className="pill-no-drag flex min-w-0 flex-1 cursor-grab items-center gap-2 text-left outline-none active:cursor-grabbing"
-        title={expanded ? 'Drag to move · Click to collapse (Ctrl+Shift+L)' : 'Drag to move · Click to expand (Ctrl+Shift+L)'}
+        title={compactOnly ? 'Drag to move Pill' : expanded ? 'Drag to move · Click to collapse (Ctrl+Shift+L)' : 'Drag to move · Click to expand (Ctrl+Shift+L)'}
       >
         <span className={`h-2 w-2 shrink-0 rounded-full ${pttActive ? 'bg-emerald-400 animate-pulse' : dotColor}`} />
 
@@ -321,6 +326,7 @@ export function PillBar({
         <button
           type="button"
           onPointerDown={(e) => {
+            if (compactOnly && !hasApiKey) return;
             if (!isPttMode || e.button !== 0) return;
             try {
               e.currentTarget.setPointerCapture(e.pointerId);
@@ -339,7 +345,7 @@ export function PillBar({
           onClick={() => {
             if (isPttMode) return;
             if (!hasApiKey && !isLive) {
-              onOpenSetup();
+              if (!compactOnly) onOpenSetup?.();
               return;
             }
             if (isLive) onToggleMute();
@@ -379,8 +385,8 @@ export function PillBar({
         <button
           type="button"
           onClick={hasApiKey ? onStartStop : onOpenSetup}
-          disabled={isConnecting}
-          title={isLive ? 'End live session' : hasApiKey ? 'Start live session' : 'Configure API key'}
+          disabled={isConnecting || (compactOnly && !hasApiKey && !isLive)}
+          title={isLive ? 'End live session' : hasApiKey ? 'Start live session' : compactOnly ? 'Configure API key in dashboard from the tray' : 'Configure API key'}
           className={`flex h-7 w-7 items-center justify-center rounded-full disabled:opacity-40 ${
             isLive
               ? 'bg-zinc-800 text-red-400 hover:bg-red-500/20'
@@ -396,20 +402,26 @@ export function PillBar({
           )}
         </button>
 
-        <button
+        {!compactOnly && <button
           type="button"
           onClick={onToggleExpand}
           title={expanded ? 'Collapse (Ctrl+Shift+L)' : 'Expand (Ctrl+Shift+L)'}
           className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 hover:text-white"
         >
           {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-        </button>
+        </button>}
+
+        {onOpenDashboard && (
+          <button type="button" onClick={onOpenDashboard} aria-label="Open dashboard" title="Open dashboard (Ctrl+Shift+L)" className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 hover:text-white">
+            <PanelTop className="h-3.5 w-3.5" />
+          </button>
+        )}
 
         {onHidePill && (
           <button
             type="button"
             onClick={onHidePill}
-            title="Minimize to tray (Ctrl+Shift+L to restore)"
+            title={compactOnly ? 'Hide Pill (restore from tray menu)' : 'Minimize to tray (Ctrl+Shift+L to restore)'}
             className="flex h-6 w-6 items-center justify-center rounded-full text-zinc-500 opacity-0 transition group-hover:opacity-100 hover:bg-white/10 hover:text-zinc-200"
           >
             <X className="h-3 w-3" />
