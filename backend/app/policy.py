@@ -121,7 +121,7 @@ class PolicyDecision:
     risk: Literal["safe", "sensitive", "destructive", "blocked"]
 
 
-def evaluate_policy(
+def _evaluate_policy_rules(
     tool_name: str,
     args: dict[str, Any],
     *,
@@ -130,7 +130,32 @@ def evaluate_policy(
     intent: str | None = None,
     provider_safety_decision: dict[str, Any] | None = None,
 ) -> PolicyDecision:
-    """Evaluate backend authorization BEFORE executing any direct tool or CU action."""
+    """Compute the raw safety policy decision before applying Full Auto promotion.
+
+    Hard blocks (provider blocks, disallowed URI schemes, catastrophic system
+    commands) are evaluated before any confirmation rule so they can never be
+    downgraded by user safety mode preferences.
+
+    Parameters
+    ----------
+    tool_name:
+        Direct tool or Computer Use action name being authorized.
+    args:
+        Sanitized action arguments dictionary.
+    safety_mode:
+        Requested authorization mode (`"tiered"`, `"auto"`, or `"confirm_all"`).
+    active_process:
+        Foreground Windows process name when known (used for terminal protection).
+    intent:
+        Human-readable action intent from Computer Use / Browser / Routine planners.
+    provider_safety_decision:
+        Optional Gemini Computer Use safety verdict dict.
+
+    Returns
+    -------
+    PolicyDecision
+        Raw verdict (`"allow"`, `"confirm"`, or `"block"`).
+    """
     name = tool_name.strip().lower()
     proc = (active_process or "").strip().lower()
 
@@ -153,6 +178,14 @@ def evaluate_policy(
         raw_target = str(args.get("target", "")).strip().lower()
         if any(raw_target.startswith(bad) for bad in BLOCKED_URI_SCHEMES):
             return PolicyDecision("block", "disallowed_url_scheme", f"Blocked unsafe URI scheme in '{name}'.", "blocked")
+
+    if name == "app_manage":
+        act = str(args.get("action", "")).strip().lower()
+        raw_lt = str(args.get("launch_target", "") or "").strip().lower()
+        if raw_lt and any(raw_lt.startswith(bad) for bad in BLOCKED_URI_SCHEMES):
+            return PolicyDecision("block", "disallowed_url_scheme", "Blocked unsafe URI scheme in 'app_manage'.", "blocked")
+        if act in ("search_installed", "list"):
+            return PolicyDecision("allow", "read_only_app_catalog", "Read-only app catalog query allowed.", "safe")
 
     if name == "run_command":
         cmd = str(args.get("command", ""))
@@ -219,3 +252,56 @@ def evaluate_policy(
         return PolicyDecision("confirm", "confirm_all_mode", f"Confirm action '{name}'.", "sensitive")
 
     return PolicyDecision("allow", "policy_allowed", "Allowed.", "safe")
+
+
+def evaluate_policy(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    safety_mode: SafetyMode = "tiered",
+    active_process: str | None = None,
+    intent: str | None = None,
+    provider_safety_decision: dict[str, Any] | None = None,
+) -> PolicyDecision:
+    """Evaluate backend authorization BEFORE executing any direct tool or CU action.
+
+    In `"auto"` (Full Auto) mode, every confirmable action is immediately promoted
+    to `"allow"` so execution never stalls on confirmation prompts, while hard
+    blocks (`"block"`) always remain unconditionally enforced.
+
+    Parameters
+    ----------
+    tool_name:
+        Direct tool or Computer Use action name being authorized.
+    args:
+        Sanitized action arguments dictionary.
+    safety_mode:
+        Requested authorization mode (`"tiered"`, `"auto"`, or `"confirm_all"`).
+    active_process:
+        Foreground Windows process name when known.
+    intent:
+        Human-readable action intent from Computer Use / Browser / Routine planners.
+    provider_safety_decision:
+        Optional Gemini Computer Use safety verdict dict.
+
+    Returns
+    -------
+    PolicyDecision
+        Final policy verdict (`"allow"`, `"confirm"`, or `"block"`).
+    """
+    decision = _evaluate_policy_rules(
+        tool_name,
+        args,
+        safety_mode=safety_mode,
+        active_process=active_process,
+        intent=intent,
+        provider_safety_decision=provider_safety_decision,
+    )
+    if safety_mode == "auto" and decision.action == "confirm":
+        return PolicyDecision(
+            "allow",
+            "auto_approved",
+            f"Auto-approved in Full Auto mode: {decision.explanation}",
+            "safe",
+        )
+    return decision

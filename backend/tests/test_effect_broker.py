@@ -78,3 +78,25 @@ def test_execute_tool_sync_fails_closed_on_confirm_without_channel() -> None:
     assert res.data["denied"] is True
     assert res.data["status"] == "denied"
     assert res.data["reason_code"] == "confirmation_unavailable"
+
+
+def test_broker_auto_mode_allows_without_confirmation_channel_but_keeps_hard_blocks() -> None:
+    """Full Auto approves confirmable tools immediately without on_confirm, while preserving hard blocks."""
+    d_auto = authorize_effect(
+        tool_name="run_command",
+        args={"command": "Get-Process"},
+        safety_mode="auto",
+        on_confirm=None,
+    )
+    assert d_auto.allowed is True
+    assert d_auto.status == "allowed"
+    assert d_auto.reason_code == "auto_approved"
+
+    d_hard_block = authorize_effect(
+        tool_name="run_command",
+        args={"command": "format C:"},
+        safety_mode="auto",
+        on_confirm=lambda *_: True,
+    )
+    assert d_hard_block.allowed is False
+    assert d_hard_block.status == "blocked"

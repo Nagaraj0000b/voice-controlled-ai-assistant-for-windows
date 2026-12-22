@@ -88,7 +88,7 @@ export function PillWindow() {
   }, [bridge, state.approval, state.dockPosition]);
 
   const glassMode = glassState.native ? 'native' : 'css';
-  const action = (type: Exclude<PillAction['type'], 'deny'>) => bridge?.sendPillAction({ type });
+  const action = (type: Exclude<PillAction['type'], 'approve' | 'deny'>) => bridge?.sendPillAction({ type });
   return (
     <main className={`flex h-full w-full items-center gap-2 p-4 ${state.dockPosition === 'bottom' ? 'flex-col-reverse' : 'flex-col'}`}>
       <div ref={pillWrapRef} className="shrink-0">
@@ -121,6 +121,7 @@ export function PillWindow() {
             glassMode={glassMode}
             glassTone={glassState.approvalTone}
             micRmsRef={micRmsRef}
+            onApprove={(callId) => bridge?.sendPillAction({ type: 'approve', callId })}
             onDeny={(callId) => bridge?.sendPillAction({ type: 'deny', callId })}
           />
         </div>

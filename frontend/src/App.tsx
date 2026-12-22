@@ -101,6 +101,7 @@ const STORAGE_KEY_DOCK = 'gemini_live_win_dock';
 const STORAGE_KEY_MODEL = 'gemini_live_win_model';
 const STORAGE_KEY_CU_MODEL = 'gemini_live_win_cu_model_v2';
 const STORAGE_KEY_TRIGGER_MODE = 'gemini_live_win_trigger_mode';
+const STORAGE_KEY_SAFETY_MODE = 'gemini_live_win_safety_mode';
 
 const DEFAULT_VOICES: VoicePreset[] = [
   { name: 'Puck', label: 'Puck', description: 'Crisp, conversational' },
@@ -207,7 +208,24 @@ export function App() {
   const [volumePercent, setVolumePercent] = useState<number | null>(null);
   const [isMuted, setIsMuted] = useState<boolean | null>(null);
 
-  const [safetyMode, setSafetyMode] = useState<SafetyMode>('tiered');
+  const [safetyMode, setSafetyMode] = useState<SafetyMode>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_SAFETY_MODE);
+      if (saved === 'tiered' || saved === 'auto' || saved === 'confirm_all') {
+        return saved;
+      }
+      return 'auto';
+    } catch {
+      return 'auto';
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_SAFETY_MODE, safetyMode);
+    } catch {
+      // Ignore storage write failures in restricted environments.
+    }
+  }, [safetyMode]);
   const [bridgeConnected, setBridgeConnected] = useState(false);
   const [connectionState, setConnectionState] = useState<ConnectionState>('idle');
   const [connectionError, setConnectionError] = useState<string | null>(null);
@@ -614,8 +632,9 @@ export function App() {
     const hit = [...milestones].reverse().find((m) => pct >= m && m > lastBudgetMilestoneRef.current);
     if (hit) {
       lastBudgetMilestoneRef.current = hit;
-      setBudgetToast({ pct: hit, costUsd: safeCost, needsConfirm: hit >= 50 });
-      if (hit >= 50) {
+      const shouldPromptBudget = hit >= 50 && safetyModeRef.current !== 'auto';
+      setBudgetToast({ pct: hit, costUsd: safeCost, needsConfirm: shouldPromptBudget });
+      if (shouldPromptBudget) {
         const budgetCallId = `budget_${hit}_${Date.now()}`;
         const budgetTimer = window.setTimeout(() => {
           const r = approvalResolversRef.current.get(budgetCallId);
@@ -1118,6 +1137,10 @@ export function App() {
       },
       onComputerUseConfirm: (confirm) => {
         const cid = confirm.confirm_id;
+        if (safetyModeRef.current === 'auto') {
+          bridgeRef.current?.replyComputerUseConfirm(cid, true, confirm.run_id, confirm.revision);
+          return;
+        }
         if (approvalResolversRef.current.has(cid)) return;
         requestIdByConfirmIdRef.current.set(cid, confirm.request_id);
         const linkedCallId = liveCallByRequestIdRef.current.get(confirm.request_id);
@@ -1710,6 +1733,7 @@ export function App() {
       case 'cancel': cancelActiveTask(); break;
       case 'resume': resumePreempt(); break;
       case 'rearm': rearm(); break;
+      case 'approve': if (activeApproval?.callId === action.callId) handleApproveAction(action.callId); break;
       case 'deny': if (activeApproval?.callId === action.callId) handleDenyAction(action.callId); break;
     }
   };
@@ -2102,7 +2126,7 @@ export function App() {
             <button type="button" aria-label="Minimize dashboard" title="Minimize dashboard" onClick={() => void window.pillBridge?.minimizeDashboard()} className="rounded-md px-3 py-1 text-lg leading-none hover:bg-white/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-300">−</button>
           </div>
         </header>
-        {activeApproval && <ApprovalStrip approval={activeApproval} voiceStatus={voiceApprovalStatus} micRmsRef={micRmsRef} onDeny={handleDenyAction} />}
+        {activeApproval && <ApprovalStrip approval={activeApproval} voiceStatus={voiceApprovalStatus} micRmsRef={micRmsRef} onApprove={handleApproveAction} onDeny={handleDenyAction} />}
         <div className="min-h-0 flex-1">{commandSheet}</div>
       </main>
       </Activity>
@@ -2155,6 +2179,7 @@ export function App() {
           approval={activeApproval}
           voiceStatus={voiceApprovalStatus}
           micRmsRef={micRmsRef}
+          onApprove={handleApproveAction}
           onDeny={handleDenyAction}
         />
       )}
@@ -2166,6 +2191,7 @@ export function App() {
               approval={activeApproval}
               voiceStatus={voiceApprovalStatus}
               micRmsRef={micRmsRef}
+              onApprove={handleApproveAction}
               onDeny={handleDenyAction}
             />
           )}
