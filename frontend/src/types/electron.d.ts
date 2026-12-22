@@ -12,6 +12,7 @@ export type PillSnapshot = Omit<PillBarProps, 'isSpeakingRef' | 'micRmsRef' | 's
 };
 
 export type PillMeter = { mic: number; speaker: number; speaking: boolean };
+export type WindowVisibility = { dashboard: boolean; pill: boolean };
 export type PillAction = { type: 'start-stop' | 'mute' | 'ptt-down' | 'ptt-up' | 'vision' | 'cancel' | 'resume' | 'rearm' } | { type: 'deny'; callId: string };
 
 export interface PillBridgeAPI {
@@ -22,6 +23,8 @@ export interface PillBridgeAPI {
   publishPillState: (state: PillSnapshot) => void;
   publishPillMeter: (meter: PillMeter) => void;
   requestPillState: () => void;
+  getWindowVisibility: () => Promise<WindowVisibility>;
+  onWindowVisibility: (callback: (visibility: WindowVisibility) => void) => () => void;
   sendPillAction: (action: PillAction) => void;
   onPillState: (callback: (state: PillSnapshot) => void) => () => void;
   onPillMeter: (callback: (meter: PillMeter) => void) => () => void;

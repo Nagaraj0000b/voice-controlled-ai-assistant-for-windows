@@ -12,6 +12,12 @@ contextBridge.exposeInMainWorld('pillBridge', {
   publishPillState: (state) => ipcRenderer.send('pill:publish', state),
   publishPillMeter: (meter) => ipcRenderer.send('pill:meter', meter),
   requestPillState: () => ipcRenderer.send('pill:request'),
+  getWindowVisibility: () => ipcRenderer.invoke('windows:get-visibility'),
+  onWindowVisibility: (callback) => {
+    const listener = (_event, visibility) => callback(visibility);
+    ipcRenderer.on('windows:visibility', listener);
+    return () => ipcRenderer.removeListener('windows:visibility', listener);
+  },
   sendPillAction: (action) => ipcRenderer.send('pill:action', action),
   onPillState: (callback) => {
     const listener = (_event, state) => callback(state);

@@ -98,6 +98,7 @@ export function PillBar({
     let rafId = 0;
     let smooth = 0;
     let phase = 0;
+    const animated = isConnecting || isLive || Boolean(activeToolVerb);
 
     const tick = () => {
       phase += 0.12;
@@ -125,10 +126,10 @@ export function PillBar({
                 ? '#f59e0b'
                 : '#52525b';
       }
-      rafId = window.requestAnimationFrame(tick);
+      if (animated) rafId = window.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    tick();
     return () => window.cancelAnimationFrame(rafId);
   }, [activeToolVerb, isConnecting, isLive, isSpeakingRef, micMuted, micRmsRef, speakerRmsRef]);
 

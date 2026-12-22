@@ -4,8 +4,8 @@
  * supports multi-browser URLs, taskbar/hover UIA, and click-through drawing.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { PillAction } from './types/electron';
+import { Activity, startTransition, useCallback, useEffect, useRef, useState } from 'react';
+import type { PillAction, PillMeter, WindowVisibility } from './types/electron';
 import { ApprovalStrip } from './components/ApprovalStrip';
 import { CommandSheet, type SheetTab } from './components/CommandSheet';
 import { PillBar } from './components/PillBar';
@@ -127,6 +127,9 @@ export function App() {
 
   const [expanded, setExpanded] = useState(!isElectron);
   const [activeTab, setActiveTab] = useState<SheetTab>('chat');
+  const [visibility, setVisibility] = useState<WindowVisibility>({ dashboard: !isElectron, pill: false });
+  const visibleTabRef = useRef<SheetTab | null>(null);
+  visibleTabRef.current = visibility.dashboard ? activeTab : null;
   const [dockPosition, setDockPosition] = useState<'top' | 'bottom'>(() => {
     try {
       return localStorage.getItem(STORAGE_KEY_DOCK) === 'bottom' ? 'bottom' : 'top';
@@ -196,6 +199,7 @@ export function App() {
   const [screenFps, setScreenFps] = useState(1);
   const [proactiveVideo, setProactiveVideo] = useState(false);
   const [latestFrameBase64, setLatestFrameBase64] = useState<string | null>(null);
+  const screenPreviewRef = useRef<{ base64: string | null; captureMs: number | null }>({ base64: null, captureMs: null });
   const [uiaElements, setUiaElements] = useState<
     Array<{ name: string; type: string; source?: string; x: number; y: number }>
   >([]);
@@ -305,6 +309,43 @@ export function App() {
   const bridgeRef = useRef<WindowsBridgeClient | null>(null);
   const geminiRef = useRef<GeminiLiveController | null>(null);
   const audioRef = useRef<LiveAudioEngine | null>(null);
+
+  useEffect(() => {
+    const bridge = window.pillBridge;
+    if (!bridge) return;
+    let active = true;
+    let receivedEvent = false;
+    const update = (next: WindowVisibility) => {
+      if (active) setVisibility((previous) => previous.dashboard === next.dashboard && previous.pill === next.pill ? previous : next);
+    };
+    const unsubscribe = bridge.onWindowVisibility((next) => { receivedEvent = true; update(next); });
+    void bridge.getWindowVisibility().then((next) => { if (!receivedEvent) update(next); }).catch(() => {});
+    return () => { active = false; unsubscribe(); };
+  }, []);
+
+  const updateScreenPreview = useCallback((base64: string, captureMs?: number) => {
+    screenPreviewRef.current = { base64, captureMs: captureMs ?? screenPreviewRef.current.captureMs };
+    if (visibleTabRef.current !== 'vision') return;
+    startTransition(() => {
+      setLatestFrameBase64(base64);
+      if (captureMs !== undefined) setMetrics((previous) => previous.lastCaptureMs === captureMs ? previous : { ...previous, lastCaptureMs: captureMs });
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!visibility.dashboard) return;
+    if (activeTab === 'vision') {
+      const { base64, captureMs } = screenPreviewRef.current;
+      setLatestFrameBase64(base64);
+      setMetrics((previous) => previous.lastCaptureMs === captureMs ? previous : { ...previous, lastCaptureMs: captureMs });
+    }
+    if (activeTab === 'agent') {
+      const preview = cursorStoreRef.current.getPreviewFrame();
+      setAgentPreviewBase64(preview.base64);
+      setAgentPreviewFrameId(preview.frameId);
+      setCursorState(cursorStoreRef.current.getCursor());
+    }
+  }, [activeTab, visibility.dashboard]);
 
   useEffect(() => {
     void window.pillBridge?.setAlertMode(pendingApprovals.length > 0);
@@ -692,7 +733,7 @@ export function App() {
       if (isInteractiveAutomation && !activeAutomationRequestRef.current) {
         activeAutomationRequestRef.current = requestId;
         setComputerUseActive(true);
-        if (isElectron && document.visibilityState === 'visible') {
+        if (isElectron && visibleTabRef.current !== null) {
           void window.pillBridge?.minimizeDashboard();
         }
       }
@@ -752,8 +793,8 @@ export function App() {
         setMetrics((m) => ({ ...m, lastToolMs: res.execution_ms }));
 
         if (res.image_base64 && !isComputerUse) {
-          setLatestFrameBase64(res.image_base64);
           geminiRef.current?.sendVideoFrame(res.image_base64);
+          updateScreenPreview(res.image_base64);
         }
 
         if (call.name === 'inspect_ui' && Array.isArray(res.data.elements)) {
@@ -871,7 +912,7 @@ export function App() {
         }
       }
     },
-    [isElectron, updateToolCard]
+    [isElectron, updateScreenPreview, updateToolCard]
   );
 
   useEffect(() => {
@@ -998,14 +1039,17 @@ export function App() {
       },
       onCursorUpdate: (ev) => {
         if (cursorStoreRef.current.applyCursorUpdate(ev)) {
-          setCursorState(cursorStoreRef.current.getCursor());
+          if (visibleTabRef.current === 'agent') startTransition(() => setCursorState(cursorStoreRef.current.getCursor()));
         }
       },
       onSurfaceFrame: (ev) => {
         if (cursorStoreRef.current.applyPreviewFrame(ev.surface_id, ev.epoch, ev.frame_id, ev.data)) {
+          if (visibleTabRef.current !== 'agent') return;
           const fr = cursorStoreRef.current.getPreviewFrame();
-          setAgentPreviewBase64(fr.base64);
-          setAgentPreviewFrameId(fr.frameId);
+          startTransition(() => {
+            setAgentPreviewBase64(fr.base64);
+            setAgentPreviewFrameId(fr.frameId);
+          });
         }
       },
       onEffectObserved: (ev) => {
@@ -1034,9 +1078,8 @@ export function App() {
         runStoreRef.current.applyHeartbeat({ v: 2, type: 'run_heartbeat', run_id: runId, revision: rev, seq, elapsed_ms: elapsedMs });
       },
       onScreenFrame: (frame: ScreenFrameEvent) => {
-        setLatestFrameBase64(frame.data);
-        setMetrics((m) => ({ ...m, lastCaptureMs: frame.capture_ms }));
         geminiRef.current?.sendVideoFrame(frame.data);
+        updateScreenPreview(frame.data, frame.capture_ms);
       },
       onWindowsSnapshot: (wins, vol, muted) => {
         setWindows(wins);
@@ -1253,7 +1296,7 @@ export function App() {
       void audio.stop();
       bridge.disconnect();
     };
-  }, [appendSystemNotice, appendTranscriptChunk, dispatchSingleToolCall, handleEmergencyStop, handlePttDown, handlePttUp, handleToggleMute, updateToolCard]);
+  }, [appendSystemNotice, appendTranscriptChunk, dispatchSingleToolCall, handleEmergencyStop, handlePttDown, handlePttUp, handleToggleMute, updateScreenPreview, updateToolCard]);
 
   const handleVerifyKey = async () => {
     if (!apiKey.trim() && !credentialIdRef.current) return;
@@ -1676,15 +1719,29 @@ export function App() {
     if (!bridge) return;
     const offAction = bridge.onPillAction((action) => pillActionRef.current(action));
     const offBlur = bridge.onDashboardBlur(() => bridgeRef.current?.setPillTextFocused(false));
-    const timer = window.setInterval(() => {
-      bridge.publishPillMeter({
-        mic: Math.min(1, Math.max(0, micRmsRef.current)),
-        speaker: Math.min(1, Math.max(0, speakerRmsRef.current)),
-        speaking: isSpeakingRef.current,
-      });
-    }, 80);
-    return () => { offAction(); offBlur(); window.clearInterval(timer); };
+    return () => { offAction(); offBlur(); };
   }, []);
+
+  const meterActive = connectionState === 'live' || connectionState === 'resuming' || connectionState === 'connecting' || Boolean(activeApproval);
+  useEffect(() => {
+    const bridge = window.pillBridge;
+    if (!bridge || !visibility.pill) return;
+    if (!meterActive) {
+      bridge.publishPillMeter({ mic: 0, speaker: 0, speaking: false });
+      return;
+    }
+    let previous: PillMeter | null = null;
+    const quantize = (value: number) => Math.round(Math.min(1, Math.max(0, value)) * 200) / 200;
+    const publish = () => {
+      const next = { mic: quantize(micRmsRef.current), speaker: quantize(speakerRmsRef.current), speaking: isSpeakingRef.current };
+      if (previous && previous.mic === next.mic && previous.speaker === next.speaker && previous.speaking === next.speaking) return;
+      previous = next;
+      bridge.publishPillMeter(next);
+    };
+    publish();
+    const timer = window.setInterval(publish, 60);
+    return () => window.clearInterval(timer);
+  }, [visibility.pill, meterActive]);
 
   useEffect(() => {
     window.pillBridge?.publishPillState({
@@ -2033,6 +2090,7 @@ export function App() {
   if (isElectron) {
     const isLive = connectionState === 'live' || connectionState === 'resuming';
     return (
+      <Activity mode={visibility.dashboard ? 'visible' : 'hidden'}>
       <main className="flex h-full w-full flex-col gap-2 bg-[#182126] p-2.5">
         <header className="flex items-center justify-between gap-3 px-2 pb-1 text-[#eef5f4]">
           <div className="min-w-0">
@@ -2047,6 +2105,7 @@ export function App() {
         {activeApproval && <ApprovalStrip approval={activeApproval} voiceStatus={voiceApprovalStatus} micRmsRef={micRmsRef} onDeny={handleDenyAction} />}
         <div className="min-h-0 flex-1">{commandSheet}</div>
       </main>
+      </Activity>
     );
   }
 

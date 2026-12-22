@@ -50,14 +50,30 @@
   -webkit-app-region: no-drag;
 }
 
-/* Crisp opaque matte graphite — prevents external Windows text from bleeding through */
 .pill-surface {
-  background: #111113;
-  border: 1px solid rgba(255, 255, 255, 0.13);
+  /* Tinted, translucent glass. Layered highlights avoid costly per-frame blur. */
+  background:
+    radial-gradient(ellipse at 16% 0%, rgba(199, 235, 250, 0.22), transparent 54%),
+    radial-gradient(ellipse at 92% 100%, rgba(113, 158, 188, 0.13), transparent 46%),
+    linear-gradient(180deg, rgba(54, 67, 79, 0.94), rgba(21, 29, 38, 0.85) 48%, rgba(21, 29, 38, 0.91));
+  border: 1px solid rgba(223, 244, 255, 0.34);
   box-shadow:
-    0 12px 30px rgba(0, 0, 0, 0.58),
-    0 2px 6px rgba(0, 0, 0, 0.4),
-    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    0 7px 18px rgba(0, 0, 0, 0.42),
+    0 2px 4px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    inset 0 -1px 0 rgba(160, 202, 228, 0.14);
+}
+
+.pill-surface button:focus-visible {
+  outline: 2px solid #b6e9f8;
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .pill-surface {
+    background: #263440;
+    border-color: #78909f;
+  }
 }
 
 .sheet-surface {
