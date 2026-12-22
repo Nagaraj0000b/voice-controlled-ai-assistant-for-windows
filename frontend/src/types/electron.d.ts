@@ -17,7 +17,10 @@ export type GlassSurfaceState = { native: boolean; pillTone: GlassTone; approval
 export type GlassClientRect = { x: number; y: number; width: number; height: number };
 export type GlassRectsPayload = { pill: GlassClientRect | null; approval: GlassClientRect | null };
 export type WindowVisibility = { dashboard: boolean; pill: boolean };
-export type PillAction = { type: 'start-stop' | 'mute' | 'ptt-down' | 'ptt-up' | 'vision' | 'cancel' | 'resume' | 'rearm' } | { type: 'deny'; callId: string };
+export type PillAction =
+  | { type: 'start-stop' | 'mute' | 'ptt-down' | 'ptt-up' | 'vision' | 'cancel' | 'resume' | 'rearm' }
+  | { type: 'approve'; callId: string }
+  | { type: 'deny'; callId: string };
 
 export interface PillBridgeAPI {
   isElectron: boolean;

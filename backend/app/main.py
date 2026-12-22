@@ -2187,7 +2187,15 @@ async def run_playbook_api(playbook_id: str, request: Request) -> dict[str, Any]
     cred_id = request.headers.get("x-credential-id")
     resolved_key = runtime.vault.resolve(cred_id) if cred_id else (api_key or (runtime.vault.resolve(runtime.vault._default_id) if runtime.vault._default_id else None))
     pb_confirm = runtime.build_active_ws_confirm_callback(f"playbook_{pb.id}_{uuid.uuid4().hex[:8]}")
-    result = await asyncio.to_thread(runtime.routine_runner.run, temp_r, api_key=resolved_key, on_confirm=pb_confirm)
+    raw_pb_mode = (request.headers.get("x-safety-mode") or "auto").strip().lower()
+    pb_safety_mode = raw_pb_mode if raw_pb_mode in ("tiered", "auto", "confirm_all") else "auto"
+    result = await asyncio.to_thread(
+        runtime.routine_runner.run,
+        temp_r,
+        api_key=resolved_key,
+        safety_mode=pb_safety_mode,
+        on_confirm=pb_confirm,
+    )
     runtime.memory.record_playbook_outcome(pb.id, succeeded=bool(result.get("ok")))
     return result
 
@@ -2245,7 +2253,15 @@ async def run_routine_api(routine_id: str, request: Request) -> dict[str, Any]:
     cred_id = request.headers.get("x-credential-id")
     resolved_key = runtime.vault.resolve(cred_id) if cred_id else (api_key or (runtime.vault.resolve(runtime.vault._default_id) if runtime.vault._default_id else None))
     rt_confirm = runtime.build_active_ws_confirm_callback(f"routine_{found.id}_{uuid.uuid4().hex[:8]}")
-    result = await asyncio.to_thread(runtime.routine_runner.run, found, api_key=resolved_key, on_confirm=rt_confirm)
+    raw_rt_mode = (request.headers.get("x-safety-mode") or "auto").strip().lower()
+    rt_safety_mode = raw_rt_mode if raw_rt_mode in ("tiered", "auto", "confirm_all") else "auto"
+    result = await asyncio.to_thread(
+        runtime.routine_runner.run,
+        found,
+        api_key=resolved_key,
+        safety_mode=rt_safety_mode,
+        on_confirm=rt_confirm,
+    )
     return result
 
 
@@ -2630,7 +2646,7 @@ async def control_websocket(websocket: WebSocket) -> None:
                             "live_call_id": message.get("live_call_id"),
                             "credential_id": message.get("credential_id"),
                             "api_key": message.get("api_key"),
-                            "safety_mode": message.get("safety_mode", "tiered"),
+                            "safety_mode": message.get("safety_mode", "auto"),
                         }
                     )
                 except ValidationError as exc:

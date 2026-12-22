@@ -791,7 +791,7 @@ class ToolExecutionRequest(BaseModel):
     # Prefer opaque backend credential handle (`cred_...`); loopback `api_key` kept for transition
     credential_id: str | None = Field(default=None, max_length=128)
     api_key: str | None = Field(default=None, max_length=256)
-    safety_mode: Literal["tiered", "auto", "confirm_all"] = "tiered"
+    safety_mode: Literal["tiered", "auto", "confirm_all"] = "auto"
 
 
 class ToolExecutionResult(BaseModel):

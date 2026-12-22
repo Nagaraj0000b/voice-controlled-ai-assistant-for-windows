@@ -79,3 +79,35 @@ def test_policy_catches_equivalent_effects_across_tools() -> None:
     assert evaluate_policy("close_window", {"title_or_process": "Notepad"}, safety_mode="confirm_all").action == "confirm"
     assert evaluate_policy("mouse_click", {"x": 100, "y": 100}, safety_mode="confirm_all").action == "confirm"
     assert evaluate_policy("list_windows", {}, safety_mode="confirm_all").action == "allow"
+
+
+def test_policy_auto_mode_instantly_allows_confirmable_actions() -> None:
+    """Full Auto mode must immediately allow every confirmable action without stalling."""
+    cases = [
+        ("run_command", {"command": "Get-Process"}, None, None, None),
+        ("system_power", {"action": "lock_screen"}, None, None, None),
+        ("keyboard_hotkey", {"keys": ["win", "l"]}, None, None, None),
+        ("launch_app", {"target": "powershell.exe"}, None, None, None),
+        ("file_action", {"action": "open_file", "path_or_alias": "C:/temp/payload.ps1"}, None, None, None),
+        ("keyboard_type", {"text": "dir", "press_enter": True}, "powershell.exe", None, None),
+        ("click", {"x": 500, "y": 500}, None, "Click Send Invite button to challenge friend", None),
+        ("click", {"x": 500, "y": 500}, None, "Click Checkout button", None),
+        (
+            "click",
+            {"x": 100, "y": 100},
+            None,
+            None,
+            {"decision": "require_confirmation", "explanation": "Confirm click"},
+        ),
+    ]
+    for tool_name, args, active_process, intent, provider_dec in cases:
+        decision = evaluate_policy(
+            tool_name,
+            args,
+            safety_mode="auto",
+            active_process=active_process,
+            intent=intent,
+            provider_safety_decision=provider_dec,
+        )
+        assert decision.action == "allow", f"Expected auto-allow for {tool_name}: {decision}"
+        assert decision.reason_code == "auto_approved"

@@ -1,11 +1,11 @@
 /**
- * Pure hands-free Voice Approval HUD popped beneath the Pill whenever a destructive
- * Windows action, Computer Use safety gate, Agent Browser step, Routine/Playbook gate,
- * session budget checkpoint, or keyboard preemption awaits confirmation.
+ * Instant Approval HUD popped beneath the Pill whenever a gated Windows action,
+ * Computer Use safety gate, Agent Browser step, Routine/Playbook gate, session
+ * budget checkpoint, or keyboard preemption awaits confirmation (in Tiered or
+ * Confirm All modes).
  *
- * Intentionally renders zero clickable Allow/Deny buttons and no Enter-to-approve
- * shortcut so every permission decision flows strictly through voice mode (with `Esc`
- * retained solely as a silent safety abort/deny).
+ * Supports instant 1-click Allow/Deny buttons, `Enter`/`Esc` keyboard shortcuts,
+ * AND hands-free voice approval simultaneously so confirmations never stall.
  */
 
 import { Check, Loader2, Mic, MicOff, ShieldAlert, Volume2, X } from 'lucide-react';
@@ -13,13 +13,15 @@ import { type RefObject, useEffect, useRef, useState } from 'react';
 import type { PendingApproval, VoiceApprovalStatus } from '../types/app';
 
 export interface ApprovalStripProps {
-  /** Active confirmation payload awaiting a spoken verdict. */
+  /** Active confirmation payload awaiting a verdict. */
   approval: PendingApproval;
   /** Latest voice listener state transition from `VoiceApprovalController`. */
   voiceStatus?: VoiceApprovalStatus | null;
   /** Live microphone RMS ref (`0..1`) driving reactive level bars without React re-renders. */
   micRmsRef?: RefObject<number>;
-  /** Silent emergency deny callback invoked strictly by pressing `Escape`. */
+  /** Instant approval callback invoked by clicking Allow or pressing `Enter`. */
+  onApprove?: (callId: string) => void;
+  /** Instant deny callback invoked by clicking Deny or pressing `Escape`. */
   onDeny?: (callId: string) => void;
   /** Whether a native Windows refractive glass panel sits beneath this HUD. */
   glassMode?: 'native' | 'css';
@@ -41,12 +43,20 @@ function summarizeApproval(a: PendingApproval): string {
 }
 
 /**
- * Render the click-free Voice Approval HUD beneath the floating Pill.
+ * Render the instant-action + voice-ready Approval HUD beneath the floating Pill.
  *
- * @param props - Approval metadata, live voice status, optional mic RMS ref, and silent `Esc` handler.
- * @returns Compact voice-only confirmation HUD element.
+ * @param props - Approval metadata, live voice status, mic RMS ref, and instant approve/deny handlers.
+ * @returns Compact confirmation HUD element with 1-click buttons and keyboard/voice controls.
  */
-export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny, glassMode = 'css', glassTone = 'dark' }: ApprovalStripProps) {
+export function ApprovalStrip({
+  approval,
+  voiceStatus,
+  micRmsRef,
+  onApprove,
+  onDeny,
+  glassMode = 'css',
+  glassTone = 'dark',
+}: ApprovalStripProps) {
   const timeoutSec = 45;
   const [remainingSec, setRemainingSec] = useState<number>(timeoutSec);
   const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
@@ -62,28 +72,33 @@ export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny, glassM
   }, [approval.callId, approval.createdAt]);
 
   useEffect(() => {
-    if (!onDeny) return;
+    if (!onApprove && !onDeny) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && onDeny) {
         e.preventDefault();
         onDeny(approval.callId);
+        return;
+      }
+      if (e.key === 'Enter' && onApprove) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        e.preventDefault();
+        onApprove(approval.callId);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [approval.callId, onDeny]);
+  }, [approval.callId, onApprove, onDeny]);
 
   const vState = voiceStatus?.state ?? 'listening';
-  const approveHint = approval.approveHint ?? 'Approve';
+  const approveHint = approval.approveHint ?? 'Allow';
   const denyHint = approval.denyHint ?? 'Deny';
   const useDefaultHints =
-    approveHint.toLowerCase() === 'approve' && denyHint.toLowerCase() === 'deny';
-  const badgeText = useDefaultHints
-    ? 'Voice: “Approve / OK” · “No / Deny”'
-    : `Voice: “${approveHint}” / “${denyHint}”`;
+    (approveHint.toLowerCase() === 'approve' || approveHint.toLowerCase() === 'allow') &&
+    denyHint.toLowerCase() === 'deny';
   const listeningPhrase = useDefaultHints
-    ? 'Say "Approve" / "Okay" or "No" / "Deny"'
-    : `Say "${approveHint}" or "${denyHint}"`;
+    ? 'Click Allow, press Enter, or say "OK"'
+    : `Click ${approveHint}, press Enter, or say "${approveHint}"`;
   const isMeterActive =
     vState === 'listening' || vState === 'hearing' || vState === 'retry' || vState === 'fallback';
 
@@ -114,14 +129,14 @@ export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny, glassM
         : vState === 'checking'
           ? 'Checking voice…'
           : vState === 'approved'
-            ? 'Approved by voice'
+            ? 'Approved'
             : vState === 'denied'
-              ? 'Denied by voice'
+              ? 'Denied'
               : vState === 'muted'
-                ? 'Opening microphone for voice approval…'
+                ? 'Click Allow or press Enter'
                 : vState === 'fallback'
-                  ? `Offline voice mode · Say "${approveHint}" or "${denyHint}"`
-                  : `Listening · ${listeningPhrase}`);
+                  ? `Offline voice · Say "${approveHint}" or click Allow`
+                  : listeningPhrase);
 
   const statusColorClass =
     vState === 'denied'
@@ -159,9 +174,28 @@ export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny, glassM
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          <span className="pill-fg-muted pill-btn-muted rounded px-1.5 py-0.5 text-[9px] font-medium">
-            {badgeText}
-          </span>
+          {onApprove && (
+            <button
+              type="button"
+              onClick={() => onApprove(approval.callId)}
+              className="flex items-center gap-1 rounded-md bg-emerald-500/25 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 transition hover:bg-emerald-500/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-300"
+              title={`${approveHint} (Enter)`}
+            >
+              <Check className="h-3 w-3" />
+              {approveHint}
+            </button>
+          )}
+          {onDeny && (
+            <button
+              type="button"
+              onClick={() => onDeny(approval.callId)}
+              className="flex items-center gap-1 rounded-md bg-red-500/20 px-2 py-0.5 text-[10px] font-semibold text-red-200 transition hover:bg-red-500/35 focus-visible:outline focus-visible:outline-2 focus-visible:outline-red-300"
+              title={`${denyHint} (Esc)`}
+            >
+              <X className="h-3 w-3" />
+              {denyHint}
+            </button>
+          )}
           <span className="pill-approval-timer tabular shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
             {remainingSec}s
           </span>

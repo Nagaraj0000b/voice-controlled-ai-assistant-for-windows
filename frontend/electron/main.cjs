@@ -1116,6 +1116,7 @@ function registerIpc() {
   const meterSchema = z.object({ mic: z.number().min(0).max(1), speaker: z.number().min(0).max(1), speaking: z.boolean() });
   const actionSchema = z.discriminatedUnion('type', [
     ...['start-stop', 'mute', 'ptt-down', 'ptt-up', 'vision', 'cancel', 'resume', 'rearm'].map(type => z.object({ type: z.literal(type) })),
+    z.object({ type: z.literal('approve'), callId: z.string().max(200) }),
     z.object({ type: z.literal('deny'), callId: z.string().max(200) }),
   ]);
   ipcMain.on('pill:publish', (event, payload) => {
