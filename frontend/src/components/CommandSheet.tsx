@@ -310,6 +310,17 @@ export function CommandSheet(props: CommandSheetProps) {
         </div>
 
         <div className="pill-no-drag flex items-center gap-2">
+          {window.pillBridge?.isElectron && (
+            <button
+              type="button"
+              onClick={() => void window.pillBridge?.openDashboard()}
+              title="Open dashboard"
+              aria-label="Open dashboard"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+            >
+              <PanelLeft className="h-3.5 w-3.5" />
+            </button>
+          )}
           <span className="tabular font-mono text-[10px] text-zinc-500">
             {metrics.ttfaMs !== null ? `${metrics.ttfaMs}ms` : '--'}
             {' · '}

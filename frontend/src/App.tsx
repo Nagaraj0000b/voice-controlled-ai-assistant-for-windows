@@ -1648,6 +1648,48 @@ export function App() {
   }, [approvalVoiceId, approvalVoiceDescription]);
   const alignClass = dockPosition === 'bottom' ? 'flex-col-reverse justify-start' : 'flex-col justify-start';
 
+  useEffect(() => {
+    const bridge = window.pillBridge;
+    if (!bridge) return;
+    const publish = () => bridge.publishDashboardState({
+      connectionState,
+      bridgeConnected,
+      computerUseActive,
+      messages: feed.filter((item) => item.kind !== 'tool').slice(-120).map((item) => ({
+        id: item.id,
+        kind: item.kind,
+        text: 'text' in item ? item.text.slice(-50000) : '',
+        timestamp: item.timestamp,
+      })),
+      approval: activeApproval ? { label: activeApproval.toolName.replace(/[_:]/g, ' ').slice(0, 500) } : null,
+    });
+    const offRequest = bridge.onDashboardRequest(publish);
+    const offAction = bridge.onDashboardAction((action) => {
+      if (action.type === 'focus') bridgeRef.current?.setPillTextFocused(action.focused);
+      if (action.type === 'setup') { setExpanded(true); setActiveTab('setup'); }
+      if (action.type === 'toggle-session') handleStartStopRef.current();
+      if (action.type !== 'send') return;
+      const txt = action.text.trim();
+      if (!txt || (!computerUseActive && connectionState !== 'live' && connectionState !== 'resuming')) return;
+      appendTranscriptChunk('user', txt);
+      if (activeApproval) {
+        const decision = classifyTypedApprovalText(txt);
+        if (decision === 'approve') { handleApproveAction(activeApproval.callId); return; }
+        if (decision === 'deny') { handleDenyAction(activeApproval.callId); return; }
+      }
+      if (computerUseActive && activeCuRunRef.current) {
+        const { runId, revision } = activeCuRunRef.current;
+        bridgeRef.current?.steerComputerUse(runId, revision, txt);
+        activeCuRunRef.current = { runId, revision: revision + 1 };
+        appendSystemNotice('Sent live steering update to active task.');
+        return;
+      }
+      geminiRef.current?.sendText(txt);
+    });
+    publish();
+    return () => { offRequest(); offAction(); };
+  }, [connectionState, bridgeConnected, computerUseActive, feed, activeApproval, appendTranscriptChunk, appendSystemNotice]);
+
   return (
     <div
       className={`flex h-full w-full items-center gap-2 p-3 ${alignClass} ${
