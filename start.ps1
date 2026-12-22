@@ -83,5 +83,5 @@ Start-Process -FilePath $ElectronExe `
     -RedirectStandardError $NullErr `
     -WindowStyle Hidden
 
-Write-Host "Gemini Live Pill launched (v1.8.0 · Fixed Tray Dashboard)." -ForegroundColor Green
+Write-Host "Gemini Live Pill launched (v1.9.0 · Responsive Dashboard & Glass Pill)." -ForegroundColor Green
 Write-Host "Hotkeys: Right Alt + , (PTT Hold) | Right Alt + . (Session) | Ctrl+Shift+Space (Mic) | Ctrl+Shift+L (Panel) | Ctrl+D (Voice/Text) | Esc x2 (Stop Task) | Ctrl+Alt+Bksp (Kill)" -ForegroundColor DarkGray

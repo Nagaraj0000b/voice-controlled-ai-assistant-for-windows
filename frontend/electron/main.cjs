@@ -33,11 +33,11 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 const MIN_BRIDGE_MAJOR = 1;
-const MIN_BRIDGE_MINOR = 8;
+const MIN_BRIDGE_MINOR = 9;
 
 /**
  * Return true when the running backend bridge reports a compatible 1.x version
- * (`>= 1.8.0`), preventing the dashboard from loading an older UI bundle.
+ * (`>= 1.9.0`), preventing the dashboard from loading an older UI bundle.
  */
 function isCompatibleBridgeVersion(version) {
   if (typeof version !== 'string') return false;
@@ -501,6 +501,17 @@ function sendToRenderer(channel, payload) {
   }
 }
 
+function windowVisibility() {
+  return {
+    dashboard: Boolean(dashboardWindow && !dashboardWindow.isDestroyed() && dashboardWindow.isVisible() && !dashboardWindow.isMinimized()),
+    pill: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+  };
+}
+
+function publishWindowVisibility() {
+  sendToRenderer('windows:visibility', windowVisibility());
+}
+
 function createWindow() {
   const bounds = computeTargetBounds();
 
@@ -514,7 +525,7 @@ function createWindow() {
     maximizable: false,
     minimizable: false,
     fullscreenable: false,
-    skipTaskbar: false,
+    skipTaskbar: true,
     hasShadow: false,
     show: false,
     title: 'Gemini Live Pill',
@@ -523,13 +534,16 @@ function createWindow() {
       additionalArguments: ['--gemini-pill'],
       contextIsolation: true,
       nodeIntegration: false,
-      backgroundThrottling: false,
+      backgroundThrottling: true,
       spellcheck: false,
     },
   });
 
   // Stay cleanly above maximized Chrome/VS Code/apps on Windows 11
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
+  mainWindow.setSkipTaskbar(true);
+  mainWindow.on('show', publishWindowVisibility);
+  mainWindow.on('hide', publishWindowVisibility);
   mainWindow.on('page-title-updated', (event) => event.preventDefault());
 
   // Exclude the floating Pill from screen capture & Computer Use screenshots (WDA_EXCLUDEFROMCAPTURE)
@@ -649,6 +663,9 @@ function createDashboardWindow() {
     catch { event.preventDefault(); }
   });
   child.on('blur', () => sendToRenderer('dashboard:blur'));
+  child.on('show', publishWindowVisibility);
+  child.on('hide', publishWindowVisibility);
+  child.on('restore', publishWindowVisibility);
   child.on('minimize', minimizeDashboard);
   child.on('close', (event) => {
     if (!quitting) { event.preventDefault(); minimizeDashboard(); }
@@ -800,6 +817,9 @@ function listenForApproval(id, prompt, listen) {
 }
 
 function registerIpc() {
+  ipcMain.handle('windows:get-visibility', (event) => {
+    return isTrustedIpcSender(event) ? windowVisibility() : { dashboard: false, pill: false };
+  });
   // Only the dashboard can publish session status. The compact pill can send a
   // small, validated set of user actions; it never receives credentials or owns audio.
   const pillStateSchema = z.object({

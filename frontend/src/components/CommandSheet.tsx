@@ -29,7 +29,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { MonitorInfo, VoicePreset, WindowInfo } from '../lib/bridgeClient';
 import type { SurfaceBindingState, VirtualCursorState } from '../lib/cursorStore';
 import {
@@ -233,6 +233,21 @@ function renderWorkflowIcon(icon: WorkflowMacro['icon']) {
   }
 }
 
+const ConversationRow = memo(function ConversationRow({ item }: { item: FeedItem }) {
+  if (item.kind === 'tool') return <RunTrace item={item} />;
+  if (item.kind === 'system') {
+    return <div className="py-1 text-center font-mono text-[10px] text-zinc-500">{item.text}</div>;
+  }
+  return (
+    <div className="flex items-baseline gap-2 py-0.5 text-[12px] leading-snug">
+      <span className={`w-9 shrink-0 font-mono text-[10px] uppercase tracking-wider ${item.kind === 'user' ? 'text-zinc-500' : 'text-emerald-400'}`}>
+        {item.kind === 'user' ? 'You' : 'AI'}
+      </span>
+      <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-zinc-100">{item.text}</p>
+    </div>
+  );
+});
+
 export function CommandSheet(props: CommandSheetProps) {
   const { activeTab, onTabChange, connectionState, metrics, feed } = props;
   const [showKey, setShowKey] = useState(false);
@@ -245,8 +260,11 @@ export function CommandSheet(props: CommandSheetProps) {
   const [routineTarget, setRoutineTarget] = useState('');
   const [routineKind, setRoutineKind] = useState<'open_url' | 'launch_app' | 'web_search'>('open_url');
   const [customDraft, setCustomDraft] = useState(props.preferences.custom_instructions);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const followChatRef = useRef(true);
   const textInputRef = useRef<HTMLInputElement | null>(null);
+  const deferredFeed = useDeferredValue(feed);
+  const displayedFeed = feed.length > 0 ? deferredFeed : feed;
   const isLive = connectionState === 'live' || connectionState === 'resuming';
   const modelSpec = getModelSpec(props.model);
 
@@ -261,10 +279,15 @@ export function CommandSheet(props: CommandSheetProps) {
   }, [props.textInputFocusNonce, activeTab]);
 
   useEffect(() => {
-    if (activeTab === 'chat') {
-      endRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [activeTab, feed.length]);
+    followChatRef.current = true;
+    const body = bodyRef.current;
+    if (body && activeTab !== 'chat') body.scrollTop = 0;
+  }, [activeTab]);
+
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (body && activeTab === 'chat' && followChatRef.current) body.scrollTop = body.scrollHeight;
+  }, [activeTab, displayedFeed]);
 
   const filteredVoices = useMemo(() => {
     const q = voiceFilter.trim().toLowerCase();
@@ -328,7 +351,11 @@ export function CommandSheet(props: CommandSheetProps) {
       </div>
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto px-3 py-2.5">
+      <div ref={bodyRef} onScroll={(event) => {
+        if (activeTab !== 'chat') return;
+        const body = event.currentTarget;
+        followChatRef.current = body.scrollHeight - body.scrollTop - body.clientHeight < 48;
+      }} className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
         {/* SESSION TAB */}
         {activeTab === 'chat' && (
           <div className="flex min-h-full flex-col">
@@ -472,7 +499,7 @@ export function CommandSheet(props: CommandSheetProps) {
               </div>
             )}
 
-            {feed.length === 0 ? (
+            {displayedFeed.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center text-center text-[11px] text-zinc-500">
                 <span>Ready · {props.model}</span>
                 <span className="mt-1 font-mono text-[10px] text-zinc-600">
@@ -481,31 +508,7 @@ export function CommandSheet(props: CommandSheetProps) {
               </div>
             ) : (
               <div className="space-y-1.5">
-                {feed.map((item) => {
-                  if (item.kind === 'tool') {
-                    return <RunTrace key={item.id} item={item} />;
-                  }
-                  if (item.kind === 'system') {
-                    return (
-                      <div key={item.id} className="py-1 text-center font-mono text-[10px] text-zinc-500">
-                        {item.text}
-                      </div>
-                    );
-                  }
-                  return (
-                    <div key={item.id} className="flex items-baseline gap-2 py-0.5 text-[12px] leading-snug">
-                      <span
-                        className={`w-9 shrink-0 font-mono text-[10px] uppercase tracking-wider ${
-                          item.kind === 'user' ? 'text-zinc-500' : 'text-emerald-400'
-                        }`}
-                      >
-                        {item.kind === 'user' ? 'You' : 'AI'}
-                      </span>
-                      <p className="min-w-0 flex-1 whitespace-pre-wrap text-zinc-100">{item.text}</p>
-                    </div>
-                  );
-                })}
-                <div ref={endRef} />
+                {displayedFeed.map((item) => <ConversationRow key={item.id} item={item} />)}
               </div>
             )}
           </div>
