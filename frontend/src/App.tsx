@@ -38,11 +38,14 @@ import {
   formatSpokenApprovalPrompt,
 } from './lib/voiceApproval';
 import type {
+  AppBinding,
   BrowserExtStatus,
   CanonicalRunTrace,
   ErrorLesson,
   FeedItem,
+  InstalledAppEntry,
   LatencyMetrics,
+  LogAnalysisSummary,
   MemoryItem,
   MemoryResetScope,
   MemoryStats,
@@ -52,6 +55,7 @@ import type {
   Routine,
   RoutineStep,
   SessionTelemetry,
+  TeachTaskStatus,
   UserPreemptState,
   UserPreferences,
   VoiceApprovalStatus,
@@ -249,8 +253,18 @@ export function App() {
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
   const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([]);
   const [memoryStats, setMemoryStats] = useState<MemoryStats>({ total: 0 });
+  const [appBindings, setAppBindings] = useState<AppBinding[]>([]);
+  const [installedApps, setInstalledApps] = useState<InstalledAppEntry[]>([]);
   const [errorLessons, setErrorLessons] = useState<ErrorLesson[]>([]);
+  const [logAnalysis, setLogAnalysis] = useState<LogAnalysisSummary | null>(null);
   const [playbooks, setPlaybooks] = useState<Playbook[]>([]);
+  const [teachStatus, setTeachStatus] = useState<TeachTaskStatus>({
+    recording: false,
+    session_id: '',
+    task_name: '',
+    step_count: 0,
+    elapsed_s: 0,
+  });
   const [voiceApprovalStatus, setVoiceApprovalStatus] = useState<VoiceApprovalStatus | null>(null);
   const [reaTools, setReaTools] = useState<ReaToolStatus | null>(null);
   const [browserExtStatus, setBrowserExtStatus] = useState<BrowserExtStatus | null>(null);
@@ -520,9 +534,20 @@ export function App() {
     geminiRef.current?.sendAudioStreamEnd();
   }, []);
 
+  const revealPanel = useCallback(
+    (tab?: SheetTab) => {
+      if (tab) setActiveTab(tab);
+      if (isElectron) {
+        void window.pillBridge?.openDashboard();
+      } else {
+        setExpanded(true);
+      }
+    },
+    [isElectron]
+  );
+
   const handleToggleVoiceText = useCallback(() => {
-    setExpanded(true);
-    setActiveTab('chat');
+    revealPanel('chat');
     setMicMuted((prev) => {
       const next = !prev;
       audioRef.current?.setMuted(next);
@@ -532,7 +557,7 @@ export function App() {
       }
       return next;
     });
-  }, []);
+  }, [revealPanel]);
 
   // Build compact memory snippet from top stored preferences/facts for Live context
   const buildLiveMemorySnippet = useCallback((items: MemoryItem[]): string => {
@@ -549,6 +574,8 @@ export function App() {
       setMemoryItems(res.items);
       setMemoryStats(res.stats);
       if (!q) {
+        void bridgeRef.current?.listAppBindings(50).then((bs) => setAppBindings(bs));
+        void bridgeRef.current?.listInstalledApps().then((apps) => setInstalledApps(apps));
         void bridgeRef.current?.listErrorLessons(30).then((ls) => setErrorLessons(ls));
         void bridgeRef.current?.listPlaybooks(30).then((pbs) => setPlaybooks(pbs));
         if (geminiRef.current?.isActive()) {
@@ -793,14 +820,17 @@ export function App() {
         }
         if (
           call.name === 'memory_manage' ||
+          call.name === 'app_manage' ||
           call.name === 'inspect_app_capabilities' ||
           call.name === 'computer_use' ||
           call.name === 'browser_task' ||
-          call.name === 'routine_manage'
+          call.name === 'routine_manage' ||
+          call.name === 'teach_task' ||
+          call.name === 'record_correction'
         ) {
           refreshMemoryList();
         }
-        if (call.name === 'routine_manage') {
+        if (call.name === 'routine_manage' || call.name === 'teach_task') {
           void bridgeRef.current?.listRoutines().then((list) => setRoutines(list));
         }
         setActiveToolVerb(null);
@@ -849,7 +879,7 @@ export function App() {
         const cardSummary = canonicalTrace ? canonicalTrace.summary : res.ok ? undefined : res.error ?? 'Failed';
 
         if (isComputerUse && !canonicalOk && isElectron) {
-          setExpanded(true);
+          revealPanel();
         }
 
         updateToolCard(call.id, {
@@ -861,10 +891,24 @@ export function App() {
 
         if (term.shouldNotifyLive) {
           if (isComputerUse && canonicalTrace) {
+            const rawTruthGate =
+              res.data && typeof res.data.truth_gate === 'object' && res.data.truth_gate !== null
+                ? res.data.truth_gate
+                : {
+                    verified: canonicalTrace.ok,
+                    claim_done_allowed: canonicalTrace.ok,
+                    state: canonicalTrace.state,
+                    observed_evidence: canonicalTrace.summary,
+                    missing_steps: Array.isArray(res.data?.missing_steps) ? res.data.missing_steps : [],
+                    stopped_reason: canonicalTrace.stoppedReason ?? null,
+                  };
             geminiRef.current?.sendToolResponse(call.id, call.name, {
               ok: canonicalTrace.ok,
               state: canonicalTrace.state,
               completed: canonicalTrace.completed,
+              verified: canonicalTrace.ok,
+              claim_done_allowed: canonicalTrace.ok,
+              truth_gate: rawTruthGate,
               summary: canonicalTrace.summary,
               last_verified: canonicalTrace.lastVerified ?? null,
               stopped_reason: canonicalTrace.stoppedReason ?? null,
@@ -902,14 +946,17 @@ export function App() {
         }
         if (
           call.name === 'memory_manage' ||
+          call.name === 'app_manage' ||
           call.name === 'inspect_app_capabilities' ||
           call.name === 'computer_use' ||
           call.name === 'browser_task' ||
-          call.name === 'routine_manage'
+          call.name === 'routine_manage' ||
+          call.name === 'teach_task' ||
+          call.name === 'record_correction'
         ) {
           refreshMemoryList();
         }
-        if (call.name === 'routine_manage') {
+        if (call.name === 'routine_manage' || call.name === 'teach_task') {
           void bridgeRef.current?.listRoutines().then((list) => setRoutines(list));
         }
         setActiveToolVerb(null);
@@ -931,7 +978,7 @@ export function App() {
         }
       }
     },
-    [isElectron, updateScreenPreview, updateToolCard]
+    [isElectron, revealPanel, updateScreenPreview, updateToolCard]
   );
 
   useEffect(() => {
@@ -986,12 +1033,18 @@ export function App() {
           setMemoryItems(res.items);
           setMemoryStats(res.stats);
         });
+        void bridge.listAppBindings(50).then((bs) => setAppBindings(bs));
+        void bridge.listInstalledApps().then((apps) => setInstalledApps(apps));
         void bridge.listErrorLessons(30).then((ls) => setErrorLessons(ls));
         void bridge.listPlaybooks(30).then((pbs) => setPlaybooks(pbs));
+        void bridge.getTeachStatus().then((ts) => setTeachStatus(ts));
         void bridge.getBrowserExtStatus().then((st) => {
           if (st) setBrowserExtStatus(st);
         });
         void bridge.listRoutines().then((list) => setRoutines(list));
+      },
+      onTeachStatus: (st) => {
+        setTeachStatus(st);
       },
       onBrowserExtStatus: (st) => {
         setBrowserExtStatus((prev) => ({
@@ -1346,8 +1399,7 @@ export function App() {
       pttActiveRef.current = false;
       pttStartedSessionRef.current = false;
       setPttActive(false);
-      setExpanded(true);
-      setActiveTab('setup');
+      revealPanel('setup');
       return;
     }
     // Phase 1: Do NOT silently clear emergency stop on Play — require explicit Re-Arm!
@@ -1443,8 +1495,7 @@ export function App() {
       await audioRef.current?.stop();
       setConnectionError(err instanceof Error ? err.message : String(err));
       setConnectionState('error');
-      setExpanded(true);
-      setActiveTab('chat');
+      revealPanel('chat');
     }
   };
 
@@ -1998,6 +2049,14 @@ export function App() {
       onUpdatePreferences={handleUpdatePreferences}
       memoryItems={memoryItems}
       memoryStats={memoryStats}
+      appBindings={appBindings}
+      onDeleteAppBinding={(id) => {
+        void bridgeRef.current?.deleteAppBinding(id).then((st) => {
+          if (st) setMemoryStats(st);
+          setAppBindings((prev) => prev.filter((b) => b.id !== id));
+          refreshMemoryList();
+        });
+      }}
       reaTools={reaTools}
       onRefreshMemory={refreshMemoryList}
       onDeleteMemoryItem={(id) => {
@@ -2074,9 +2133,9 @@ export function App() {
           .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
       }}
       routines={routines}
-      onRunRoutine={(id) => {
+      onRunRoutine={(id, params) => {
         void bridgeRef.current
-          ?.runRoutine(id)
+          ?.runRoutine(id, params)
           .then((res) => appendSystemNotice(res.summary || 'Routine completed.'))
           .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
       }}
@@ -2092,6 +2151,96 @@ export function App() {
       onDeleteRoutine={(id) => {
         void bridgeRef.current?.deleteRoutine(id).then(() => {
           setRoutines((prev) => prev.filter((r) => r.id !== id));
+        });
+      }}
+      teachStatus={teachStatus}
+      onStartTeach={async (taskName, narration) => {
+        const res = await bridgeRef.current?.startTeachTask(taskName, narration);
+        if (res?.ok) {
+          setTeachStatus(res);
+          appendSystemNotice(`Teach Mode started: "${taskName}". Show me the steps, then click Stop & Save.`);
+        } else if (res?.error) {
+          appendSystemNotice(res.error);
+        }
+      }}
+      onStopTeach={async (taskName) => {
+        const res = await bridgeRef.current?.stopTeachTask(taskName);
+        if (res?.ok) {
+          setTeachStatus({ recording: false, session_id: '', task_name: '', step_count: 0, elapsed_s: 0 });
+          void bridgeRef.current?.listRoutines().then((list) => setRoutines(list));
+          appendSystemNotice(res.summary || 'Saved taught task.');
+          refreshMemoryList();
+        } else if (res?.error) {
+          appendSystemNotice(res.error);
+        }
+      }}
+      onCancelTeach={async () => {
+        await bridgeRef.current?.cancelTeachTask();
+        setTeachStatus({ recording: false, session_id: '', task_name: '', step_count: 0, elapsed_s: 0 });
+        appendSystemNotice('Teach Mode cancelled.');
+      }}
+      installedApps={installedApps}
+      onRescanInstalledApps={async () => {
+        try {
+          const stats = await bridgeRef.current?.rescanInstalledApps();
+          const apps = await bridgeRef.current?.listInstalledApps();
+          if (apps) setInstalledApps(apps);
+          if (stats) {
+            appendSystemNotice(`Indexed ${stats.total} installed Windows apps (+${stats.added} new).`);
+          }
+          refreshMemoryList();
+        } catch (err) {
+          appendSystemNotice(err instanceof Error ? err.message : String(err));
+        }
+      }}
+      onPinInstalledApp={(appId, pinned) => {
+        void bridgeRef.current?.pinInstalledApp(appId, pinned).then((updated) => {
+          setInstalledApps((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+          refreshMemoryList();
+        });
+      }}
+      onBindInstalledAppAlias={async (app, alias) => {
+        try {
+          await bridgeRef.current?.bindInstalledAppAlias({
+            canonical_name: app.display_name,
+            aliases: [alias],
+            launch_target: app.launch_target,
+            launch_kind: app.launch_kind,
+          });
+          appendSystemNotice(`Bound alias "${alias}" → ${app.display_name}.`);
+          refreshMemoryList();
+        } catch (err) {
+          appendSystemNotice(err instanceof Error ? err.message : String(err));
+        }
+      }}
+      onRecordCorrection={async (input) => {
+        try {
+          const res = await bridgeRef.current?.recordCorrection(input);
+          if (res?.summary) appendSystemNotice(res.summary);
+          refreshMemoryList();
+        } catch (err) {
+          appendSystemNotice(err instanceof Error ? err.message : String(err));
+        }
+      }}
+      logAnalysis={logAnalysis}
+      onAnalyzeLogs={async () => {
+        try {
+          const res = await bridgeRef.current?.analyzeErrorLogs();
+          if (res) {
+            setLogAnalysis(res.analysis);
+            setErrorLessons(res.lessons);
+            appendSystemNotice(
+              `Analyzed ${res.analysis.total_runs} runs (${res.analysis.success_rate_pct}% verified). Updated ${res.analysis.lessons_created_or_updated} rule(s).`
+            );
+          }
+        } catch (err) {
+          appendSystemNotice(err instanceof Error ? err.message : String(err));
+        }
+      }}
+      onUpdateErrorLesson={(id, patch) => {
+        void bridgeRef.current?.updateErrorLesson(id, patch).then((updated) => {
+          setErrorLessons((prev) => prev.map((l) => (l.id === updated.id ? updated : l)));
+          refreshMemoryList();
         });
       }}
       autostartEnabled={autostartEnabled}

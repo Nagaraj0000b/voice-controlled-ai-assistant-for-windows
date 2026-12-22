@@ -34,6 +34,8 @@ try {
 // Dedicated userData path & disable flaky Windows GPU shader disk-cache lock
 app.setPath('userData', path.join(app.getPath('appData'), 'gemini-live-pill'));
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+// Prevent Chromium from hijacking Windows SMTC / hardware media keys (play/pause/next/prev)
+app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling');
 // Prevent Chromium from throttling AudioWorklets when the Pill loses focus
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
@@ -1143,7 +1145,7 @@ function registerIpc() {
     if (isTrustedIpcSender(event)) minimizeDashboard();
   });
   ipcMain.handle('dashboard:open', (event) => {
-    if (isTrustedIpcSender(event, mainWindow)) showDashboard();
+    if (isTrustedIpcSender(event, mainWindow) || isTrustedIpcSender(event, dashboardWindow)) showDashboard();
   });
   ipcMain.handle('pill:voice-approval', (event, id, prompt, listen) => {
     if (!isTrustedIpcSender(event) || typeof id !== 'string' || id.length > 100 ||

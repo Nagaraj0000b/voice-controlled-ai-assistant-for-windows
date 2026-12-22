@@ -63,6 +63,31 @@ async function sendToTab(tabId, payload) {
 }
 
 /**
+ * Reliably un-minimize and focus a Chrome browser window.
+ *
+ * On Windows, calling `chrome.windows.update(id, { focused: true, state: 'maximized' })`
+ * directly on a minimized window frequently leaves the window minimized in the taskbar.
+ * Restoring to `'normal'` first and then maximizing + focusing ensures the window pops up.
+ *
+ * @param {number | null | undefined} windowId
+ * @returns {Promise<void>}
+ */
+async function focusBrowserWindow(windowId) {
+  if (typeof windowId !== 'number') return;
+  try {
+    const win = await chrome.windows.get(windowId);
+    if (win && win.state === 'minimized') {
+      await chrome.windows.update(windowId, { state: 'normal', focused: true });
+    }
+    await chrome.windows.update(windowId, { focused: true, state: 'maximized' });
+  } catch {
+    try {
+      await chrome.windows.update(windowId, { focused: true });
+    } catch {}
+  }
+}
+
+/**
  * Return the target tab (explicit `tabId` or active tab in last-focused normal window).
  * @param {number | null | undefined} tabId
  */
@@ -137,10 +162,14 @@ async function handleRpc(msg) {
       return { ok: false, error: `No open tab matching '${params.query || params.tab_id}'.` };
     }
     await chrome.tabs.update(target.id, { active: true });
-    if (typeof target.windowId === 'number') {
-      await chrome.windows.update(target.windowId, { focused: true, state: 'maximized' });
-    }
-    return { ok: true, tab_id: target.id, title: target.title || '', url: target.url || '' };
+    await focusBrowserWindow(target.windowId);
+    return {
+      ok: true,
+      tab_id: target.id,
+      window_id: target.windowId,
+      title: target.title || '',
+      url: target.url || '',
+    };
   }
 
   if (op === 'close_tab') {
@@ -178,17 +207,13 @@ async function handleRpc(msg) {
       const tab = await resolveTab(params.tab_id);
       if (tab && typeof tab.id === 'number' && !tab.incognito) {
         const updated = await chrome.tabs.update(tab.id, { url, active: true });
-        if (typeof updated.windowId === 'number') {
-          await chrome.windows.update(updated.windowId, { focused: true, state: 'maximized' });
-        }
-        return { ok: true, tab_id: updated.id, url, same_tab: true };
+        await focusBrowserWindow(updated.windowId);
+        return { ok: true, tab_id: updated.id, window_id: updated.windowId, url, same_tab: true };
       }
     }
     const created = await chrome.tabs.create({ url, active: true });
-    if (typeof created.windowId === 'number') {
-      await chrome.windows.update(created.windowId, { focused: true, state: 'maximized' });
-    }
-    return { ok: true, tab_id: created.id, url, same_tab: false };
+    await focusBrowserWindow(created.windowId);
+    return { ok: true, tab_id: created.id, window_id: created.windowId, url, same_tab: false };
   }
 
   if (op === 'read_dom' || op === 'dom_click' || op === 'dom_type') {
@@ -200,6 +225,7 @@ async function handleRpc(msg) {
     if (!/^https?:\/\//i.test(tabUrl)) {
       return { ok: false, error: 'Cannot script internal browser pages.' };
     }
+    await focusBrowserWindow(tab.windowId);
     return await sendToTab(tab.id, { op, ...params });
   }
 

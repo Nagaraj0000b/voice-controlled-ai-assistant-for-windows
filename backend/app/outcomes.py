@@ -457,6 +457,9 @@ class ComputerUseOutcome:
     task_id: str | None = None
     final_screenshot_base64: str | None = None
     logging_healthy: bool = True
+    verification_evidence: str | None = None
+    missing_steps: list[str] = field(default_factory=list)
+    recovery_attempts: int = 0
 
     @property
     def ok(self) -> bool:
@@ -481,6 +484,8 @@ class ComputerUseOutcome:
             "state": self.state,
             "ok": self.ok,
             "completed": self.completed,
+            "verified": self.ok,
+            "claim_done_allowed": self.ok,
             "stopped_reason": None if self.ok else (self.stopped_reason or self.state),
             "summary": scrub_sensitive_text(self.summary, max_len=480),
             "model": self.model,
@@ -498,4 +503,15 @@ class ComputerUseOutcome:
             "phase_timings_ms": {k: round(v, 1) for k, v in self.phase_timings_ms.items()},
             "actions": [a.to_dict() for a in self.actions[-16:]],
             "logging_healthy": self.logging_healthy,
+            "verification_evidence": scrub_sensitive_text(self.verification_evidence, max_len=280) if self.verification_evidence else None,
+            "missing_steps": [scrub_sensitive_text(s, max_len=140) for s in self.missing_steps[:5]],
+            "recovery_attempts": self.recovery_attempts,
+            "truth_gate": {
+                "verified": self.ok,
+                "claim_done_allowed": self.ok,
+                "state": self.state,
+                "observed_evidence": scrub_sensitive_text(self.verification_evidence or self.summary, max_len=240),
+                "missing_steps": [scrub_sensitive_text(s, max_len=140) for s in self.missing_steps[:5]],
+                "stopped_reason": None if self.ok else (self.stopped_reason or self.state),
+            },
         }

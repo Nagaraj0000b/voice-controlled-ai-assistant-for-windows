@@ -9,11 +9,11 @@ import {
 } from './toolSchemas';
 
 describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', () => {
-  it('declares all 41 tools including verified Calculator and the desktop and browser tools', () => {
+  it('declares all 44 tools including app_manage, teach_task, record_correction, verified Calculator, and desktop/browser tools', () => {
     const blocking = buildToolDeclarations('BLOCKING');
     const nonBlocking = buildToolDeclarations('NON_BLOCKING');
     const omitted = buildToolDeclarations('OMIT');
-    expect(blocking.length).toBe(41);
+    expect(blocking.length).toBe(44);
     expect(blocking[0].name).toBe('draw_in_canvas');
     expect(blocking.every((d) => d.behavior === 'BLOCKING')).toBe(true);
     expect(nonBlocking.every((d) => d.behavior === 'NON_BLOCKING')).toBe(true);
@@ -27,6 +27,9 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
       'browser_act',
       'routine_manage',
       'memory_manage',
+      'app_manage',
+      'teach_task',
+      'record_correction',
       'inspect_app_capabilities',
       'uia_set_value',
       'set_overlay_theme',
@@ -52,6 +55,18 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
     expect(validateToolArgs('calculator_compute', { expression: '485 * 37' }).ok).toBe(true);
     expect(validateToolArgs('keyboard_type', { text: 'A poem', target_window: 'Notepad' }).ok).toBe(true);
     expect(validateToolArgs('memory_manage', { action: 'save', title: 'Browser', content: 'Prefer Chrome' }).ok).toBe(true);
+    expect(
+      validateToolArgs('app_manage', {
+        action: 'bind_window',
+        canonical_name: 'Antigravity IDE',
+        aliases: ['antigravity ide'],
+      }).ok
+    ).toBe(true);
+    expect(validateToolArgs('app_manage', { action: 'search_installed', query: 'antigravity' }).ok).toBe(true);
+    expect(validateToolArgs('app_manage', { action: 'invalid_action' }).ok).toBe(false);
+    expect(formatToolVerb('app_manage', { action: 'bind_window', canonical_name: 'Antigravity IDE' })).toContain('Binding');
+    expect(requiresUserConfirmation('confirm_all', 'app_manage', { action: 'search_installed' })).toBe(false);
+    expect(requiresUserConfirmation('confirm_all', 'app_manage', { action: 'list' })).toBe(false);
     expect(validateToolArgs('inspect_app_capabilities', { title_or_process: 'code.exe', deep: true }).ok).toBe(true);
     expect(validateToolArgs('uia_set_value', { name: 'Search', value: 'hello', press_enter: true }).ok).toBe(true);
     expect(validateToolArgs('set_overlay_theme', { bg_color: '#111827', text_color: '#F9FAFB' }).ok).toBe(true);
@@ -72,9 +87,17 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
     expect(prompt).toContain('NEVER switch languages mid-conversation');
     expect(prompt).toContain('<custom_instructions>');
     expect(prompt).toContain('<memory>');
+    expect(prompt).toContain('app_manage');
+    expect(prompt).toContain('teach_task');
+    expect(prompt).toContain('record_correction');
+    expect(prompt).toContain('[INSTALLED APPS MAP]');
+    expect(prompt).toContain('[LEARNED APP ALIASES]');
     expect(prompt).toContain('draw_in_canvas');
     expect(prompt).toContain('browser_task');
-    expect(prompt).toContain('Report only confirmed effects');
+    expect(prompt).toContain('STRICT TRUTHFULNESS GATE');
+    expect(prompt).toContain('claim_done_allowed');
+    expect(validateToolArgs('teach_task', { action: 'start', task_name: 'Export report' }).ok).toBe(true);
+    expect(validateToolArgs('record_correction', { mistake: 'Opened Edge', correct_behavior: 'Use Chrome', preferred_browser: 'chrome' }).ok).toBe(true);
   });
 
   it('validates multi-browser open_url & web_search and rejects unsafe schemes', () => {

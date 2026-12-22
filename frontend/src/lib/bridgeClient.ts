@@ -40,6 +40,8 @@ export const WindowInfoSchema = z.object({
   top: z.number().int(),
   width: z.number().int(),
   height: z.number().int(),
+  executable_path: z.string().optional(),
+  window_class: z.string().optional(),
 });
 export type WindowInfo = z.infer<typeof WindowInfoSchema>;
 
@@ -125,8 +127,11 @@ export interface ComputerUseConfirmEvent {
 }
 
 import type {
+  AppBinding,
   BrowserExtStatus,
   ErrorLesson,
+  InstalledAppEntry,
+  LogAnalysisSummary,
   MemoryItem,
   MemoryResetScope,
   MemoryStats,
@@ -135,6 +140,7 @@ import type {
   ReaToolStatus,
   Routine,
   RoutineStep,
+  TeachTaskStatus,
   UserPreferences,
   WorkflowMacro,
 } from '../types/app';
@@ -245,6 +251,7 @@ export interface BridgeListeners {
   onDoubleEscStop?: (runId: string | null) => void;
   onPreferencesUpdated?: (prefs: UserPreferences) => void;
   onBrowserExtStatus?: (status: BrowserExtStatus) => void;
+  onTeachStatus?: (status: TeachTaskStatus) => void;
   onError?: (message: string) => void;
 }
 
@@ -504,6 +511,17 @@ export class WindowsBridgeClient {
           });
         } else if (type === 'preferences_updated' && msg.preferences) {
           this.listeners.onPreferencesUpdated?.(msg.preferences as UserPreferences);
+        } else if (type === 'teach_status') {
+          this.listeners.onTeachStatus?.({
+            recording: Boolean(msg.recording),
+            session_id: String(msg.session_id ?? ''),
+            task_name: String(msg.task_name ?? ''),
+            step_count: Number(msg.step_count ?? 0),
+            elapsed_s: Number(msg.elapsed_s ?? 0),
+            recent_steps: Array.isArray(msg.recent_steps)
+              ? (msg.recent_steps as TeachTaskStatus['recent_steps'])
+              : undefined,
+          });
         } else if (type === 'error') {
           this.listeners.onError?.(String(msg.message ?? 'Bridge error'));
         }
@@ -904,6 +922,24 @@ export class WindowsBridgeClient {
     await fetch(`${BRIDGE_HTTP_URL}/api/playbooks/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
+  /** Fetch all persisted user-taught Windows App Bindings. */
+  async listAppBindings(limit = 50): Promise<AppBinding[]> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/app-bindings?limit=${encodeURIComponent(String(limit))}`);
+    if (!res.ok) return [];
+    const body = (await res.json()) as { bindings?: AppBinding[] };
+    return Array.isArray(body.bindings) ? body.bindings : [];
+  }
+
+  /** Delete a persisted App Binding by ID, canonical name, or alias. */
+  async deleteAppBinding(id: string): Promise<MemoryStats | null> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/app-bindings/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { stats?: MemoryStats };
+    return body.stats ?? null;
+  }
+
   async listRoutines(): Promise<Routine[]> {
     const res = await fetch(`${BRIDGE_HTTP_URL}/api/routines`);
     if (!res.ok) return [];
@@ -935,15 +971,146 @@ export class WindowsBridgeClient {
     await fetch(`${BRIDGE_HTTP_URL}/api/routines/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
-  async runRoutine(id: string): Promise<{ ok: boolean; summary: string; elapsed_ms?: number }> {
+  async runRoutine(
+    id: string,
+    params?: Record<string, string>
+  ): Promise<{ ok: boolean; summary: string; elapsed_ms?: number; healed_steps?: number; missing_parameters?: string[] }> {
     const res = await fetch(`${BRIDGE_HTTP_URL}/api/routines/${encodeURIComponent(id)}/run`, {
       method: 'POST',
+      headers: params && Object.keys(params).length > 0 ? { 'Content-Type': 'application/json' } : undefined,
+      body: params && Object.keys(params).length > 0 ? JSON.stringify({ params }) : undefined,
     });
     if (!res.ok) {
       const detail = await res.json().catch(() => ({ detail: res.statusText }));
       throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
     }
-    return (await res.json()) as { ok: boolean; summary: string; elapsed_ms?: number };
+    return (await res.json()) as {
+      ok: boolean;
+      summary: string;
+      elapsed_ms?: number;
+      healed_steps?: number;
+      missing_parameters?: string[];
+    };
+  }
+
+  async listInstalledApps(query = ''): Promise<InstalledAppEntry[]> {
+    const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/apps/catalog${qs}`);
+    if (!res.ok) return [];
+    const body = (await res.json()) as { apps?: InstalledAppEntry[] };
+    return Array.isArray(body.apps) ? body.apps : [];
+  }
+
+  async rescanInstalledApps(): Promise<{ total: number; added: number; updated: number; removed: number }> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/apps/rescan`, { method: 'POST' });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
+    }
+    return (await res.json()) as { total: number; added: number; updated: number; removed: number };
+  }
+
+  async pinInstalledApp(appId: string, pinned: boolean): Promise<InstalledAppEntry> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/apps/catalog/${encodeURIComponent(appId)}/pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned }),
+    });
+    if (!res.ok) throw new Error(res.statusText);
+    const body = (await res.json()) as { app: InstalledAppEntry };
+    return body.app;
+  }
+
+  async bindInstalledAppAlias(input: {
+    canonical_name: string;
+    aliases: string[];
+    launch_target: string;
+    launch_kind: 'executable' | 'shortcut' | 'aumid' | 'app_uri';
+  }): Promise<AppBinding | null> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/apps/bindings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        canonical_name: input.canonical_name,
+        aliases: input.aliases,
+        launch_target: input.launch_target,
+        launch_kind: input.launch_kind,
+        source: 'manual',
+      }),
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
+    }
+    const body = (await res.json()) as { binding?: AppBinding };
+    return body.binding ?? null;
+  }
+
+  async getTeachStatus(): Promise<TeachTaskStatus> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/teach/status`);
+    if (!res.ok) return { recording: false, session_id: '', task_name: '', step_count: 0, elapsed_s: 0 };
+    return (await res.json()) as TeachTaskStatus;
+  }
+
+  async startTeachTask(taskName: string, narration = ''): Promise<TeachTaskStatus & { ok: boolean; error?: string }> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/teach/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_name: taskName, narration }),
+    });
+    if (!res.ok) throw new Error(res.statusText);
+    return (await res.json()) as TeachTaskStatus & { ok: boolean; error?: string };
+  }
+
+  async stopTeachTask(taskName?: string): Promise<{ ok: boolean; summary?: string; routine?: Routine; error?: string }> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/teach/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(taskName ? { task_name: taskName } : {}),
+    });
+    if (!res.ok) throw new Error(res.statusText);
+    return (await res.json()) as { ok: boolean; summary?: string; routine?: Routine; error?: string };
+  }
+
+  async cancelTeachTask(): Promise<void> {
+    await fetch(`${BRIDGE_HTTP_URL}/api/teach/cancel`, { method: 'POST' }).catch(() => undefined);
+  }
+
+  async analyzeErrorLogs(): Promise<{ analysis: LogAnalysisSummary; lessons: ErrorLesson[] }> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/lessons/analyze`, { method: 'POST' });
+    if (!res.ok) throw new Error(res.statusText);
+    return (await res.json()) as { analysis: LogAnalysisSummary; lessons: ErrorLesson[] };
+  }
+
+  async updateErrorLesson(
+    lessonId: string,
+    patch: { pinned?: boolean; status?: 'active' | 'resolved'; avoid_rule?: string; resolution?: string }
+  ): Promise<ErrorLesson> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/lessons/${encodeURIComponent(lessonId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) throw new Error(res.statusText);
+    const body = (await res.json()) as { lesson: ErrorLesson };
+    return body.lesson;
+  }
+
+  async recordCorrection(input: {
+    mistake: string;
+    correct_behavior: string;
+    preferred_browser?: 'default' | 'edge' | 'chrome' | 'brave' | 'firefox';
+  }): Promise<{ ok: boolean; summary?: string }> {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/corrections`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
+    }
+    return (await res.json()) as { ok: boolean; summary?: string };
   }
 
   async listWorkflows(): Promise<WorkflowMacro[]> {

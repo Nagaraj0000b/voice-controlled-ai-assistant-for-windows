@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass, field
 import math
 import os
 from pathlib import Path
@@ -30,7 +31,22 @@ import winreg
 
 import psutil
 
+from .app_catalog import (
+    DiscoveredApp,
+    detect_ambiguous_candidates,
+    discover_apps_folder,
+    discover_shortcuts,
+    get_process_aumid,
+    get_process_exe_path,
+    get_window_class_name,
+    resolve_effective_window_pid,
+    resolve_lnk_metadata,
+    score_app_query,
+    search_installed_apps,
+)
 from .desktop_session import attach_thread_to_input_desktop
+from .memory_store import AppBinding, MemoryStore
+from .policy import evaluate_policy
 from .input_guard import (
     ElevatedWindowBlockedError,
     InputGuard,
@@ -77,16 +93,30 @@ from .uia_inspector import UIAutomationEngine
 
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
 GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 DWMWA_CLOAKED = 14
 
 SW_SHOWNORMAL = 1
+SW_SHOWMINIMIZED = 2
 SW_SHOWMAXIMIZED = 3
 SW_SHOW = 5
 SW_MINIMIZE = 6
 SW_RESTORE = 9
 WM_CLOSE = 0x0010
+WM_SYSCOMMAND = 0x0112
+WM_APPCOMMAND = 0x0319
+HWND_BROADCAST = 0xFFFF
+SC_RESTORE = 0xF120
+SMTO_ABORTIFHUNG = 0x0002
+WPF_RESTORETOMAXIMIZED = 0x0002
+ASFW_ANY = 0xFFFFFFFF
+
+APPCOMMAND_MEDIA_NEXTTRACK = 11
+APPCOMMAND_MEDIA_PREVIOUSTRACK = 12
+APPCOMMAND_MEDIA_STOP = 13
+APPCOMMAND_MEDIA_PLAY_PAUSE = 14
 
 HWND_TOPMOST = ctypes.c_void_p(-1)
 HWND_NOTOPMOST = ctypes.c_void_p(-2)
@@ -149,6 +179,9 @@ for _d in "0123456789":
 EXTENDED_VKS: frozenset[int] = frozenset({
     0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E,
     0x5B, 0x5C, 0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB2, 0xB3,
+})
+GLOBAL_MEDIA_VKS: frozenset[int] = frozenset({
+    0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB2, 0xB3,
 })
 MODIFIER_VKS: tuple[int, ...] = (0x10, 0x11, 0x12, 0x5B, 0x5C)
 
@@ -333,6 +366,17 @@ class POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
 
 
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", POINT),
+        ("ptMaxPosition", POINT),
+        ("rcNormalPosition", RECT),
+    ]
+
+
 class MONITORINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
 
@@ -379,10 +423,26 @@ user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+user32.AllowSetForegroundWindow.restype = wintypes.BOOL
 user32.BringWindowToTop.argtypes = [wintypes.HWND]
 user32.BringWindowToTop.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wintypes.BOOL
+user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindowAsync.restype = wintypes.BOOL
+user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+user32.GetWindowPlacement.restype = wintypes.BOOL
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+user32.SendMessageTimeoutW.restype = ctypes.c_size_t
 user32.SetWindowPos.argtypes = [
     wintypes.HWND, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
 ]
@@ -401,6 +461,8 @@ user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 user32.SetCursorPos.restype = wintypes.BOOL
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 user32.SendInput.restype = wintypes.UINT
+user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+user32.MapVirtualKeyW.restype = wintypes.UINT
 user32.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
 user32.MonitorFromPoint.restype = wintypes.HMONITOR
 user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
@@ -505,42 +567,39 @@ def _describe_shell_execute_error(code: int) -> str:
 
 
 def _score_app_match(query_key: str, candidate_name: str) -> int:
-    """Score how closely a Start Menu / AppsFolder display name matches `query_key`.
+    """Score how closely a Start Menu / AppsFolder display name matches ``query_key``.
 
-    Strategy
-    --------
-    Prefers exact normalized matches, then prefix matches, then whole-word token
-    containment, and finally substring matches, while penalizing uninstaller/help
-    shortcuts unless explicitly requested by the query.
-
-    Parameters
-    ----------
-    query_key:
-        Normalized user/model app name.
-    candidate_name:
-        Raw display name of a Start Menu shortcut or installed UWP/MSIX app.
-
-    Returns
-    -------
-    int
-        Match score (0 means no match; higher is better).
+    Delegates to the unified multi-tier ``score_app_query`` engine in ``app_catalog``.
     """
-    cand_key = _normalize_app_key(candidate_name)
-    if not query_key or not cand_key:
-        return 0
-    if any(kw in cand_key for kw in _UNINSTALL_KEYWORDS) and not any(kw in query_key for kw in _UNINSTALL_KEYWORDS):
-        return 0
-    if cand_key == query_key:
-        return 100
-    if cand_key.startswith(f"{query_key} ") or cand_key.startswith(query_key):
-        return max(75, 90 - min(15, len(cand_key) - len(query_key)))
-    q_tokens = query_key.split()
-    c_tokens = cand_key.split()
-    if q_tokens and all(tok in c_tokens for tok in q_tokens):
-        return max(65, 80 - abs(len(c_tokens) - len(q_tokens)) * 3)
-    if len(query_key) >= 3 and query_key in cand_key:
-        return max(40, 60 - min(20, len(cand_key) - len(query_key)))
-    return 0
+    return score_app_query(query_key, candidate_name)
+
+
+STRICT_CATALOG_LAUNCH_MIN_SCORE = 82
+_ALLOWED_RAW_SHELLEXEC_EXTS: tuple[str, ...] = (".msc", ".cpl", ".exe", ".lnk")
+
+
+def _installed_entry_to_discovered(entry: Any) -> DiscoveredApp:
+    """Convert a persisted SQLite ``InstalledAppEntry`` into a ``DiscoveredApp`` for unified launch."""
+    src = entry.source if entry.source in (
+        "start_menu",
+        "taskbar",
+        "desktop",
+        "apps_folder",
+        "uninstall_reg",
+        "local_programs",
+    ) else "start_menu"
+    return DiscoveredApp(
+        display_name=entry.display_name,
+        launch_kind=entry.launch_kind,
+        launch_target=entry.launch_target,
+        launch_args=list(entry.launch_args),
+        working_dir=entry.working_dir,
+        resolved_exe_path=entry.exe_path,
+        process_name=entry.process_name,
+        aumid=entry.aumid,
+        source=src,  # type: ignore[arg-type]
+        description=entry.description,
+    )
 
 
 def resolve_app_executable(exe_name: str) -> str | None:
@@ -586,41 +645,12 @@ def resolve_app_executable(exe_name: str) -> str | None:
 
 
 def _get_start_menu_shortcuts() -> list[tuple[str, str]]:
-    """Return a TTL-cached list of `(display_name, lnk_path)` entries from Windows Start Menu."""
-    global _START_MENU_CACHE
-    now = time.monotonic()
-    with _APP_DISCOVERY_LOCK:
-        cached_at, cached_items = _START_MENU_CACHE
-        if cached_items and (now - cached_at) < _START_MENU_CACHE_TTL_S:
-            return cached_items
-
-    roots = [
-        Path(os.environ.get("ProgramData", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-    ]
-    items: list[tuple[str, str]] = []
-    seen_paths: set[str] = set()
-    for root in roots:
-        if not root.is_dir():
-            continue
-        try:
-            for entry in root.rglob("*.lnk"):
-                full = str(entry)
-                low = full.lower()
-                if low in seen_paths:
-                    continue
-                seen_paths.add(low)
-                items.append((entry.stem, full))
-        except OSError:
-            continue
-
-    with _APP_DISCOVERY_LOCK:
-        _START_MENU_CACHE = (now, items)
-    return items
+    """Return a TTL-cached list of ``(display_name, lnk_path)`` across Taskbar, Start Menu, and Desktop."""
+    return [(name, path) for name, path, _source in discover_shortcuts()]
 
 
 def resolve_start_menu_shortcut(query: str) -> tuple[str, str] | None:
-    """Resolve an application display name to an installed Start Menu `.lnk` shortcut.
+    """Resolve an application display name to a Taskbar, Start Menu, or Desktop ``.lnk`` shortcut.
 
     Parameters
     ----------
@@ -644,57 +674,12 @@ def resolve_start_menu_shortcut(query: str) -> tuple[str, str] | None:
 
 
 def _enumerate_apps_folder_com() -> list[tuple[str, str]]:
-    """Enumerate installed Windows Start/UWP/MSIX apps from `shell:AppsFolder` via COM.
-
-    Runs in an STA-safe fashion so it never conflicts with threads already initialized
-    as MTA by `pycaw` or UI Automation.
-
-    Returns
-    -------
-    list[tuple[str, str]]
-        List of ``(display_name, aumid_or_shell_path)`` pairs.
-    """
-    result: list[tuple[str, str]] = []
-
-    def _run_sta() -> None:
-        import comtypes
-        import comtypes.client
-
-        co_inited = False
-        try:
-            comtypes.CoInitialize()
-            co_inited = True
-        except OSError:
-            # Thread already initialized in another apartment mode; attempt COM call anyway.
-            co_inited = False
-        try:
-            shell_app = comtypes.client.CreateObject("Shell.Application")
-            folder = shell_app.NameSpace("shell:AppsFolder")
-            if folder is None:
-                return
-            for item in folder.Items():
-                name = str(getattr(item, "Name", "") or "").strip()
-                path = str(getattr(item, "Path", "") or "").strip()
-                if name and path:
-                    result.append((name, path))
-        except Exception:
-            return
-        finally:
-            if co_inited:
-                try:
-                    comtypes.CoUninitialize()
-                except Exception:
-                    pass
-
-    # Execute on a dedicated short-lived STA thread to guarantee apartment isolation.
-    worker = threading.Thread(target=_run_sta, name="appsfolder-enum", daemon=True)
-    worker.start()
-    worker.join(timeout=4.0)
-    return result
+    """Enumerate installed Windows Start/UWP/MSIX apps from ``shell:AppsFolder`` via STA COM."""
+    return discover_apps_folder()
 
 
 def resolve_installed_app_aumid(query: str) -> tuple[str, str] | None:
-    """Resolve an application display name to its `shell:AppsFolder` AUMID/path (TTL-cached).
+    """Resolve an application display name to its ``shell:AppsFolder`` AUMID/path (TTL-cached).
 
     Covers Microsoft Store / UWP / MSIX apps (such as Microsoft Store, Photos, WhatsApp,
     Xbox, Phone Link, Sticky Notes, Camera, and Media Player) that do not appear in
@@ -710,31 +695,30 @@ def resolve_installed_app_aumid(query: str) -> tuple[str, str] | None:
     tuple[str, str] | None
         ``(display_name, aumid)`` for the best match, or ``None`` if not installed.
     """
-    global _APPS_FOLDER_CACHE
     q_key = _normalize_app_key(query)
     if not q_key:
         return None
 
-    now = time.monotonic()
-    with _APP_DISCOVERY_LOCK:
-        cached_at, cached_items = _APPS_FOLDER_CACHE
-        if cached_items and (now - cached_at) < _APPS_FOLDER_CACHE_TTL_S:
-            items = cached_items
-        else:
-            items = []
-
-    if not items:
-        items = _enumerate_apps_folder_com()
-        if items:
-            with _APP_DISCOVERY_LOCK:
-                _APPS_FOLDER_CACHE = (now, items)
-
+    items = _enumerate_apps_folder_com()
     best: tuple[int, str, str] | None = None
     for name, aumid in items:
         score = _score_app_match(q_key, name)
         if score > 0 and (best is None or score > best[0]):
             best = (score, name, aumid)
     return (best[1], best[2]) if best else None
+
+
+@dataclass(frozen=True)
+class ExpectedLaunchIdentity:
+    """Identity metadata used to verify the exact window opened or focused by ``launch_app``."""
+
+    binding: AppBinding | None = None
+    exe_path: str = ""
+    process_names: tuple[str, ...] = ()
+    aumid: str = ""
+    title_hints: tuple[str, ...] = ()
+    spawned_pid: int | None = None
+    allow_browser_pwa: bool = False
 
 
 def resolve_user_folder(path_or_alias: str) -> Path:
@@ -765,6 +749,7 @@ class Win32Controller:
         overlay_service: ScreenOverlayService | None = None,
         input_guard: InputGuard | None = None,
         input_arbiter: Any = None,
+        memory: MemoryStore | None = None,
     ) -> None:
         enable_per_monitor_dpi_awareness()
         self.screen = screen_service or ScreenCaptureService()
@@ -772,6 +757,7 @@ class Win32Controller:
         self.overlay = overlay_service or ScreenOverlayService()
         self.input_guard = input_guard or InputGuard()
         self.input_arbiter = input_arbiter
+        self.memory = memory
         self._lease_local = threading.local()
         self._action_speed: str = "balanced"  # deliberate | balanced | fast
         self._show_ghost_cursor: bool = True
@@ -1018,28 +1004,260 @@ class Win32Controller:
         user32.GetWindowTextW(hwnd, buf, length + 1)
         return buf.value.strip()
 
-    def _force_foreground(self, hwnd: int) -> bool:
+    def _is_minimized_hwnd(self, hwnd: int) -> bool:
+        """Return True when `hwnd` is minimized via either `IsIconic` or `WINDOWPLACEMENT`.
+
+        Strategy
+        --------
+        - Checks classic Win32 `WS_MINIMIZE` via `IsIconic(hwnd)` first.
+        - Falls back to `GetWindowPlacement(hwnd).showCmd == SW_SHOWMINIMIZED` to catch
+          modern/UWP/Chromium frames whose iconic bit lags behind shell state.
+        """
+        if not hwnd:
+            return False
+        if bool(user32.IsIconic(hwnd)):
+            return True
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+        if user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            return wp.showCmd == SW_SHOWMINIMIZED
+        return False
+
+    def _unminimize_window(self, hwnd: int) -> bool:
+        """Reliably restore a minimized window while preserving prior maximized state.
+
+        Strategy
+        --------
+        - Inspects `WINDOWPLACEMENT.flags` for `WPF_RESTORETOMAXIMIZED` so windows that
+          were maximized before minimization return maximized instead of shrinking.
+        - Dispatches `ShowWindow(SW_RESTORE)`, then escalates to `ShowWindowAsync` and
+          `SendMessageTimeoutW(WM_SYSCOMMAND, SC_RESTORE)` if Chromium/UWP remains iconic.
+        - Polls briefly (up to 240 ms) so cross-process message queues finish restoring.
+
+        Parameters
+        ----------
+        hwnd:
+            Target top-level Win32 window handle.
+
+        Returns
+        -------
+        bool
+            ``True`` once the window is no longer minimized.
+        """
+        if not hwnd:
+            return False
+        if not self._is_minimized_hwnd(hwnd):
+            return True
+
+        was_maximized = False
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+        if user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            was_maximized = bool(wp.flags & WPF_RESTORETOMAXIMIZED)
+
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        if self._is_minimized_hwnd(hwnd):
+            user32.ShowWindowAsync(hwnd, SW_RESTORE)
+            msg_res = ctypes.c_size_t(0)
+            user32.SendMessageTimeoutW(
+                hwnd,
+                WM_SYSCOMMAND,
+                SC_RESTORE,
+                0,
+                SMTO_ABORTIFHUNG,
+                350,
+                ctypes.byref(msg_res),
+            )
+
+        deadline = time.monotonic() + 0.24
+        while self._is_minimized_hwnd(hwnd) and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        if was_maximized and not self._is_minimized_hwnd(hwnd) and not user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+
+        return not self._is_minimized_hwnd(hwnd)
+
+    def _force_foreground(self, hwnd: int, *, maximize: bool = False) -> bool:
+        """Un-minimize and bring `hwnd` to the active Windows foreground reliably.
+
+        Strategy
+        --------
+        Windows 11 enforces strict Foreground Lock rules that frequently block
+        background processes (or browser extensions) from raising a minimized window,
+        leaving it flashing in the taskbar. This method escalates cleanly:
+        1. Attaches our worker thread to both the current foreground thread AND the
+           target window's thread (`AttachThreadInput`), and grants `AllowSetForegroundWindow`.
+        2. Un-minimizes the window via `_unminimize_window(hwnd)`, shows/maximizes it,
+           calls `BringWindowToTop` + `SetForegroundWindow`, and polls briefly for
+           cross-process Chromium/UWP focus handoff.
+        3. If blocked by Foreground Lock, holds `VK_MENU` (Alt) strictly around the
+           restore + `SetForegroundWindow` call (releasing it in `finally:` so Alt can
+           never stick).
+        4. If still behind another window, performs a transient non-sticky Z-order raise
+           (`HWND_TOPMOST` -> `HWND_NOTOPMOST` only if not already topmost) + re-focuses.
+
+        Parameters
+        ----------
+        hwnd:
+            Target top-level Win32 window handle.
+        maximize:
+            When ``True``, maximize the window after un-minimizing if not already zoomed.
+
+        Returns
+        -------
+        bool
+            ``True`` if the window is un-minimized and confirmed foreground.
+        """
+        if not hwnd:
+            return False
         attach_thread_to_input_desktop()
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
-        fg_hwnd = user32.GetForegroundWindow()
+
+        fg_hwnd = self._get_active_hwnd()
         cur_tid = kernel32.GetCurrentThreadId()
         fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-        attached = False
+        target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        attached_fg = False
+        attached_target = False
         if fg_tid and fg_tid != cur_tid:
-            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
-        try:
-            user32.BringWindowToTop(hwnd)
-            user32.ShowWindow(hwnd, SW_SHOW)
-            if user32.SetForegroundWindow(hwnd):
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+            attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+
+        def _is_ready() -> bool:
+            return (not self._is_minimized_hwnd(hwnd)) and self._get_active_hwnd() == hwnd
+
+        def _wait_ready(timeout_s: float) -> bool:
+            if _is_ready():
                 return True
+            if timeout_s <= 0.0:
+                return False
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                time.sleep(0.02)
+                if _is_ready():
+                    return True
+            return _is_ready()
+
+        try:
+            user32.AllowSetForegroundWindow(ASFW_ANY)
+            if self._is_minimized_hwnd(hwnd):
+                self._unminimize_window(hwnd)
+            if maximize and not user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+            else:
+                user32.ShowWindow(hwnd, SW_SHOW)
+            user32.BringWindowToTop(hwnd)
+            set_ok = bool(user32.SetForegroundWindow(hwnd))
+            if _wait_ready(0.14 if set_ok else 0.0):
+                return True
+            if not user32.IsWindow(hwnd):
+                return False
+
+            # Escalation 1: Hold VK_MENU across restore + SetForegroundWindow to bypass Foreground Lock
             alt_down = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0x12, dwFlags=0))
             alt_up = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0x12, dwFlags=KEYEVENTF_KEYUP))
-            user32.SendInput(2, (INPUT * 2)(alt_down, alt_up), ctypes.sizeof(INPUT))
-            return bool(user32.SetForegroundWindow(hwnd))
+            user32.SendInput(1, ctypes.byref(alt_down), ctypes.sizeof(INPUT))
+            try:
+                if self._is_minimized_hwnd(hwnd):
+                    self._unminimize_window(hwnd)
+                if maximize and not user32.IsZoomed(hwnd):
+                    user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+                user32.BringWindowToTop(hwnd)
+                set_ok = bool(user32.SetForegroundWindow(hwnd))
+            finally:
+                user32.SendInput(1, ctypes.byref(alt_up), ctypes.sizeof(INPUT))
+            if _wait_ready(0.16 if set_ok else 0.04):
+                return True
+
+            # Escalation 2: Non-sticky Z-order pulse to lift window above competing non-topmost apps
+            ex_style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE) or 0)
+            was_topmost = bool(ex_style & WS_EX_TOPMOST)
+            if self._is_minimized_hwnd(hwnd):
+                self._unminimize_window(hwnd)
+            if not was_topmost:
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            if maximize and not user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+            user32.BringWindowToTop(hwnd)
+            set_ok = bool(user32.SetForegroundWindow(hwnd))
+            return _wait_ready(0.18 if set_ok else 0.04)
         finally:
-            if attached:
+            if attached_target:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            if attached_fg:
                 user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+    @staticmethod
+    def _window_matches_binding(win: WindowInfo, binding: AppBinding) -> bool:
+        """Return True iff ``win`` matches the concrete OS identity of a learned ``AppBinding``.
+
+        Strategy
+        --------
+        Distinguishes multi-variant apps cleanly (even when two apps share a process name
+        like ``Antigravity.exe`` in different directories, or share ``msedge.exe``/``electron.exe``):
+        1. If the binding records an ``exe_path`` and the window exposes ``executable_path``,
+           require exact normalized ``exe_path`` equality (eliminating sibling folders).
+        2. If the binding records an ``aumid``, check the window's effective PID AUMID.
+        3. If the binding records a ``window_title_hint`` (crucial when two PWAs/Electron apps
+           share the exact same executable), verify the title contains that hint when the host
+           executable is shared or when ``exe_path`` is unavailable.
+        """
+        win_exe = (win.executable_path or "").strip().lower()
+        bind_exe = (binding.exe_path or "").strip().lower()
+        win_proc = (win.process_name or "").strip().lower()
+        bind_proc = (binding.process_name or "").strip().lower()
+        title_low = (win.title or "").strip().lower()
+        hint_low = (binding.window_title_hint or "").strip().lower()
+
+        shared_host_procs = {
+            "applicationframehost.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "brave.exe",
+            "chrome_proxy.exe",
+            "msedge_proxy.exe",
+            "brave_proxy.exe",
+            "electron.exe",
+            "python.exe",
+            "pythonw.exe",
+            "java.exe",
+            "javaw.exe",
+        }
+        is_shared_host = (bind_proc in shared_host_procs) or (win_proc in shared_host_procs)
+
+        # 1. Packaged AUMID match (UWP / MSIX)
+        if binding.aumid:
+            eff_pid = resolve_effective_window_pid(win.hwnd, win.pid, win.process_name)
+            win_aumid = get_process_aumid(eff_pid)
+            if win_aumid:
+                return win_aumid.lower() == binding.aumid.lower()
+
+        # 2. Exact executable path match (handles two versions with identical process_name!)
+        if bind_exe and win_exe:
+            if win_exe != bind_exe:
+                return False
+            if is_shared_host and hint_low:
+                return hint_low in title_low
+            return True
+
+        # 3. Fallback when executable_path wasn't available (e.g. mocked windows in unit tests)
+        if bind_exe and not win_exe:
+            if bind_proc and win_proc != bind_proc:
+                return False
+            if hint_low:
+                return hint_low in title_low
+            return bool(bind_proc and win_proc == bind_proc and not is_shared_host)
+
+        if bind_proc and win_proc == bind_proc:
+            if hint_low:
+                return hint_low in title_low
+            return not is_shared_host
+
+        if hint_low and hint_low in title_low:
+            return True
+        return False
 
     def _resolve_window(self, hwnd: int | None, title_or_process: str | None) -> WindowInfo:
         windows = self.list_windows(ListWindowsArgs(max_results=50))
@@ -1049,6 +1267,19 @@ class Win32Controller:
                     return win
             raise ValueError(f"Window handle {hwnd} not found among visible windows.")
         if title_or_process:
+            # Stage 0: Honor user-learned App Bindings before raw title/process substring matching
+            if self.memory is not None:
+                binding = self.memory.resolve_app_binding(title_or_process)
+                if binding is not None:
+                    matched_wins = [w for w in windows if self._window_matches_binding(w, binding)]
+                    if matched_wins:
+                        matched_wins.sort(key=lambda w: (not w.is_active, w.is_minimized))
+                        self.memory.record_app_binding_use(binding.id)
+                        return matched_wins[0]
+                    raise ValueError(
+                        f"Learned app '{binding.canonical_name}' (alias '{title_or_process}') is not currently open. "
+                        f"Use launch_app(target='{title_or_process}') to launch it."
+                    )
             needle = title_or_process.strip().lower()
             for win in windows:
                 if win.title.lower() == needle or win.process_name.lower() == needle:
@@ -1126,15 +1357,26 @@ class Win32Controller:
         return self.screen.get_monitor(1)
 
     def _collect_uia_targets(
-        self, scope: str, title_or_process: str | None
+        self,
+        scope: str,
+        title_or_process: str | None,
+        *,
+        ensure_foreground: bool = False,
     ) -> tuple[list[tuple[str, int]], MonitorInfo]:
-        """Resolve `(source_label, hwnd)` pairs for `active_window`, `taskbar`, `desktop`, or `all`."""
+        """Resolve `(source_label, hwnd)` pairs for `active_window`, `taskbar`, `desktop`, or `all`.
+
+        When `ensure_foreground=True` and the resolved window is minimized (or explicitly
+        named via `title_or_process` while not active), restores and brings it to the
+        foreground first so UIA bounding rectangles are on-screen instead of `(-32000, -32000)`.
+        """
         targets: list[tuple[str, int]] = []
         monitor = self.screen.get_monitor(1)
 
         if scope in ("active_window", "all"):
             try:
                 win = self._resolve_window(None, title_or_process)
+                if ensure_foreground and (win.is_minimized or (title_or_process and not win.is_active)):
+                    self._force_foreground(win.hwnd)
                 targets.append((win.title, win.hwnd))
                 monitor = self._monitor_for_hwnd(win.hwnd)
             except ValueError:
@@ -1163,7 +1405,10 @@ class Win32Controller:
 
         @WNDENUMPROC
         def _callback(hwnd: int, _lparam: int) -> bool:
-            if not user32.IsWindowVisible(hwnd) or self._is_cloaked(hwnd):
+            # Minimized UWP windows (Settings, Calculator, Store) are DWM-cloaked while
+            # iconic on Windows 11; allow cloaked windows ONLY when they are minimized.
+            is_min = self._is_minimized_hwnd(hwnd)
+            if not user32.IsWindowVisible(hwnd) or (self._is_cloaked(hwnd) and not is_min):
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
@@ -1178,21 +1423,25 @@ class Win32Controller:
                 return True
             pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            proc_name = self._get_process_name(int(pid.value))
-            if query and query not in title.lower() and query not in proc_name.lower():
+            pid_int = int(pid.value)
+            exe_path = get_process_exe_path(pid_int)
+            proc_name = os.path.basename(exe_path) if exe_path else self._get_process_name(pid_int)
+            if query and query not in title.lower() and query not in proc_name.lower() and query not in exe_path.lower():
                 return True
             rect = RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
             width = max(0, rect.right - rect.left)
             height = max(0, rect.bottom - rect.top)
-            if width == 0 and height == 0 and not user32.IsIconic(hwnd):
+            if width == 0 and height == 0 and not is_min:
                 return True
             results.append(
                 WindowInfo(
-                    hwnd=int(hwnd), title=title, process_name=proc_name, pid=int(pid.value),
-                    is_active=(int(hwnd) == fg_hwnd), is_minimized=bool(user32.IsIconic(hwnd)),
+                    hwnd=int(hwnd), title=title, process_name=proc_name, pid=pid_int,
+                    is_active=(int(hwnd) == fg_hwnd), is_minimized=is_min,
                     is_maximized=bool(user32.IsZoomed(hwnd)), left=int(rect.left), top=int(rect.top),
                     width=width, height=height,
+                    executable_path=exe_path,
+                    window_class=get_window_class_name(int(hwnd)),
                 )
             )
             return len(results) < args.max_results
@@ -1208,9 +1457,10 @@ class Win32Controller:
         return results
 
     def focus_window(self, args: FocusWindowArgs) -> dict[str, Any]:
+        """Resolve a visible or minimized window, un-minimize it if needed, and bring it to foreground."""
         target = self._resolve_window(args.hwnd, args.title_or_process)
         ok = self._force_foreground(target.hwnd)
-        return {"focused": ok, "window": target.model_dump()}
+        return {"focused": ok, "was_minimized": target.is_minimized, "window": target.model_dump()}
 
     def manage_window(self, args: ManageWindowArgs) -> dict[str, Any]:
         target = self._resolve_window(args.hwnd, args.title_or_process)
@@ -1220,9 +1470,14 @@ class Win32Controller:
         if action == "minimize":
             user32.ShowWindow(hwnd, SW_MINIMIZE)
         elif action == "maximize":
+            if self._is_minimized_hwnd(hwnd):
+                self._unminimize_window(hwnd)
             user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+            self._force_foreground(hwnd, maximize=True)
         elif action == "restore":
+            self._unminimize_window(hwnd)
             user32.ShowWindow(hwnd, SW_RESTORE)
+            self._force_foreground(hwnd)
         elif action == "minimize_others":
             minimized = 0
             for w in self.list_windows(ListWindowsArgs(max_results=50)):
@@ -1237,7 +1492,9 @@ class Win32Controller:
         else:
             monitor = self.screen.get_monitor(args.monitor_index)
             wl, wt, ww, wh = self._get_work_area(monitor)
-            if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
+            if self._is_minimized_hwnd(hwnd):
+                self._unminimize_window(hwnd)
+            if user32.IsZoomed(hwnd):
                 user32.ShowWindow(hwnd, SW_RESTORE)
 
             if action == "snap_left":
@@ -1268,6 +1525,7 @@ class Win32Controller:
                 raise ValueError(f"Unsupported window action: {action}")
 
             user32.SetWindowPos(hwnd, None, nx, ny, nw, nh, SWP_NOZORDER | SWP_SHOWWINDOW)
+            self._force_foreground(hwnd)
 
         return {"action": action, "hwnd": hwnd, "title": target.title}
 
@@ -1280,41 +1538,120 @@ class Win32Controller:
     # Multi-Browser URL, Web Search & App Launch
     # ------------------------------------------------------------------
 
-    def _focus_open_browser(self, browser: str = "default") -> WindowInfo | None:
-        """Find and focus an already-open visible browser window (preferring the active or requested browser)."""
-        all_wins = self.list_windows(ListWindowsArgs(max_results=40))
+    @staticmethod
+    def _extract_url_hint_tokens(url_hint: str | None) -> list[str]:
+        """Extract salient domain/brand tokens from a URL to prefer matching browser windows."""
+        if not url_hint:
+            return []
+        raw = url_hint.strip().lower()
+        host = re.sub(r"^https?://", "", raw).split("/", 1)[0].split("?", 1)[0].split(":", 1)[0]
+        parts = [
+            p for p in host.split(".")
+            if p and p not in {"www", "m", "mobile", "app", "web", "com", "org", "net", "io", "co", "in", "uk"}
+        ]
+        return [p for p in parts if len(p) >= 2]
+
+    def _rank_browser_candidates(
+        self,
+        browser: str = "default",
+        *,
+        url_hint: str | None = None,
+        allow_any_fallback: bool = False,
+    ) -> list[WindowInfo]:
+        """Return visible or minimized browser windows ranked by URL match, active state, and recency."""
+        all_wins = self.list_windows(ListWindowsArgs(max_results=50))
         browser_procs = {spec["proc"].lower() for spec in BROWSER_SPECS.values()}
         preferred_proc = BROWSER_SPECS[browser]["proc"].lower() if browser in BROWSER_SPECS else None
+        url_tokens = self._extract_url_hint_tokens(url_hint)
+        brand_markers = ("google chrome", "microsoft edge", "edge", "chrome", "brave", "firefox")
 
-        # 1. Prefer an already-active browser window (especially when browser == "default")
-        for w in all_wins:
-            pn = w.process_name.lower()
-            if w.is_active and pn in browser_procs and (preferred_proc is None or pn == preferred_proc):
-                return w if self._present_browser_window(w.hwnd) else None
-        # 2. Match requested browser process
+        def _rank(win: WindowInfo) -> tuple[int, int, int, int]:
+            title_low = win.title.lower()
+            matches_url = 0 if (url_tokens and any(tok in title_low for tok in url_tokens)) else 1
+            is_active = 0 if (win.is_active and not win.is_minimized) else 1
+            has_brand = 0 if any(b in title_low for b in brand_markers) else 1
+            is_min = 0 if not win.is_minimized else 1
+            return (matches_url, is_active, has_brand, is_min)
+
+        candidates: list[WindowInfo] = []
         if preferred_proc:
-            for w in all_wins:
-                if w.process_name.lower() == preferred_proc:
-                    return w if self._present_browser_window(w.hwnd) else None
-        # 3. Any open browser window
-        if preferred_proc is None:
-            for w in all_wins:
-                if w.process_name.lower() in browser_procs:
-                    return w if self._present_browser_window(w.hwnd) else None
+            preferred = [w for w in all_wins if w.process_name.lower() == preferred_proc]
+            preferred.sort(key=_rank)
+            candidates.extend(preferred)
+            if allow_any_fallback:
+                others = [
+                    w for w in all_wins
+                    if w.process_name.lower() in browser_procs and w.process_name.lower() != preferred_proc
+                ]
+                others.sort(key=_rank)
+                candidates.extend(others)
+        else:
+            all_browsers = [w for w in all_wins if w.process_name.lower() in browser_procs]
+            all_browsers.sort(key=_rank)
+            candidates.extend(all_browsers)
+        return candidates
+
+    def _find_open_browser_window(
+        self,
+        browser: str = "default",
+        *,
+        url_hint: str | None = None,
+        allow_any_fallback: bool = False,
+    ) -> WindowInfo | None:
+        """Return the best matching open browser window without forcing foreground focus."""
+        candidates = self._rank_browser_candidates(
+            browser, url_hint=url_hint, allow_any_fallback=allow_any_fallback
+        )
+        return candidates[0] if candidates else None
+
+    def _focus_open_browser(
+        self,
+        browser: str = "default",
+        *,
+        url_hint: str | None = None,
+        allow_any_fallback: bool = False,
+    ) -> WindowInfo | None:
+        """Find, un-minimize, and foreground an open browser window.
+
+        Strategy
+        --------
+        - Enumerates both visible and minimized top-level windows (never discarding
+          minimized windows by bounding rect since Windows places them at `(-32000, -32000)`).
+        - Ranks candidates: URL/domain title match > already active > main browser title
+          > non-minimized, and iterates through ALL candidates instead of aborting on the
+          first auxiliary/PWA window that rejects activation.
+        - When `browser == "default"` or `allow_any_fallback=True`, falls back cleanly to
+          any open browser process if the preferred browser has no matching window.
+        """
+        candidates = self._rank_browser_candidates(
+            browser, url_hint=url_hint, allow_any_fallback=allow_any_fallback
+        )
+        for win in candidates:
+            if self._present_browser_window(win.hwnd):
+                return win
         return None
 
     def _present_browser_window(self, hwnd: int) -> bool:
-        """Show the requested browser maximized and confirm foreground ownership."""
+        """Un-minimize, maximize, and confirm foreground ownership for a browser window."""
         self._assert_input_fence()
-        if not user32.IsZoomed(hwnd):
-            user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
-        return self._force_foreground(hwnd) and self._get_active_hwnd() == hwnd
+        ok = self._force_foreground(hwnd, maximize=True)
+        return bool(ok and not self._is_minimized_hwnd(hwnd) and self._get_active_hwnd() == hwnd)
 
-    def _wait_for_browser_window(self, browser: str, timeout_s: float = 5.0) -> WindowInfo | None:
-        deadline = time.monotonic() + timeout_s
+    def _wait_for_browser_window(
+        self,
+        browser: str,
+        timeout_s: float = 5.0,
+        *,
+        url_hint: str | None = None,
+        allow_any_fallback: bool = False,
+    ) -> WindowInfo | None:
+        """Poll until the target browser window is restored and confirmed in the foreground."""
+        started = time.monotonic()
+        deadline = started + timeout_s
         while time.monotonic() < deadline:
             self._assert_input_fence()
-            win = self._focus_open_browser(browser)
+            use_fallback = allow_any_fallback and (time.monotonic() - started >= 0.35)
+            win = self._focus_open_browser(browser, url_hint=url_hint, allow_any_fallback=use_fallback)
             if win is not None:
                 return win
             time.sleep(0.08)
@@ -1351,19 +1688,42 @@ class Win32Controller:
 
         # Dispatch allowlisted Windows app protocol URIs natively via ShellExecuteW
         if is_safe_app_uri(url):
+            before_windows = self.list_windows(ListWindowsArgs(max_results=50))
+            before_hwnds = {w.hwnd for w in before_windows}
+            before_fg_hwnd = self._get_active_hwnd()
             res = shell32.ShellExecuteW(None, "open", url, None, None, SW_SHOWNORMAL)
             code = int(res or 0)
             if code <= 32:
                 raise RuntimeError(
                     f"Windows could not open app URI '{url}' ({_describe_shell_execute_error(code)})."
                 )
-            return {"opened": True, "url": url, "browser": "os_protocol", "same_tab": False}
+            uri_win: WindowInfo | None = None
+            if before_windows:
+                uri_win = self._wait_for_launched_window(
+                    before_hwnds,
+                    before_fg_hwnd,
+                    time.perf_counter(),
+                    target=url,
+                    resolved=url,
+                    timeout_s=2.0,
+                )
+            return {
+                "opened": True,
+                "url": url,
+                "browser": "os_protocol",
+                "same_tab": False,
+                **({"focused_window": uri_win.title} if uri_win is not None else {}),
+            }
 
         chosen = args.browser if args.browser != "default" else self.detect_default_browser()
 
         # In-place same-tab navigation: focus open browser -> Ctrl+L -> navigate URL -> Enter (zero new tab!)
         if args.same_tab and not args.incognito and not args.new_window:
-            open_win = self._focus_open_browser(args.browser)
+            open_win = self._focus_open_browser(
+                args.browser if args.browser != "default" else chosen,
+                url_hint=url,
+                allow_any_fallback=(args.browser == "default"),
+            )
             if open_win is not None:
                 time.sleep(0.06)
                 self.keyboard_hotkey(KeyboardHotkeyArgs(keys=["ctrl", "l"]))
@@ -1384,10 +1744,41 @@ class Win32Controller:
                 raise RuntimeError(
                     f"Could not open URL '{url}' in default browser ({_describe_shell_execute_error(code)})."
                 )
-            win = self._wait_for_browser_window(chosen)
-            return {"opened": True, "url": url, "browser": "default", "same_tab": False,
-                    "window_ready": win is not None, "focused_window": win.title if win else None,
-                    "navigation_state": "requested"}
+            win = self._wait_for_browser_window(chosen, timeout_s=2.5, url_hint=url, allow_any_fallback=True)
+            if win is not None:
+                return {
+                    "opened": True,
+                    "url": url,
+                    "browser": "default",
+                    "same_tab": False,
+                    "window_ready": True,
+                    "focus_acquired": True,
+                    "focused_window": win.title,
+                    "navigation_state": "requested",
+                }
+            # Windows 11 Foreground Lock can block focus stealing even after ShellExecuteW succeeded.
+            existing = self._find_open_browser_window(chosen, url_hint=url, allow_any_fallback=True)
+            if existing is not None:
+                return {
+                    "opened": True,
+                    "url": url,
+                    "browser": "default",
+                    "same_tab": False,
+                    "window_ready": True,
+                    "focus_acquired": False,
+                    "focus_warning": "URL opened in browser, but Windows Foreground Lock kept it in the background.",
+                    "focused_window": existing.title,
+                    "navigation_state": "requested",
+                }
+            return {
+                "opened": True,
+                "url": url,
+                "browser": "default",
+                "same_tab": False,
+                "window_ready": False,
+                "focused_window": None,
+                "navigation_state": "requested",
+            }
 
         spec = BROWSER_SPECS[chosen]
         exe_path = resolve_app_executable(spec["exe"])
@@ -1407,16 +1798,41 @@ class Win32Controller:
         subprocess.Popen(cmd, shell=False, close_fds=True)
 
         # Bring that specific browser window to foreground smoothly
-        win = self._wait_for_browser_window(chosen)
-
+        win = self._wait_for_browser_window(chosen, timeout_s=2.5, url_hint=url, allow_any_fallback=False)
+        if win is not None:
+            return {
+                "opened": True,
+                "url": url,
+                "browser": chosen,
+                "same_tab": False,
+                "executable": exe_path,
+                "focused_window": win.title,
+                "window_ready": True,
+                "focus_acquired": True,
+                "navigation_state": "requested",
+            }
+        existing = self._find_open_browser_window(chosen, url_hint=url, allow_any_fallback=False)
+        if existing is not None:
+            return {
+                "opened": True,
+                "url": url,
+                "browser": chosen,
+                "same_tab": False,
+                "executable": exe_path,
+                "focused_window": existing.title,
+                "window_ready": True,
+                "focus_acquired": False,
+                "focus_warning": "URL opened in browser, but Windows Foreground Lock kept it in the background.",
+                "navigation_state": "requested",
+            }
         return {
             "opened": True,
             "url": url,
             "browser": chosen,
             "same_tab": False,
             "executable": exe_path,
-            "focused_window": win.title if win else None,
-            "window_ready": win is not None,
+            "focused_window": None,
+            "window_ready": False,
             "navigation_state": "requested",
         }
 
@@ -1436,53 +1852,146 @@ class Win32Controller:
         target: str,
         resolved: str,
         file_name: str | None = None,
+        expected: ExpectedLaunchIdentity | None = None,
+        timeout_s: float = 8.0,
     ) -> WindowInfo | None:
-        """Wait briefly for a newly created or newly foregrounded app window and focus it.
+        """Wait briefly for a newly created or existing (including minimized) app window and focus it.
 
-        Handles both multi-instance Win32 apps (new HWND) and single-instance UWP/Store
-        apps (which activate an existing HWND instead of spawning a new one).
+        Handles multi-instance Win32 apps (new HWND), single-instance UWP/Store apps
+        (activating an existing HWND), `.lnk` shortcuts pointing to differently named
+        executables, user-learned ``AppBinding`` identities, and minimized windows that
+        must be explicitly un-minimized and raised to the foreground.
         """
-        deadline = time.perf_counter() + 8.0
+        deadline = time.perf_counter() + timeout_s
         while time.perf_counter() < deadline:
             self._assert_input_fence()
             current = self.list_windows(ListWindowsArgs(max_results=50))
-            matches = [w for w in current if self._launch_window_matches(w, target, resolved)
-                       and (not file_name or file_name.lower() in w.title.lower())]
-            matches.sort(key=lambda w: (not w.is_active, w.hwnd in before_hwnds))
+            matches = [
+                w
+                for w in current
+                if self._launch_window_matches(w, target, resolved, expected=expected)
+                and (not file_name or file_name.lower() in w.title.lower())
+            ]
+            matches.sort(key=lambda w: (w.is_minimized, w.hwnd in before_hwnds, not w.is_active))
             for win in matches:
-                active = win.is_active or win.hwnd == self._get_active_hwnd()
-                if (active or self._force_foreground(win.hwnd)) and self._get_active_hwnd() == win.hwnd:
+                minimized = win.is_minimized or self._is_minimized_hwnd(win.hwnd)
+                active = (not minimized) and (win.is_active or win.hwnd == self._get_active_hwnd())
+                if (active or self._force_foreground(win.hwnd)) and (not self._is_minimized_hwnd(win.hwnd)) and self._get_active_hwnd() == win.hwnd:
                     return win
             time.sleep(0.08)
         return None
 
     @staticmethod
-    def _launch_window_matches(win: WindowInfo, target: str, resolved: str) -> bool:
-        """Identify a launched app by its own process or recognizable exact title segment."""
+    def _is_descendant_pid(candidate_pid: int, ancestor_pid: int) -> bool:
+        """Return True if ``candidate_pid`` equals ``ancestor_pid`` or descends from it."""
+        if candidate_pid <= 0 or ancestor_pid <= 0:
+            return False
+        if candidate_pid == ancestor_pid:
+            return True
+        try:
+            proc = psutil.Process(candidate_pid)
+            for parent in proc.parents()[:4]:
+                if parent.pid == ancestor_pid:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _launch_window_matches(
+        win: WindowInfo,
+        target: str,
+        resolved: str,
+        *,
+        expected: ExpectedLaunchIdentity | None = None,
+    ) -> bool:
+        """Identify a launched app by binding identity, PID, executable path, or exact title segment."""
+        if expected is not None:
+            if expected.binding is not None:
+                return Win32Controller._window_matches_binding(win, expected.binding)
+            if expected.spawned_pid and Win32Controller._is_descendant_pid(win.pid, expected.spawned_pid):
+                return True
+            if expected.aumid:
+                eff_pid = resolve_effective_window_pid(win.hwnd, win.pid, win.process_name)
+                win_aumid = get_process_aumid(eff_pid)
+                if win_aumid and win_aumid.lower() == expected.aumid.lower():
+                    return True
+            if expected.exe_path and win.executable_path:
+                if win.executable_path.strip().lower() == expected.exe_path.strip().lower():
+                    if expected.allow_browser_pwa and expected.title_hints:
+                        t_low = win.title.lower()
+                        if any(h.lower() in t_low for h in expected.title_hints if h):
+                            return True
+                    elif not expected.allow_browser_pwa:
+                        return True
+
         raw = target.strip().lower()
         alias = APP_ALIASES.get(raw) or APP_ALIASES.get(_normalize_app_key(raw)) or resolved
-        stem = Path(alias).stem.lower()
+        alias_low = alias.strip().lower()
+        if _is_protocol_uri(alias_low):
+            stem = alias_low.split(":", 1)[0] + ":"
+        else:
+            stem = Path(alias).stem.lower()
         process = Path(win.process_name).stem.lower()
         known = {
             "calc": ({"calc", "calculatorapp", "calculator"}, {"calculator"}),
+            "ms-calculator:": ({"calc", "calculatorapp", "calculator"}, {"calculator"}),
             "notepad": ({"notepad"}, {"notepad"}),
             "mspaint": ({"mspaint", "paint"}, {"paint"}),
+            "ms-paint:": ({"mspaint", "paint"}, {"paint"}),
             "ms-settings:": ({"systemsettings"}, {"settings"}),
             "ms-windows-store:": ({"winstore.app"}, {"microsoft store"}),
+            "ms-photos:": ({"photos", "microsoft.photos"}, {"photos"}),
+            "ms-clock:": ({"time"}, {"clock"}),
+            "windowsdefender:": ({"sechealthui"}, {"windows security"}),
+            "spotify:": ({"spotify"}, {"spotify"}),
+            "discord:": ({"discord"}, {"discord"}),
+            "slack:": ({"slack"}, {"slack"}),
+            "whatsapp:": ({"whatsapp"}, {"whatsapp"}),
+            "steam:": ({"steam", "steamwebhelper"}, {"steam"}),
+            "xbox:": ({"xboxpcapp"}, {"xbox"}),
+            "code": ({"code"}, {"visual studio code"}),
+            "wt": ({"windowsterminal", "wt"}, {"windows terminal", "terminal"}),
             "chrome": ({"chrome"}, {"google chrome"}),
             "msedge": ({"msedge"}, {"microsoft edge"}),
             "firefox": ({"firefox"}, {"mozilla firefox"}),
             "brave": ({"brave"}, {"brave"}),
         }
-        processes, titles = known.get(stem, ({stem, Path(raw).stem.lower()}, {raw, Path(raw).stem.lower()}))
+        browser_procs = {Path(spec["proc"]).stem.lower() for spec in BROWSER_SPECS.values()}
+
+        extra_procs: set[str] = set()
+        extra_titles: set[str] = set()
+        if expected is not None:
+            for p in expected.process_names:
+                st = Path(p).stem.lower()
+                if st:
+                    extra_procs.add(st)
+            if expected.exe_path:
+                st = Path(expected.exe_path).stem.lower()
+                if st:
+                    extra_procs.add(st)
+            for hint in expected.title_hints:
+                if hint and hint.strip():
+                    extra_titles.add(hint.strip().lower())
+
+        processes, titles = known.get(
+            stem,
+            ({stem, Path(raw).stem.lower(), *extra_procs}, {raw, Path(raw).stem.lower(), *extra_titles}),
+        )
         if process in processes and process not in {"applicationframehost", "explorer"}:
-            return True
+            if process in browser_procs and not (expected and expected.allow_browser_pwa) and stem not in known:
+                # Reject random browser tabs unless launching a browser or a browser PWA
+                pass
+            else:
+                return True
         if stem == "explorer" and process == "explorer" and win.title.lower() not in {"program manager", "desktop"}:
             return True
         segments = {part.strip().lower() for part in re.split(r"\s+[-–—|]\s+", win.title)}
         if stem in known and process != "applicationframehost":
             return False
-        clean_titles = titles - {"", "app", "application"}
+        if process in browser_procs and not (expected and expected.allow_browser_pwa):
+            return False
+        clean_titles = (titles | extra_titles) - {"", "app", "application"}
         if segments & clean_titles:
             return True
         if process == "applicationframehost" and clean_titles:
@@ -1491,22 +2000,130 @@ class Win32Controller:
                 for seg in segments
                 for t in clean_titles
             )
+        if clean_titles:
+            norm_segs = {_normalize_app_key(s) for s in segments}
+            norm_titles = {_normalize_app_key(t) for t in clean_titles if len(_normalize_app_key(t)) >= 3}
+            if norm_segs & norm_titles:
+                return True
         return False
 
+    def _build_miss_candidates(self, raw: str, open_windows: list[WindowInfo]) -> list[dict[str, Any]]:
+        """Collect top installed apps and matching open windows to make launch misses actionable."""
+        candidates: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for score, app in search_installed_apps(raw, limit=5):
+            key = f"inst:{app.display_name.lower()}|{app.launch_target.lower()}"
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(
+                {
+                    "display_name": app.display_name,
+                    "launch_kind": app.launch_kind,
+                    "launch_target": app.launch_target,
+                    "process_name": app.process_name,
+                    "source": app.source,
+                    "score": score,
+                }
+            )
+        q_low = raw.strip().lower()
+        for w in open_windows:
+            if q_low and (q_low in w.title.lower() or q_low in w.process_name.lower()):
+                key = f"win:{w.hwnd}"
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(
+                        {
+                            "display_name": w.title,
+                            "launch_kind": "open_window",
+                            "hwnd": w.hwnd,
+                            "process_name": w.process_name,
+                            "executable_path": w.executable_path,
+                            "source": "open_window",
+                        }
+                    )
+        return candidates[:8]
+
+    def _launch_via_discovered_app(
+        self,
+        app: DiscoveredApp,
+        extra_args: list[str] | None,
+    ) -> tuple[str, str, int | None, ExpectedLaunchIdentity]:
+        """Execute a ``DiscoveredApp`` and return ``(launched_target, method, spawned_pid, expected_identity)``."""
+        params_list = list(extra_args or [])
+        merged_args = [*app.launch_args, *params_list]
+        params_str = " ".join(params_list) if params_list else None
+        is_pwa = any(a.lower().startswith(("--app-id=", "--app=")) for a in merged_args)
+
+        if app.launch_kind == "shortcut":
+            res = shell32.ShellExecuteW(None, "open", app.launch_target, params_str, None, SW_SHOWNORMAL)
+            code = int(res or 0)
+            if code <= 32:
+                raise RuntimeError(
+                    f"Windows could not launch '{app.launch_target}' ({_describe_shell_execute_error(code)})."
+                )
+            method = "start_menu_shortcut" if app.source == "start_menu" else f"{app.source}_shortcut"
+            expected = ExpectedLaunchIdentity(
+                exe_path=app.resolved_exe_path,
+                process_names=tuple(p for p in (app.process_name,) if p),
+                title_hints=(app.display_name,),
+                allow_browser_pwa=is_pwa,
+            )
+            return app.launch_target, method, None, expected
+
+        if app.launch_kind == "aumid":
+            shell_uri = f"shell:AppsFolder\\{app.launch_target}"
+            res = shell32.ShellExecuteW(None, "open", shell_uri, None, None, SW_SHOWNORMAL)
+            code = int(res or 0)
+            if code <= 32:
+                raise RuntimeError(
+                    f"Windows could not launch '{app.display_name}' ({_describe_shell_execute_error(code)})."
+                )
+            expected = ExpectedLaunchIdentity(
+                aumid=app.launch_target,
+                title_hints=(app.display_name,),
+            )
+            return shell_uri, "apps_folder_aumid", None, expected
+
+        if app.launch_kind == "app_uri":
+            res = shell32.ShellExecuteW(None, "open", app.launch_target, None, None, SW_SHOWNORMAL)
+            code = int(res or 0)
+            if code <= 32:
+                raise RuntimeError(
+                    f"Windows could not launch '{app.launch_target}' ({_describe_shell_execute_error(code)})."
+                )
+            expected = ExpectedLaunchIdentity(title_hints=(app.display_name,))
+            return app.launch_target, "app_uri", None, expected
+
+        # executable
+        cmd = [app.launch_target, *merged_args] if merged_args else [app.launch_target]
+        proc = subprocess.Popen(cmd, shell=False, close_fds=True, cwd=app.working_dir or None)
+        expected = ExpectedLaunchIdentity(
+            exe_path=app.launch_target,
+            process_names=tuple(p for p in (app.process_name, Path(app.launch_target).name) if p),
+            title_hints=(app.display_name,),
+            spawned_pid=int(proc.pid) if proc and proc.pid else None,
+            allow_browser_pwa=is_pwa,
+        )
+        return app.launch_target, f"{app.source}_executable", int(proc.pid) if proc and proc.pid else None, expected
+
     def launch_app(self, args: LaunchAppArgs) -> dict[str, Any]:
-        """Launch any Windows Win32, Start Menu, UWP/Store app, or allowlisted protocol URI.
+        """Launch any Windows Win32, Start Menu, Taskbar, Desktop, UWP/Store app, or learned alias.
 
         Resolution Order
         ----------------
-        1. HTTP(S) URLs delegate directly to ``open_url``.
-        2. Direct allowlisted Windows app protocol URIs (e.g. ``ms-windows-store:``)
-           launch directly via ``ShellExecuteW``.
-        3. Normalized alias lookup in ``APP_ALIASES`` (fast <1 ms path for common apps;
-           falls through to dynamic discovery if an alias target is unavailable).
-        4. Registry ``App Paths`` + ``PATH`` + direct file check via ``resolve_app_executable``.
-        5. Start Menu ``.lnk`` shortcut discovery (TTL-cached).
-        6. Windows ``shell:AppsFolder`` UWP/MSIX/Store AUMID discovery (TTL-cached COM).
-        7. Final ``ShellExecuteW`` fallback with human-readable Win32 error reporting.
+        0A. User-learned ``AppBinding`` from persistent ``MemoryStore`` (highest priority;
+            re-validated against backend ``evaluate_policy`` before execution).
+        0B. Existing open window reuse (strictly honoring resolved binding identity so a
+            sibling app never hijacks a distinct variant).
+        1.  HTTP(S) URLs delegate directly to ``open_url``; allowlisted app URIs via ``ShellExecuteW``.
+        2.  Fast normalized alias lookup in ``APP_ALIASES``.
+        3.  Direct executable / Registry ``App Paths`` / ``PATH`` lookup.
+        4.  Taskbar / Start Menu / Desktop ``.lnk`` shortcut discovery (resolving ``.lnk`` target exe).
+        5.  Windows ``shell:AppsFolder`` UWP / MSIX / Store AUMID discovery.
+        5.5 Unified catalog comparison (Registry Uninstall + ``%LOCALAPPDATA%\\Programs`` + ambiguity
+            detection when competing unbound apps tie closely).
+        6.  Final ``ShellExecuteW`` fallback with actionable candidate suggestions on failure.
 
         Parameters
         ----------
@@ -1517,12 +2134,14 @@ class Win32Controller:
         -------
         dict[str, Any]
             Launch metadata including ``launched``, ``target``, ``resolved``, ``method``,
-            ``waited_ms``, and optional ``window`` info.
+            ``waited_ms``, optional ``window``, and optional ``candidates`` when ambiguous.
 
         Raises
         ------
         RuntimeError
             If Windows cannot resolve or launch the requested target.
+        PermissionError
+            If a resolved ``AppBinding`` target is blocked by security policy.
         """
         raw = args.target.strip()
         if raw.lower().startswith(("http://", "https://")):
@@ -1536,19 +2155,116 @@ class Win32Controller:
 
         launched_target: str | None = None
         launch_method = "shell_execute"
+        expected_identity: ExpectedLaunchIdentity | None = None
 
+        # Stage 0A: User-learned App Binding (highest priority — overrides ambiguous defaults!)
+        binding: AppBinding | None = self.memory.resolve_app_binding(raw) if self.memory is not None else None
+        if binding is not None:
+            effective_args = [*binding.launch_args, *(args.args or [])]
+            pol = evaluate_policy(
+                "launch_app",
+                {"target": binding.launch_target, "args": effective_args or None},
+                safety_mode="tiered",
+            )
+            if pol.action == "block":
+                raise PermissionError(pol.explanation)
+            expected_identity = ExpectedLaunchIdentity(
+                binding=binding,
+                exe_path=binding.exe_path,
+                process_names=tuple(p for p in (binding.process_name,) if p),
+                aumid=binding.aumid,
+                title_hints=tuple(t for t in (binding.window_title_hint, binding.canonical_name) if t),
+                allow_browser_pwa=any(a.lower().startswith(("--app-id=", "--app=")) for a in effective_args),
+            )
+
+        # Stage 0B: Reuse an already-open matching window (strictly scoped to binding when bound!)
         if args.wait_for_window and not args.args and not is_safe_app_uri(raw):
-            existing = next((w for w in before_windows if self._launch_window_matches(w, raw, raw)), None)
-            if existing is not None:
-                browser = existing.process_name.lower() in {spec["proc"].lower() for spec in BROWSER_SPECS.values()}
-                focused = self._present_browser_window(existing.hwnd) if browser else self._force_foreground(existing.hwnd)
-                if focused and self._get_active_hwnd() == existing.hwnd:
-                    return {"launched": True, "target": raw, "resolved": raw, "method": "existing_window",
-                            "window_ready": True, "status": "ready", "waited_ms": round((time.perf_counter() - started) * 1000, 1),
-                            "window": {"hwnd": existing.hwnd, "title": existing.title, "process": existing.process_name}}
+            existing_matches = [
+                w for w in before_windows
+                if self._launch_window_matches(w, raw, raw, expected=expected_identity)
+            ]
+            existing_matches.sort(key=lambda w: (not w.is_active, w.is_minimized))
+            browser_procs = {spec["proc"].lower() for spec in BROWSER_SPECS.values()}
+            for existing in existing_matches:
+                is_browser = existing.process_name.lower() in browser_procs
+                focused = (
+                    self._present_browser_window(existing.hwnd)
+                    if (is_browser and binding is None)
+                    else self._force_foreground(existing.hwnd)
+                )
+                if focused and not self._is_minimized_hwnd(existing.hwnd) and self._get_active_hwnd() == existing.hwnd:
+                    if binding is not None and self.memory is not None:
+                        self.memory.record_app_binding_use(binding.id)
+                    return {
+                        "launched": True,
+                        "target": raw,
+                        "resolved": binding.launch_target if binding else raw,
+                        "method": "learned_binding_existing_window" if binding else "existing_window",
+                        "window_ready": True,
+                        "status": "ready",
+                        "waited_ms": round((time.perf_counter() - started) * 1000, 1),
+                        "window": {"hwnd": existing.hwnd, "title": existing.title, "process": existing.process_name},
+                        **({"binding_id": binding.id, "canonical_name": binding.canonical_name} if binding else {}),
+                    }
+
+        # Stage 0C: Execute the learned AppBinding directly when present
+        if binding is not None:
+            effective_args = [*binding.launch_args, *(args.args or [])]
+            b_params = " ".join(effective_args) if effective_args else None
+            spawned_pid: int | None = None
+            if binding.launch_kind == "aumid":
+                shell_uri = (
+                    binding.launch_target
+                    if binding.launch_target.lower().startswith("shell:appsfolder\\")
+                    else f"shell:AppsFolder\\{binding.launch_target}"
+                )
+                res = shell32.ShellExecuteW(None, "open", shell_uri, None, None, SW_SHOWNORMAL)
+                code = int(res or 0)
+                if code <= 32:
+                    raise RuntimeError(
+                        f"Windows could not launch learned app '{binding.canonical_name}' ({_describe_shell_execute_error(code)})."
+                    )
+                launched_target = shell_uri
+                launch_method = "learned_binding_aumid"
+            elif binding.launch_kind == "shortcut":
+                res = shell32.ShellExecuteW(None, "open", binding.launch_target, b_params, binding.working_dir or None, SW_SHOWNORMAL)
+                code = int(res or 0)
+                if code <= 32:
+                    raise RuntimeError(
+                        f"Windows could not launch learned shortcut '{binding.canonical_name}' ({_describe_shell_execute_error(code)})."
+                    )
+                launched_target = binding.launch_target
+                launch_method = "learned_binding_shortcut"
+            elif binding.launch_kind == "app_uri":
+                res = shell32.ShellExecuteW(None, "open", binding.launch_target, None, None, SW_SHOWNORMAL)
+                code = int(res or 0)
+                if code <= 32:
+                    raise RuntimeError(
+                        f"Windows could not launch learned app URI '{binding.canonical_name}' ({_describe_shell_execute_error(code)})."
+                    )
+                launched_target = binding.launch_target
+                launch_method = "learned_binding_uri"
+            else:
+                exe_resolved = resolve_app_executable(binding.launch_target) or binding.launch_target
+                cmd = [exe_resolved, *effective_args] if effective_args else [exe_resolved]
+                proc = subprocess.Popen(cmd, shell=False, close_fds=True, cwd=binding.working_dir or None)
+                spawned_pid = int(proc.pid) if proc and proc.pid else None
+                launched_target = exe_resolved
+                launch_method = "learned_binding_executable"
+            if self.memory is not None:
+                self.memory.record_app_binding_use(binding.id)
+            expected_identity = ExpectedLaunchIdentity(
+                binding=binding,
+                exe_path=binding.exe_path or (launched_target if binding.launch_kind == "executable" else ""),
+                process_names=tuple(p for p in (binding.process_name,) if p),
+                aumid=binding.aumid,
+                title_hints=tuple(t for t in (binding.window_title_hint, binding.canonical_name) if t),
+                spawned_pid=spawned_pid,
+                allow_browser_pwa=any(a.lower().startswith(("--app-id=", "--app=")) for a in effective_args),
+            )
 
         # Stage 1: Direct allowlisted Windows app protocol URI (e.g. ms-windows-store:, ms-settings:wifi)
-        if is_safe_app_uri(raw):
+        if launched_target is None and is_safe_app_uri(raw):
             res = shell32.ShellExecuteW(None, "open", raw, None, None, SW_SHOWNORMAL)
             code = int(res or 0)
             if code <= 32:
@@ -1570,15 +2286,21 @@ class Win32Controller:
                 alias_exe = resolve_app_executable(alias_target)
                 if alias_exe:
                     cmd = [alias_exe, *args.args] if args.args else [alias_exe]
-                    subprocess.Popen(cmd, shell=False, close_fds=True)
+                    proc = subprocess.Popen(cmd, shell=False, close_fds=True)
                     launched_target = alias_exe
                     launch_method = "alias_executable"
+                    expected_identity = ExpectedLaunchIdentity(
+                        exe_path=alias_exe,
+                        process_names=(Path(alias_exe).name,),
+                        spawned_pid=int(proc.pid) if proc and proc.pid else None,
+                    )
 
         # Stage 3: Direct executable / Registry App Paths / PATH lookup
         if launched_target is None:
             exe_path = resolve_app_executable(raw)
             if exe_path:
                 if exe_path.lower().endswith(".lnk"):
+                    meta = resolve_lnk_metadata(exe_path)
                     res = shell32.ShellExecuteW(None, "open", exe_path, params, None, SW_SHOWNORMAL)
                     code = int(res or 0)
                     if code <= 32:
@@ -1586,50 +2308,226 @@ class Win32Controller:
                             f"Windows could not launch '{exe_path}' ({_describe_shell_execute_error(code)})."
                         )
                     launch_method = "shortcut_path"
+                    expected_identity = ExpectedLaunchIdentity(
+                        exe_path=meta.target_path if meta.target_path.lower().endswith(".exe") else "",
+                        process_names=(Path(meta.target_path).name,) if meta.target_path else (),
+                        title_hints=(Path(exe_path).stem,),
+                        allow_browser_pwa=any(a.lower().startswith(("--app-id=", "--app=")) for a in meta.arguments),
+                    )
                 else:
                     cmd = [exe_path, *args.args] if args.args else [exe_path]
-                    subprocess.Popen(cmd, shell=False, close_fds=True)
+                    proc = subprocess.Popen(cmd, shell=False, close_fds=True)
                     launch_method = "executable"
+                    expected_identity = ExpectedLaunchIdentity(
+                        exe_path=exe_path,
+                        process_names=(Path(exe_path).name,),
+                        spawned_pid=int(proc.pid) if proc and proc.pid else None,
+                    )
                 launched_target = exe_path
 
-        # Stage 4: Start Menu .lnk shortcut discovery
+        # Stage 4: Taskbar / Start Menu / Desktop `.lnk` shortcut discovery (with target exe resolution)
+        shortcut_candidate: tuple[int, str, str] | None = None
         if launched_target is None:
             shortcut = resolve_start_menu_shortcut(raw)
             if shortcut is not None:
-                _display_name, lnk_path = shortcut
+                sc_name, lnk_path = shortcut
+                sc_score = _score_app_match(_normalize_app_key(raw), sc_name)
+                if sc_score >= 96:
+                    meta = resolve_lnk_metadata(lnk_path)
+                    res = shell32.ShellExecuteW(None, "open", lnk_path, params, None, SW_SHOWNORMAL)
+                    if int(res or 0) > 32:
+                        launched_target = lnk_path
+                        launch_method = "start_menu_shortcut"
+                        expected_identity = ExpectedLaunchIdentity(
+                            exe_path=meta.target_path if meta.target_path.lower().endswith(".exe") else "",
+                            process_names=(Path(meta.target_path).name,) if meta.target_path else (),
+                            title_hints=(sc_name,),
+                            allow_browser_pwa=any(a.lower().startswith(("--app-id=", "--app=")) for a in meta.arguments),
+                        )
+                else:
+                    shortcut_candidate = (sc_score, sc_name, lnk_path)
+
+        # Stage 5: Windows shell:AppsFolder UWP / MSIX / Store AUMID discovery
+        aumid_candidate: tuple[int, str, str] | None = None
+        if launched_target is None:
+            app_match = resolve_installed_app_aumid(raw)
+            if app_match is not None:
+                app_name, aumid = app_match
+                a_score = _score_app_match(_normalize_app_key(raw), app_name)
+                if a_score >= 96:
+                    shell_uri = f"shell:AppsFolder\\{aumid}"
+                    res = shell32.ShellExecuteW(None, "open", shell_uri, None, None, SW_SHOWNORMAL)
+                    if int(res or 0) > 32:
+                        launched_target = shell_uri
+                        launch_method = "apps_folder_aumid"
+                        expected_identity = ExpectedLaunchIdentity(
+                            aumid=aumid,
+                            title_hints=(app_name,),
+                        )
+                else:
+                    aumid_candidate = (a_score, app_name, aumid)
+
+        # Stage 5.5: Persisted SQLite Installed Apps Map + Live Multi-Source Catalog (Strict Confidence Gate)
+        matched_installed_app_id: str | None = None
+        if launched_target is None:
+            catalog_hits: list[tuple[int, DiscoveredApp]] = []
+            db_id_by_target: dict[str, str] = {}
+            if self.memory is not None:
+                for db_score, db_entry in self.memory.search_installed_apps_db(raw, limit=6):
+                    disc = _installed_entry_to_discovered(db_entry)
+                    catalog_hits.append((db_score, disc))
+                    db_id_by_target[disc.launch_target.lower()] = db_entry.id
+            if not catalog_hits or catalog_hits[0][0] < 96:
+                live_hits = search_installed_apps(raw, limit=6)
+                seen_targets = {a.launch_target.lower() for _, a in catalog_hits}
+                for l_score, l_app in live_hits:
+                    if l_app.launch_target.lower() not in seen_targets:
+                        catalog_hits.append((l_score, l_app))
+                        seen_targets.add(l_app.launch_target.lower())
+                catalog_hits.sort(key=lambda pair: (-pair[0], len(pair[1].display_name)))
+
+            if catalog_hits and detect_ambiguous_candidates(catalog_hits):
+                return {
+                    "launched": False,
+                    "verified": False,
+                    "claim_done_allowed": False,
+                    "ambiguous": True,
+                    "status": "ambiguous",
+                    "target": raw,
+                    "candidates": [
+                        {
+                            "display_name": app.display_name,
+                            "launch_kind": app.launch_kind,
+                            "launch_target": app.launch_target,
+                            "process_name": app.process_name,
+                            "source": app.source,
+                            "score": score,
+                        }
+                        for score, app in catalog_hits[:5]
+                    ],
+                    "hint": (
+                        f"Multiple installed apps match '{raw}': "
+                        + ", ".join(app.display_name for _, app in catalog_hits[:4])
+                        + ". Ask the user which one to open and save their preference via app_manage."
+                    ),
+                }
+            if catalog_hits and catalog_hits[0][0] >= STRICT_CATALOG_LAUNCH_MIN_SCORE:
+                _best_score, best_app = catalog_hits[0]
+                launched_target, launch_method, _pid, expected_identity = self._launch_via_discovered_app(
+                    best_app, args.args
+                )
+                matched_installed_app_id = db_id_by_target.get(best_app.launch_target.lower())
+            elif shortcut_candidate is not None and shortcut_candidate[0] >= STRICT_CATALOG_LAUNCH_MIN_SCORE and (
+                aumid_candidate is None or shortcut_candidate[0] >= aumid_candidate[0]
+            ):
+                _sc_s, sc_name, lnk_path = shortcut_candidate
+                meta = resolve_lnk_metadata(lnk_path)
                 res = shell32.ShellExecuteW(None, "open", lnk_path, params, None, SW_SHOWNORMAL)
                 if int(res or 0) > 32:
                     launched_target = lnk_path
                     launch_method = "start_menu_shortcut"
-
-        # Stage 5: Windows shell:AppsFolder UWP / MSIX / Store AUMID discovery
-        if launched_target is None:
-            app_match = resolve_installed_app_aumid(raw)
-            if app_match is not None:
-                _display_name, aumid = app_match
+                    expected_identity = ExpectedLaunchIdentity(
+                        exe_path=meta.target_path if meta.target_path.lower().endswith(".exe") else "",
+                        process_names=(Path(meta.target_path).name,) if meta.target_path else (),
+                        title_hints=(sc_name,),
+                        allow_browser_pwa=any(a.lower().startswith(("--app-id=", "--app=")) for a in meta.arguments),
+                    )
+            elif aumid_candidate is not None and aumid_candidate[0] >= STRICT_CATALOG_LAUNCH_MIN_SCORE:
+                _a_s, app_name, aumid = aumid_candidate
                 shell_uri = f"shell:AppsFolder\\{aumid}"
                 res = shell32.ShellExecuteW(None, "open", shell_uri, None, None, SW_SHOWNORMAL)
                 if int(res or 0) > 32:
                     launched_target = shell_uri
                     launch_method = "apps_folder_aumid"
+                    expected_identity = ExpectedLaunchIdentity(
+                        aumid=aumid,
+                        title_hints=(app_name,),
+                    )
+            elif catalog_hits:
+                # Refuse low-confidence fuzzy matches instead of opening the wrong app!
+                return {
+                    "launched": False,
+                    "verified": False,
+                    "claim_done_allowed": False,
+                    "low_confidence": True,
+                    "status": "not_found",
+                    "target": raw,
+                    "candidates": [
+                        {
+                            "display_name": app.display_name,
+                            "launch_kind": app.launch_kind,
+                            "launch_target": app.launch_target,
+                            "process_name": app.process_name,
+                            "source": app.source,
+                            "score": score,
+                        }
+                        for score, app in catalog_hits[:5]
+                    ],
+                    "hint": (
+                        f"No high-confidence installed app matched '{raw}' (refusing to guess). "
+                        + "Closest installed apps: "
+                        + ", ".join(app.display_name for _, app in catalog_hits[:4])
+                        + ". Ask the user which app they meant and bind it via app_manage."
+                    ),
+                }
 
-        # Stage 6: Final ShellExecuteW fallback (handles registered .msc, system verbs, etc.)
+        # Stage 6: Strict Final ShellExecuteW Fallback (only explicit system verbs/files — never blind app guesses)
         if launched_target is None:
             fallback_target = alias_target or raw
+            low_fb = fallback_target.lower()
+            is_explicit_system_target = (
+                bool(alias_target)
+                or low_fb.endswith(_ALLOWED_RAW_SHELLEXEC_EXTS)
+                or (len(fallback_target) >= 3 and fallback_target[1] == ":" and fallback_target[2] in ("\\", "/"))
+            )
+            if not is_explicit_system_target:
+                suggestions = self._build_miss_candidates(raw, before_windows)
+                names = ", ".join(str(c["display_name"]) for c in suggestions[:5])
+                return {
+                    "launched": False,
+                    "verified": False,
+                    "claim_done_allowed": False,
+                    "status": "not_found",
+                    "target": raw,
+                    "candidates": suggestions[:5],
+                    "hint": (
+                        f"'{raw}' is not in the Installed Apps Map and has no learned binding. "
+                        + (f"Closest matches: [{names}]. " if names else "")
+                        + "Do not guess another app; ask the user to clarify or open it once and bind via app_manage."
+                    ),
+                }
             res = shell32.ShellExecuteW(None, "open", fallback_target, params, None, SW_SHOWNORMAL)
             code = int(res or 0)
             if code <= 32:
+                suggestions = self._build_miss_candidates(raw, before_windows)
+                hint_suffix = ""
+                if suggestions:
+                    names = ", ".join(str(c["display_name"]) for c in suggestions[:5])
+                    hint_suffix = f" Closest matches: [{names}]. Use app_manage(action='search_installed' or 'bind_window') to bind the right app."
+                else:
+                    hint_suffix = " Try app_manage(action='search_installed') or ask the user to open the app once and bind it via app_manage(action='bind_window')."
                 raise RuntimeError(
-                    f"Windows could not launch '{fallback_target}' ({_describe_shell_execute_error(code)})."
+                    f"Windows could not launch '{fallback_target}' ({_describe_shell_execute_error(code)}).{hint_suffix}"
                 )
             launched_target = fallback_target
             launch_method = "shell_execute"
 
+        if matched_installed_app_id and self.memory is not None:
+            self.memory.record_installed_app_launch(matched_installed_app_id)
+
         new_win: WindowInfo | None = None
         if args.wait_for_window:
             file_name = Path(args.args[0]).stem if args.args and Path(args.args[0]).suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp", ".txt") else None
-            new_win = self._wait_for_launched_window(before_hwnds, before_fg_hwnd, started, target=raw, resolved=launched_target, file_name=file_name)
-            if new_win and new_win.process_name.lower() in {spec["proc"].lower() for spec in BROWSER_SPECS.values()}:
+            new_win = self._wait_for_launched_window(
+                before_hwnds,
+                before_fg_hwnd,
+                started,
+                target=raw,
+                resolved=launched_target,
+                file_name=file_name,
+                expected=expected_identity,
+            )
+            if new_win and binding is None and new_win.process_name.lower() in {spec["proc"].lower() for spec in BROWSER_SPECS.values()}:
                 self._present_browser_window(new_win.hwnd)
 
         payload: dict[str, Any] = {
@@ -1641,8 +2539,16 @@ class Win32Controller:
             "window_ready": new_win is not None if args.wait_for_window else None,
             "status": "ready" if new_win is not None else ("window_unverified" if args.wait_for_window else "requested"),
         }
+        if binding is not None:
+            payload["binding_id"] = binding.id
+            payload["canonical_name"] = binding.canonical_name
         if new_win is not None:
-            payload["window"] = {"hwnd": new_win.hwnd, "title": new_win.title, "process": new_win.process_name}
+            payload["window"] = {
+                "hwnd": new_win.hwnd,
+                "title": new_win.title,
+                "process": new_win.process_name,
+                **({"executable_path": new_win.executable_path} if new_win.executable_path else {}),
+            }
         return payload
 
     # ------------------------------------------------------------------
@@ -1690,7 +2596,7 @@ class Win32Controller:
         if self._abort_event.is_set():
             raise RuntimeError("Execution halted by Emergency Stop.")
         attach_thread_to_input_desktop()
-        targets, monitor = self._collect_uia_targets(args.scope, args.title_or_process)
+        targets, monitor = self._collect_uia_targets(args.scope, args.title_or_process, ensure_foreground=True)
         if not targets:
             raise ValueError(f"No UI root available for scope '{args.scope}'.")
 
@@ -1760,7 +2666,7 @@ class Win32Controller:
         """Set text directly on a native Windows control via UIA ValuePattern (<15ms), with optional Enter."""
         self._assert_input_fence()
         attach_thread_to_input_desktop()
-        targets, monitor = self._collect_uia_targets(args.scope, args.title_or_process)
+        targets, monitor = self._collect_uia_targets(args.scope, args.title_or_process, ensure_foreground=True)
         if not targets:
             raise ValueError(f"No UI root available for scope '{args.scope}'.")
 
@@ -2275,33 +3181,42 @@ class Win32Controller:
         })
 
     def keyboard_hotkey(self, args: KeyboardHotkeyArgs) -> dict[str, Any]:
+        """Send a keyboard shortcut or global media key chord and verify SendInput acceptance."""
         self._assert_input_fence()
-        active_hwnd = self._get_active_hwnd()
-        if active_hwnd:
-            self._assert_not_elevated_target(hwnd=active_hwnd)
         vks: list[int] = []
         for token in args.keys:
             vk = VK_MAP.get(token)
             if vk is None:
                 raise ValueError(f"Unsupported key token '{token}'.")
             vks.append(vk)
+        is_global_media = bool(vks) and all(vk in GLOBAL_MEDIA_VKS for vk in vks)
+        active_hwnd = self._get_active_hwnd()
+        # Global media transport keys route to the OS audio/SMTC stack, not an elevated window's input queue.
+        if active_hwnd and not is_global_media:
+            self._assert_not_elevated_target(hwnd=active_hwnd)
 
         with self._input_lock:
             pressed: list[int] = []
+            sent_total = 0
             try:
                 for vk in vks:
                     self._assert_input_fence()
                     flags = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0
-                    inp = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, dwFlags=flags))
-                    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+                    scan = int(user32.MapVirtualKeyW(vk, 0) or 0) if is_global_media else 0
+                    inp = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags))
+                    sent = int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)))
+                    if is_global_media and sent != 1:
+                        raise RuntimeError(f"Windows blocked global media key '{args.keys[0]}' (SendInput sent {sent}/1).")
+                    sent_total += sent
                     pressed.append(vk)
-                    time.sleep(0.006)
+                    time.sleep(0.04 if is_global_media else 0.006)
             finally:
                 for vk in reversed(pressed):
                     flags = KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0)
-                    inp = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, dwFlags=flags))
+                    scan = int(user32.MapVirtualKeyW(vk, 0) or 0) if is_global_media else 0
+                    inp = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags))
                     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
-        return {"hotkey_pressed": args.keys}
+        return {"hotkey_pressed": args.keys, "sent_count": sent_total}
 
     def calculator_compute(self, expression: str) -> dict[str, Any]:
         """Enter one arithmetic expression in Windows Calculator and verify its display."""
@@ -2380,7 +3295,51 @@ class Win32Controller:
     # Media, Clipboard, Files, System Info & Power
     # ------------------------------------------------------------------
 
+    def _dispatch_media_transport_key(self, action: str, key_token: str) -> str:
+        """Dispatch a global media transport command via scan-coded SendInput with WM_APPCOMMAND fallback.
+
+        Parameters
+        ----------
+        action:
+            One of ``play_pause``, ``next_track``, or ``prev_track``.
+        key_token:
+            Corresponding ``VK_MAP`` token (``media_play_pause``, ``media_next``, ``media_prev``).
+
+        Returns
+        -------
+        str
+            Method used (``"send_input"`` or ``"wm_appcommand"``).
+        """
+        try:
+            self.keyboard_hotkey(KeyboardHotkeyArgs(keys=[key_token]))
+            return "send_input"
+        except Exception as send_err:
+            app_cmd_map = {
+                "play_pause": APPCOMMAND_MEDIA_PLAY_PAUSE,
+                "next_track": APPCOMMAND_MEDIA_NEXTTRACK,
+                "prev_track": APPCOMMAND_MEDIA_PREVIOUSTRACK,
+            }
+            app_cmd = app_cmd_map.get(action)
+            if app_cmd is None:
+                raise
+            msg_res = ctypes.c_size_t(0)
+            ok = int(
+                user32.SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_APPCOMMAND,
+                    0,
+                    app_cmd << 16,
+                    SMTO_ABORTIFHUNG,
+                    300,
+                    ctypes.byref(msg_res),
+                )
+            )
+            if not ok:
+                raise RuntimeError(f"Media control '{action}' failed via both SendInput ({send_err}) and WM_APPCOMMAND.") from send_err
+            return "wm_appcommand"
+
     def media_control(self, args: MediaControlArgs) -> dict[str, Any]:
+        """Control Windows media playback or master audio volume reliably."""
         if args.action == "set_volume":
             if args.volume_percent is None:
                 raise ValueError("volume_percent (0..100) is required for set_volume.")
@@ -2402,9 +3361,13 @@ class Win32Controller:
             "play_pause": "media_play_pause", "next_track": "media_next", "prev_track": "media_prev",
             "volume_up": "volume_up", "volume_down": "volume_down", "volume_mute": "volume_mute",
         }
-        self.keyboard_hotkey(KeyboardHotkeyArgs(keys=[media_key_map[args.action]]))
+        if args.action in ("play_pause", "next_track", "prev_track"):
+            method = self._dispatch_media_transport_key(args.action, media_key_map[args.action])
+        else:
+            self.keyboard_hotkey(KeyboardHotkeyArgs(keys=[media_key_map[args.action]]))
+            method = "send_input"
         vol, muted = self._get_audio_state()
-        return {"action": args.action, "volume_percent": vol, "is_muted": muted}
+        return {"action": args.action, "method": method, "volume_percent": vol, "is_muted": muted}
 
     def clipboard_action(self, args: ClipboardActionArgs) -> dict[str, Any]:
         if not user32.OpenClipboard(None):
@@ -2449,14 +3412,35 @@ class Win32Controller:
         if args.action == "open_folder":
             if not target.exists():
                 raise ValueError(f"Folder not found: {target}")
+            before_windows = self.list_windows(ListWindowsArgs(max_results=50))
+            before_hwnds = {w.hwnd for w in before_windows}
+            before_fg = self._get_active_hwnd()
             subprocess.Popen(["explorer.exe", str(target)], shell=False, close_fds=True)
-            return {"opened_folder": str(target)}
+            focused_win = self._wait_for_launched_window(
+                before_hwnds,
+                before_fg,
+                time.perf_counter(),
+                target="explorer",
+                resolved="explorer.exe",
+                file_name=target.name or None,
+                timeout_s=2.0,
+            )
+            return {
+                "opened_folder": str(target),
+                **({"focused_window": focused_win.title} if focused_win is not None else {}),
+            }
 
         if args.action == "open_file":
             if not target.is_file():
                 raise ValueError(f"File not found: {target}")
+            before_windows = self.list_windows(ListWindowsArgs(max_results=50))
+            before_hwnds = {w.hwnd for w in before_windows}
             os.startfile(str(target))  # type: ignore[attr-defined]
-            return {"opened_file": str(target)}
+            focused_win = self._wait_for_opened_file_window(before_hwnds, target.stem, timeout_s=2.0)
+            return {
+                "opened_file": str(target),
+                **({"focused_window": focused_win.title} if focused_win is not None else {}),
+            }
 
         # search_files (explicit root validation — never silently fall back to home dir!)
         needle = (args.query or "").strip().lower()
@@ -2487,15 +3471,57 @@ class Win32Controller:
                         }
         return {"root": str(search_root), "matches": matches, "count": len(matches), "truncated": truncated}
 
+    def _wait_for_opened_file_window(
+        self,
+        before_hwnds: set[int],
+        file_stem: str,
+        *,
+        timeout_s: float = 2.0,
+    ) -> WindowInfo | None:
+        """Wait briefly for a window opened by `os.startfile` and un-minimize/foreground it."""
+        stem_low = file_stem.strip().lower()
+        deadline = time.perf_counter() + timeout_s
+        while time.perf_counter() < deadline:
+            self._assert_input_fence()
+            current = self.list_windows(ListWindowsArgs(max_results=50))
+            candidates = [
+                w for w in current
+                if (w.hwnd not in before_hwnds) or (stem_low and stem_low in w.title.lower())
+            ]
+            candidates.sort(key=lambda w: (w.hwnd in before_hwnds, w.is_minimized, not w.is_active))
+            for win in candidates:
+                minimized = win.is_minimized or self._is_minimized_hwnd(win.hwnd)
+                active = (not minimized) and (win.is_active or win.hwnd == self._get_active_hwnd())
+                if (active or self._force_foreground(win.hwnd)) and (not self._is_minimized_hwnd(win.hwnd)) and self._get_active_hwnd() == win.hwnd:
+                    return win
+            time.sleep(0.08)
+        return None
+
     def open_windows_setting(self, args: OpenWindowsSettingArgs) -> dict[str, Any]:
-        """Open an allowlisted Windows 11 Settings page via `ms-settings:*` URI in <80 ms."""
+        """Open an allowlisted Windows 11 Settings page via `ms-settings:*` URI and bring Settings to front."""
         uri = WINDOWS_SETTINGS_URIS.get(args.page)
         if not uri:
             raise ValueError(f"Unsupported Windows Settings page '{args.page}'.")
+        before_windows = self.list_windows(ListWindowsArgs(max_results=50))
+        before_hwnds = {w.hwnd for w in before_windows}
+        before_fg = self._get_active_hwnd()
         res = shell32.ShellExecuteW(None, "open", uri, None, None, SW_SHOWNORMAL)
         if int(res or 0) <= 32:
             raise RuntimeError(f"Windows could not open '{uri}' (code {int(res or 0)}).")
-        return {"opened": True, "page": args.page, "uri": uri}
+        win = self._wait_for_launched_window(
+            before_hwnds,
+            before_fg,
+            time.perf_counter(),
+            target="ms-settings:",
+            resolved="ms-settings:",
+            timeout_s=2.5,
+        )
+        return {
+            "opened": True,
+            "page": args.page,
+            "uri": uri,
+            **({"focused_window": win.title} if win is not None else {}),
+        }
 
     def organize_windows(self, args: OrganizeWindowsArgs) -> dict[str, Any]:
         """Deterministically organize visible windows in one fast call (zero screenshots)."""

@@ -29,7 +29,13 @@ from .gemini_schema import to_gemini_response_schema
 from .surfaces.base import Intent, LeaseToken, Predicate, Receipt, Scope
 from .surfaces.browser import AgentBrowserSurface
 from .policy import SafetyMode, evaluate_policy
-from .goal_verifier import infer_goal_spec
+from .goal_verifier import (
+    VisualGoalJudgment,
+    build_truth_gate,
+    infer_goal_spec,
+    is_destructive_or_submit_goal,
+    verify_goal_with_visual_judge,
+)
 from .outcomes import scrub_sensitive_text
 from urllib.parse import urlparse
 
@@ -381,6 +387,7 @@ class AgentBrowserController:
         safety_mode: SafetyMode = "tiered",
         memory_context: str = "",
         on_confirm: Callable[[str, str, dict[str, Any]], bool] | None = None,
+        visual_judge_fn: Callable[..., VisualGoalJudgment] | None = None,
     ) -> dict[str, Any]:
         started = time.perf_counter()
         surface = surface_override or self._get_or_create_surface(owner_id)
@@ -390,6 +397,9 @@ class AgentBrowserController:
         goal_spec = infer_goal_spec(goal)
         research_count, research_budget = research_requirements(goal)
         findings: dict[str, dict[str, Any]] = {}
+        verification_evidence = ""
+        missing_steps_out: list[str] = []
+        recovery_attempts = 0
 
         b = surface.binding
         self._emit(
@@ -539,8 +549,46 @@ class AgentBrowserController:
                     evidence = await surface.verify(receipt, Predicate(kind=check.kind, target_id=check.target_id, expected_value=check.value))
                     verified = verified and evidence.outcome == "verified"
                 if verified:
+                    run_visual_judge = (
+                        (visual_judge_fn is not None or (planner_fn is None and not os.environ.get("PYTEST_CURRENT_TEST")))
+                        and not goal_spec.read_only
+                        and actions_executed > 0
+                    )
+                    if run_visual_judge:
+                        v_obs = obs if obs.image_png else await surface.observe(Scope(include_image=True, include_candidates=True, max_candidates=25))
+                        judge_callable = visual_judge_fn or verify_goal_with_visual_judge
+                        judgment = await asyncio.to_thread(
+                            judge_callable,
+                            goal=goal,
+                            api_key=api_key,
+                            screenshot_png=v_obs.image_png or b"",
+                            active_window_title=cur_title,
+                            active_process="agent_browser",
+                            actions_summary="; ".join(history[-6:]),
+                            ui_context=f"URL: {cur_url}\nTitle: {cur_title}",
+                        )
+                        verification_evidence = judgment.observed_evidence
+                        missing_steps_out = list(judgment.missing_steps)
+                        if judgment.satisfied and judgment.confidence >= 0.72 and not judgment.contradictions:
+                            final_state = "succeeded"
+                            last_summary = judgment.observed_evidence or plan.summary or f"Verified completion on {cur_title or cur_url}."
+                            break
+                        if recovery_attempts < 1 and not is_destructive_or_submit_goal(goal, "; ".join(history[-6:])) and turn_idx < max(1, min(15, max_turns)):
+                            recovery_attempts += 1
+                            miss_txt = "; ".join(judgment.missing_steps) or "Complete remaining visible goal requirements."
+                            history.append(f"VERIFIER REJECTED DONE (attempt 1/1). Observed: {judgment.observed_evidence}. Missing: {miss_txt}")
+                            need_image = True
+                            last_summary = f"Recovery needed: {miss_txt}"
+                            continue
+                        final_state = "partial" if actions_executed > 0 else "failed"
+                        last_summary = (
+                            f"Browser goal not verified complete. Observed: {judgment.observed_evidence or cur_title or cur_url}."
+                            + (f" Missing: {'; '.join(judgment.missing_steps)}." if judgment.missing_steps else "")
+                        )
+                        break
                     final_state = "succeeded"
                     last_summary = plan.summary or f"Verified completion on {cur_title or cur_url}."
+                    verification_evidence = last_summary
                     break
                 history.append("Completion not independently verified; provide specific evidence of the requested result.")
                 need_image = True
@@ -698,7 +746,19 @@ class AgentBrowserController:
             "state": final_state,
             "ok": final_state == "succeeded",
             "completed": final_state == "succeeded",
+            "verified": final_state == "succeeded",
+            "claim_done_allowed": final_state == "succeeded",
             "summary": last_summary or f"Stopped after {total_turns} turn(s) in Agent Browser.",
+            "verification_evidence": verification_evidence or last_summary,
+            "missing_steps": missing_steps_out,
+            "recovery_attempts": recovery_attempts,
+            "truth_gate": build_truth_gate(
+                verified=(final_state == "succeeded"),
+                state=final_state,
+                observed_evidence=verification_evidence or last_summary,
+                missing_steps=missing_steps_out,
+                stopped_reason=None if final_state == "succeeded" else final_state,
+            ),
             "surface_id": surface.binding.surface_id,
             "isolation": "independent",
             "url": final_url,

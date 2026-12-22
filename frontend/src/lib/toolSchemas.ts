@@ -174,6 +174,23 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
     })
     .strict(),
 
+  app_manage: z
+    .object({
+      action: z.enum(['bind_window', 'bind_installed', 'search_installed', 'rescan_installed', 'list', 'delete']),
+      canonical_name: z.string().max(120).optional(),
+      aliases: z.array(z.string().min(1).max(80)).max(12).optional(),
+      hwnd: z.number().int().optional(),
+      title_or_process: z.string().max(200).optional(),
+      query: z.string().max(200).optional(),
+      launch_target: z.string().max(1024).optional(),
+      launch_kind: z.enum(['executable', 'shortcut', 'aumid', 'app_uri']).optional(),
+      window_title_hint: z.string().max(160).optional(),
+      id_or_alias: z.string().max(120).optional(),
+      from_cursor: z.boolean().optional(),
+      replace_aliases: z.boolean().optional(),
+    })
+    .strict(),
+
   routine_manage: z
     .object({
       action: z.enum(['list', 'run', 'save', 'delete', 'save_last_process']),
@@ -181,7 +198,30 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
       id: z.string().max(64).optional(),
       trigger_phrases: z.array(z.string().max(80)).max(12).optional(),
       steps: z.array(z.record(z.unknown())).max(20).optional(),
+      parameters: z.array(z.record(z.unknown())).max(12).optional(),
+      params: z.record(z.string()).optional(),
       icon: z.enum(['paint', 'browser', 'scan', 'layout', 'settings', 'zap']).optional(),
+    })
+    .strict(),
+
+  teach_task: z
+    .object({
+      action: z.enum(['start', 'stop', 'status', 'cancel', 'narrate']),
+      task_name: z.string().max(80).optional(),
+      narration: z.string().max(320).optional(),
+      trigger_phrases: z.array(z.string().max(80)).max(10).optional(),
+      auto_parameterize: z.boolean().optional(),
+    })
+    .strict(),
+
+  record_correction: z
+    .object({
+      mistake: z.string().min(2).max(240),
+      correct_behavior: z.string().min(2).max(320),
+      app_process: z.string().max(96).optional(),
+      domain: z.string().max(120).optional(),
+      preferred_browser: z.enum(['default', 'edge', 'chrome', 'brave', 'firefox']).optional(),
+      save_as_preference: z.boolean().optional(),
     })
     .strict(),
 
@@ -614,6 +654,12 @@ export function requiresUserConfirmation(
 ): boolean {
   if (mode === 'auto') return false;
   if (mode === 'confirm_all') {
+    if (toolName === 'app_manage' && (args.action === 'search_installed' || args.action === 'list')) {
+      return false;
+    }
+    if (toolName === 'teach_task' || toolName === 'record_correction') {
+      return false;
+    }
     return ![
       'list_windows',
       'inspect_ui',
@@ -656,10 +702,24 @@ export function formatToolVerb(toolName: string, args: Record<string, unknown>):
           : 'Typing in page…';
     case 'memory_manage':
       return `Memory: ${String(args.action ?? 'update')}…`;
+    case 'app_manage':
+      return args.action === 'bind_window' || args.action === 'bind_installed'
+        ? `Binding ${String(args.canonical_name ?? args.query ?? 'app').slice(0, 20)}…`
+        : args.action === 'search_installed'
+          ? `Searching apps…`
+          : `App aliases: ${String(args.action ?? 'list')}…`;
     case 'routine_manage':
       return args.action === 'run'
         ? `Routine: ${String(args.name ?? 'running').slice(0, 20)}…`
         : `Routines: ${String(args.action ?? 'list')}…`;
+    case 'teach_task':
+      return args.action === 'start'
+        ? `Recording: ${String(args.task_name ?? 'task').slice(0, 18)}…`
+        : args.action === 'stop'
+          ? 'Saving taught task…'
+          : `Teach: ${String(args.action ?? 'status')}…`;
+    case 'record_correction':
+      return 'Saving rule…';
     case 'inspect_app_capabilities':
       return `Mapping ${String(args.title_or_process ?? 'app')}…`;
     case 'uia_set_value':
@@ -798,7 +858,7 @@ const BASE_TOOL_DECLARATIONS = [
   {
     name: 'memory_manage',
     description:
-      'Save, search, list, or forget persistent local user preferences, workspace facts, App Cards, or procedures (never stores passwords, API keys, or payment details). Use whenever the user says "remember that...", asks to save a preference (language, browser, workflow), or asks to forget something.',
+      'Save, search, list, or forget persistent local user preferences, workspace facts, App Cards, or procedures (never stores passwords, API keys, or payment details). Use whenever the user says "remember that...", asks to save a preference (language, browser, workflow), or asks to forget something. For teaching/mapping spoken app names to Windows applications, ALWAYS use app_manage instead.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -814,9 +874,36 @@ const BASE_TOOL_DECLARATIONS = [
     },
   },
   {
+    name: 'app_manage',
+    description:
+      'Teach-by-Demonstration Windows app binding & universal installed-app search. ALWAYS call action="bind_window" whenever the user opens/shows an app and tells you its name or spoken alias ("this is called X", "when I say Y open this one") — captures exact executable path, .lnk shortcut, UWP AUMID, and PWA flags so launch_app and focus_window distinguish similar/versioned apps reliably forever. Use action="search_installed" to discover installed apps across Start Menu, Taskbar, Desktop, AppsFolder, and Registry; action="bind_installed" to map aliases to an installed app; action="list" or "delete" to view/remove bindings.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['bind_window', 'bind_installed', 'search_installed', 'rescan_installed', 'list', 'delete'] },
+        canonical_name: { type: 'STRING', description: 'Human display name for the app (e.g. "Antigravity IDE", "Antigravity 2.0").' },
+        aliases: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: 'Exact spoken trigger phrases that should launch/focus this app (e.g. ["antigravity", "antigravity 2.0"]). Exclusive: claiming an alias cleanly moves it off other bindings.',
+        },
+        hwnd: { type: 'INTEGER', description: 'Optional specific window handle from list_windows (for bind_window).' },
+        title_or_process: { type: 'STRING', description: 'Optional open window title/process substring to bind (defaults to active foreground window).' },
+        query: { type: 'STRING', description: 'App name query for search_installed or bind_installed.' },
+        launch_target: { type: 'STRING', description: 'Optional exact executable path, .lnk shortcut path, AUMID, or safe app URI.' },
+        launch_kind: { type: 'STRING', enum: ['executable', 'shortcut', 'aumid', 'app_uri'] },
+        window_title_hint: { type: 'STRING', description: 'Optional distinguishing window title substring when two apps share a host process.' },
+        id_or_alias: { type: 'STRING', description: 'Binding ID, canonical name, or alias to delete (for action="delete").' },
+        from_cursor: { type: 'BOOLEAN', description: 'True to bind the window currently under the user mouse cursor.' },
+        replace_aliases: { type: 'BOOLEAN', description: 'True to replace existing aliases on this app instead of merging.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
     name: 'routine_manage',
     description:
-      'Run, save, list, delete Deterministic One-Voice Routines, or save the exact recent verified steps from this session using action="save_last_process" (name="..."). Runs locally in <1s with zero vision latency.',
+      'Run, save, list, delete Deterministic & Parameterized One-Voice Routines (including tasks taught via teach_task), or save the exact recent verified steps from this session using action="save_last_process" (name="..."). Pass `params` (e.g. {"search_query": "jazz"}) when running a parameterized taught task.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -825,9 +912,44 @@ const BASE_TOOL_DECLARATIONS = [
         id: { type: 'STRING', description: 'Optional routine ID.' },
         trigger_phrases: { type: 'ARRAY', items: { type: 'STRING' } },
         steps: { type: 'ARRAY', items: { type: 'OBJECT' }, description: 'Array of {kind, args, label?, delay_ms?, fallback_goal?}.' },
+        parameters: { type: 'ARRAY', items: { type: 'OBJECT' }, description: 'Optional parameter definitions [{name, description, required}].' },
+        params: { type: 'OBJECT', description: 'Runtime parameter values for {{slot}} placeholders when action="run".' },
         icon: { type: 'STRING', enum: ['paint', 'browser', 'scan', 'layout', 'settings', 'zap'] },
       },
       required: ['action'],
+    },
+  },
+  {
+    name: 'teach_task',
+    description:
+      'Show-Once Teach-by-Demonstration mode. Call action="start" (with task_name) when the user says "watch me do X" or "let me show you how to do X". Call action="narrate" if they explain a step while demonstrating. Call action="stop" when they finish ("I\'m done", "save that task") to automatically compile and save a parameterized reusable workflow (with PrivacyShield redaction). Call action="cancel" to discard.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['start', 'stop', 'status', 'cancel', 'narrate'] },
+        task_name: { type: 'STRING', description: 'Clear short name for the task being demonstrated.' },
+        narration: { type: 'STRING', description: 'Optional spoken explanation from the user describing the goal or step.' },
+        trigger_phrases: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional voice phrases to trigger this task later.' },
+        auto_parameterize: { type: 'BOOLEAN', description: 'Default true: turn non-sensitive typed text into reusable {{slots}}.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'record_correction',
+    description:
+      'Immediately record a user correction or standing rule whenever the user says you made a mistake ("no, don\'t do X, always do Y", "always use Chrome", "you opened the wrong thing"). Persists a pinned high-priority Error Lesson + user preference so the mistake is never repeated.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        mistake: { type: 'STRING', description: 'What went wrong or what to never do again.' },
+        correct_behavior: { type: 'STRING', description: 'What to do instead next time.' },
+        app_process: { type: 'STRING', description: 'Optional process name (e.g. chrome.exe, notepad.exe).' },
+        domain: { type: 'STRING', description: 'Optional website domain (e.g. youtube.com).' },
+        preferred_browser: { type: 'STRING', enum: ['default', 'edge', 'chrome', 'brave', 'firefox'] },
+        save_as_preference: { type: 'BOOLEAN', description: 'Default true: also save as a standing user preference.' },
+      },
+      required: ['mistake', 'correct_behavior'],
     },
   },
   {
@@ -1004,7 +1126,7 @@ const BASE_TOOL_DECLARATIONS = [
   {
     name: 'launch_app',
     description:
-      'Launch any installed Windows desktop, Start Menu, or Microsoft Store / UWP app by display name, alias, executable, or allowlisted URI (e.g. "Microsoft Store", "notepad", "calc", "paint", "explorer", "vscode", "terminal", "settings", "spotify", "WhatsApp", "Photos", "ms-windows-store:") with optional args. Waits for and focuses the window automatically.',
+      'Launch any installed Windows desktop, Start Menu, Taskbar, Desktop, or Microsoft Store / UWP app by learned alias, display name, executable, or allowlisted URI (e.g. "Microsoft Store", "notepad", "calc", "paint", "explorer", "vscode", "terminal", "settings", "spotify", "WhatsApp", "Photos", "ms-windows-store:") with optional args. Automatically prioritizes user-taught app bindings from app_manage, focuses exact already-open windows, and returns ranked candidates if ambiguous.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -1359,7 +1481,7 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     `You are a disciplined, general-purpose Windows 11 desktop assistant on monitor ${activeMonitorIndex} (coords 0..1000; taskbar spans y=955..1000).`,
     languageRule,
     'Operating rules:',
-    '1. Report only confirmed effects. Complete all parts of the user\'s request before speaking a completion claim. A launch or navigation request is only a start; wait for window_ready and verify the requested content. If a tool reports unverified input, inspect it before retrying to avoid duplicates.',
+    '1. STRICT TRUTHFULNESS GATE (NEVER LIE): Every mutating tool returns `truth_gate: { verified, claim_done_allowed, observed_evidence, missing_steps }`. NEVER say "Done", "Finished", or claim a task succeeded if `claim_done_allowed === false` or `verified === false` or `ok === false`! Instead, state honestly what IS visible on screen and what is still missing. Complete all parts of the user\'s request before claiming completion.',
     '2. Never convert a provider/API/rate-limit error into a claim that you cannot operate Windows — report the actual error returned by the tool.',
     '3. STRICT INSTRUCTION ADHERENCE & SAME-TAB RULE: Follow every user constraint literally ("same tab", "this tab", "here", "in Chrome", "don\'t send") and honor every saved preference in <memory> (e.g. concise/direct style, browser choice, confirmation rules). NEVER assume a browser, app, site, or subject. IMPORTANT: open_url and web_search open a NEW tab by default UNLESS you pass same_tab=true! Whenever the user is continuing on an already-open site (e.g. "open YouTube" -> then "search for XYZ on the same tab"), ALWAYS pass same_tab=true on web_search/open_url (or use uia_set_value(name="Search", value="...", press_enter=true) / browser_task with url omitted) — NEVER open a duplicate new tab!',
     '4. PICK THE RIGHT TOOL FIRST (AND RECOVER CLEANLY):',
@@ -1373,8 +1495,10 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     '   - Drawing in Paint or an active canvas -> draw_in_canvas(subject="...").',
     '   - Multi-step GUI workflows across any app -> computer_use(goal="...").',
     '   - User preferences, recurring facts, or "remember this" -> memory_manage (never store passwords, API keys, or card numbers).',
-    '   - Repeatable multi-step routines ("run my morning setup", "save this as a routine", "remember how you just did that") -> routine_manage (use action="save_last_process" to capture verified steps; runs locally in <1s).',
-    '5. VOICE APPROVAL & LEARNED MEMORY: All permission requests, approvals, and confirmations are 100% hands-free voice-only (the Pill listens directly for "Approve"/"Deny", "Continue"/"Pause", or "Resume"/"Cancel" with zero clicks required). Always obey [AVOID — LEARNED ERRORS] and reuse [VERIFIED PROCESS / PLAYBOOK] entries in <memory>, and follow any `learned_hint` returned on a tool error.',
+    '   - INSTALLED APPS MAP & DISAMBIGUATION (CRITICAL): Consult `[INSTALLED APPS MAP]` and `[LEARNED APP ALIASES]` in <memory> before calling `launch_app` — NEVER invent or guess an app name! Whenever the user demonstrates an open app or maps a spoken alias ("this is called X", "when I say Y open this one"), ALWAYS call app_manage(action="bind_window", canonical_name=..., aliases=[...]) (or action="bind_installed"). If launch_app returns launched=false or ambiguous=true with candidates, NEVER guess another app — read the top candidates to the user, ask once, and bind their choice with app_manage.',
+    '   - SHOW-ONCE TASK TEACHING & ROUTINES: When the user says "watch me do X" / "let me show you how to...", call teach_task(action="start", task_name=...). When they finish ("I\'m done", "stop recording"), call teach_task(action="stop") to compile a parameterized workflow. To repeat a taught task or routine later, call routine_manage(action="run", name=..., params={...}). Use routine_manage(action="save_last_process") to save steps you just ran.',
+    '   - INSTANT CORRECTION LEARNING: Whenever the user corrects a mistake or states a standing rule ("no, always use Chrome", "don\'t click that, use Ctrl+K"), IMMEDIATELY call record_correction(mistake=..., correct_behavior=...) so it is pinned permanently.',
+    '5. VOICE APPROVAL & LEARNED MEMORY: All permission requests, approvals, and confirmations are 100% hands-free voice-only (the Pill listens directly for "Approve"/"Deny", "Continue"/"Pause", or "Resume"/"Cancel" with zero clicks required). Always obey [LEARNED APP ALIASES], [AVOID — LEARNED ERRORS], and [VERIFIED PROCESS / PLAYBOOK] entries in <memory>, and follow any `learned_hint` returned on a tool error.',
     '6. For on-screen annotations, use draw_on_screen (action="text_box" with auto_fit=true for large readable callouts; set_overlay_theme to customize colors).',
     '7. Keep spoken replies concise (1-2 short sentences). If the user corrects a misheard word, execute the corrected action cleanly.',
   ];
@@ -1386,7 +1510,7 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
 
   const mem = (opts.memoryContext ?? '').trim();
   if (mem) {
-    lines.push('', `<memory>\n${mem.slice(0, 1200)}\n</memory>`);
+    lines.push('', `<memory>\n${mem.slice(0, 1800)}\n</memory>`);
   }
 
   return lines.join('\n');

@@ -56,27 +56,41 @@ from .computer_use_agent import (
     DEFAULT_COMPUTER_USE_MODEL,
     ComputerUseAgent,
 )
+from .demo_recorder import DemoRecorder
 from .effect_broker import authorize_effect, reduce_direct_tool_result
 from .events import RunEventHub
 from .experience_learner import (
     SessionProcessRecorder,
+    capture_user_correction,
     classify_tool_error_lesson,
     compile_browser_trajectory_to_playbook,
     compile_cu_outcome_to_playbook,
     compile_session_trace_to_playbook,
+    distill_failure_reflection,
     extract_domain,
     extract_midrun_recovery_lessons,
+    mine_recent_trace_errors,
+)
+from .app_catalog import (
+    detect_ambiguous_candidates,
+    discover_all_installed_apps,
+    introspect_window_identity,
+    resolve_lnk_metadata,
+    search_installed_apps,
 )
 from .browser_ext_bridge import BrowserExtensionBridge
 from .geometry import RectPx
+from .goal_verifier import build_truth_gate
 from .input_arbiter import InputArbiter, PreemptTrigger
 from .memory_store import (
+    AppBindingUpsertRequest,
     ErrorLessonUpsertRequest,
     MemoryResetScope,
     MemoryStore,
     MemoryUpsertRequest,
     PlaybookStep,
     PlaybookUpsertRequest,
+    RoutineParameter,
     RoutineStep,
     RoutineUpsertRequest,
     UserPreferences,
@@ -97,6 +111,7 @@ from .schemas import (
     AgentStatusArgs,
     AgentSteerArgs,
     AgentStopArgs,
+    AppManageArgs,
     BrowserActArgs,
     BrowserReadPageArgs,
     BrowserTabsArgs,
@@ -131,12 +146,14 @@ from .schemas import (
     OpenWindowsSettingArgs,
     OrganizeWindowsArgs,
     QuickReadScreenArgs,
+    RecordCorrectionArgs,
     RoutineManageArgs,
     RunCommandArgs,
     ScreenStreamConfig,
     SetOverlayThemeArgs,
     StoreCredentialRequest,
     SystemPowerArgs,
+    TeachTaskArgs,
     ToolExecutionRequest,
     ToolExecutionResult,
     UiaSetValueArgs,
@@ -144,14 +161,15 @@ from .schemas import (
     WebSearchArgs,
     is_destructive_tool,
 )
+from .schemas import is_safe_app_uri
 from .screen_capture import ScreenCaptureService
 from .screen_overlay import ScreenOverlayService
 from .strokes import MouseDrawStrokesArgs, execute_stroke_batch
 from .task_store import TaskCheckpointStore
-from .win32_controller import Win32Controller
+from .win32_controller import Win32Controller, resolve_app_executable
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.9.0"
+BRIDGE_VERSION = "1.10.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -183,6 +201,7 @@ class BridgeRuntime:
             overlay_service=self.overlay,
             input_guard=self.run_manager.input_guard,
             input_arbiter=self.arbiter,
+            memory=self.memory,
         )
         self.privacy_shield.set_uia_engine(self.controller.uia)
         self.app_inspector = AppIntrospector(self.controller, self.memory, rea_bridge=self.rea_bridge)
@@ -208,6 +227,15 @@ class BridgeRuntime:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.hotkeys = GlobalHotkeyManager(on_hotkey=self._handle_global_hotkey)
         self.process_recorder = SessionProcessRecorder()
+        self.demo_recorder = DemoRecorder(
+            controller=self.controller,
+            memory=self.memory,
+            arbiter=self.arbiter,
+            privacy_shield=self.privacy_shield,
+            browser_ext=self.browser_ext,
+            on_update=self._handle_demo_update,
+        )
+        self._last_log_analysis: dict[str, Any] | None = None
         self._steer_lock = threading.Lock()
         self._steer_queue: dict[str, list[str]] = {}
         self._steer_hints: dict[str, list[str]] = {}
@@ -287,6 +315,337 @@ class BridgeRuntime:
                 "run_id": act.run_id if act else None,
             }
         )
+
+    def _handle_demo_update(self, payload: dict[str, Any]) -> None:
+        self._emit_async_event({"v": 2, "type": "teach_status", **payload})
+
+    def rescan_installed_apps(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Discover installed Windows apps and synchronize them into the SQLite Installed Apps Map."""
+        discovered = discover_all_installed_apps(force_refresh=force_refresh, limit=400)
+        sync_stats = self.memory.sync_installed_apps(discovered, prune_missing=bool(discovered))
+        return {
+            "ok": True,
+            **sync_stats,
+            "stats": self.memory.stats(),
+        }
+
+    def analyze_error_logs(self) -> dict[str, Any]:
+        """Mine recent RunTrace JSONL logs into reliability metrics and recurring error lessons."""
+        report = mine_recent_trace_errors(self.memory)
+        self._last_log_analysis = report
+        return report
+
+    def _execute_app_manage(self, parsed: AppManageArgs) -> dict[str, Any]:
+        """Execute Teach-by-Demonstration app binding, installed-app search, listing, or deletion.
+
+        Parameters
+        ----------
+        parsed:
+            Validated ``AppManageArgs`` payload.
+
+        Returns
+        -------
+        dict[str, Any]
+            Structured result dictionary suitable for both WS tool responses and REST endpoints.
+        """
+        act = parsed.action
+        if act == "rescan_installed":
+            return self.rescan_installed_apps(force_refresh=True)
+
+        if act == "list":
+            items = self.memory.list_app_bindings(limit=50)
+            return {"bindings": [b.model_dump() for b in items], "count": len(items), "stats": self.memory.stats()}
+
+        if act == "delete":
+            target_key = (
+                parsed.id_or_alias
+                or parsed.canonical_name
+                or parsed.query
+                or (parsed.aliases[0] if parsed.aliases else "")
+            ).strip()
+            if not target_key:
+                raise ValueError("Provide 'id_or_alias' (or 'canonical_name') to delete an app binding.")
+            removed = self.memory.delete_app_binding(target_key)
+            return {"deleted": removed, "target": target_key, "stats": self.memory.stats()}
+
+        if act == "search_installed":
+            q = (parsed.query or parsed.canonical_name or parsed.title_or_process or "").strip()
+            installed_hits = search_installed_apps(q, limit=10) if q else []
+            open_wins = self.controller.list_windows(ListWindowsArgs(filter_query=q or None, max_results=15))
+            existing_binding = self.memory.resolve_app_binding(q) if q else None
+            return {
+                "query": q,
+                "learned_binding": existing_binding.model_dump() if existing_binding else None,
+                "installed": [
+                    {
+                        "score": score,
+                        "display_name": app.display_name,
+                        "launch_kind": app.launch_kind,
+                        "launch_target": app.launch_target,
+                        "process_name": app.process_name,
+                        "resolved_exe_path": app.resolved_exe_path,
+                        "source": app.source,
+                    }
+                    for score, app in installed_hits
+                ],
+                "open_windows": [
+                    {
+                        "hwnd": w.hwnd,
+                        "title": w.title,
+                        "process_name": w.process_name,
+                        "executable_path": w.executable_path,
+                        "is_active": w.is_active,
+                    }
+                    for w in open_wins
+                ],
+                "count": len(installed_hits),
+            }
+
+        if act == "bind_window":
+            all_wins = self.controller.list_windows(ListWindowsArgs(max_results=50))
+            target_win = None
+            if parsed.hwnd is not None:
+                target_win = next((w for w in all_wins if w.hwnd == parsed.hwnd), None)
+                if target_win is None:
+                    raise ValueError(f"No visible window with hwnd={parsed.hwnd} found.")
+            elif parsed.from_cursor:
+                try:
+                    cur = self.controller.get_cursor_info()
+                    px, py = int(cur.get("pixel_x", 0)), int(cur.get("pixel_y", 0))
+                    for w in all_wins:
+                        if not w.is_minimized and w.left <= px < (w.left + w.width) and w.top <= py < (w.top + w.height):
+                            if "gemini live" not in w.title.lower():
+                                target_win = w
+                                break
+                except Exception:
+                    target_win = None
+            elif parsed.title_or_process and parsed.title_or_process.strip():
+                needle = parsed.title_or_process.strip().lower()
+                target_win = next(
+                    (
+                        w
+                        for w in all_wins
+                        if needle == w.title.lower() or needle == w.process_name.lower()
+                    ),
+                    None,
+                ) or next(
+                    (
+                        w
+                        for w in all_wins
+                        if needle in w.title.lower()
+                        or needle in w.process_name.lower()
+                        or needle in w.executable_path.lower()
+                    ),
+                    None,
+                )
+                if target_win is None:
+                    raise ValueError(f"No visible window matching '{parsed.title_or_process}' found to bind.")
+
+            if target_win is None:
+                active_hwnd = self.controller._get_active_hwnd()
+                target_win = next(
+                    (w for w in all_wins if w.hwnd == active_hwnd and "gemini live" not in w.title.lower()),
+                    None,
+                ) or next((w for w in all_wins if "gemini live" not in w.title.lower()), None)
+            if target_win is None:
+                raise ValueError("No open target window found on the desktop to bind.")
+
+            identity = introspect_window_identity(
+                target_win.hwnd,
+                pid=target_win.pid,
+                title=target_win.title,
+                process_name=target_win.process_name,
+            )
+            canonical_name = (
+                (parsed.canonical_name or "").strip()
+                or (parsed.aliases[0].strip() if parsed.aliases else "")
+                or identity.matched_shortcut_name
+                or identity.suggested_window_title_hint
+                or identity.process_name
+            )
+            aliases = [a.strip() for a in parsed.aliases if a and a.strip()] or [canonical_name]
+            launch_kind = parsed.launch_kind or identity.suggested_launch_kind
+            launch_target = (parsed.launch_target or "").strip() or identity.suggested_launch_target
+            title_hint = (
+                parsed.window_title_hint.strip()
+                if parsed.window_title_hint is not None
+                else identity.suggested_window_title_hint
+            )
+            binding_req = AppBindingUpsertRequest(
+                canonical_name=canonical_name[:120],
+                aliases=aliases[:12],
+                launch_kind=launch_kind,
+                launch_target=launch_target,
+                launch_args=identity.suggested_launch_args,
+                process_name=identity.process_name,
+                exe_path=identity.exe_path,
+                aumid=identity.aumid,
+                window_class=identity.window_class,
+                window_title_hint=title_hint[:160],
+                source="demonstration",
+                replace_aliases=parsed.replace_aliases,
+            )
+            saved, err = self.memory.upsert_app_binding(binding_req)
+            if err is not None or saved is None:
+                raise ValueError(err or "App binding rejected.")
+            return {
+                "saved": True,
+                "binding": saved.model_dump(),
+                "captured_window": identity.model_dump(),
+                "stats": self.memory.stats(),
+            }
+
+        # act == "bind_installed"
+        if parsed.launch_target and parsed.launch_target.strip():
+            raw_lt = parsed.launch_target.strip()
+            inferred_kind = parsed.launch_kind
+            if inferred_kind is None:
+                if raw_lt.lower().endswith(".lnk"):
+                    inferred_kind = "shortcut"
+                elif is_safe_app_uri(raw_lt):
+                    inferred_kind = "app_uri"
+                elif "!" in raw_lt and not Path(raw_lt).exists():
+                    inferred_kind = "aumid"
+                else:
+                    inferred_kind = "executable"
+
+            exe_path = ""
+            proc_name = ""
+            launch_args: list[str] = []
+            working_dir = ""
+            aumid = ""
+            final_target = raw_lt
+            if inferred_kind == "shortcut":
+                meta = resolve_lnk_metadata(raw_lt)
+                exe_path = meta.target_path if meta.target_path.lower().endswith(".exe") else ""
+                proc_name = Path(exe_path).name if exe_path else ""
+                launch_args = list(meta.arguments)
+                working_dir = meta.working_dir
+            elif inferred_kind == "aumid":
+                aumid = raw_lt
+            elif inferred_kind == "executable":
+                resolved_exe = resolve_app_executable(raw_lt)
+                final_target = resolved_exe or raw_lt
+                exe_path = final_target
+                proc_name = Path(final_target).name
+
+            canonical_name = (
+                (parsed.canonical_name or "").strip()
+                or (parsed.aliases[0].strip() if parsed.aliases else "")
+                or Path(final_target).stem
+            )
+            aliases = [a.strip() for a in parsed.aliases if a and a.strip()] or [canonical_name]
+            binding_req = AppBindingUpsertRequest(
+                canonical_name=canonical_name[:120],
+                aliases=aliases[:12],
+                launch_kind=inferred_kind,
+                launch_target=final_target,
+                launch_args=launch_args,
+                working_dir=working_dir,
+                process_name=proc_name,
+                exe_path=exe_path,
+                aumid=aumid,
+                window_title_hint=(parsed.window_title_hint or "").strip()[:160],
+                source="manual",
+                replace_aliases=parsed.replace_aliases,
+            )
+            saved, err = self.memory.upsert_app_binding(binding_req)
+            if err is not None or saved is None:
+                raise ValueError(err or "App binding rejected.")
+            return {"saved": True, "binding": saved.model_dump(), "stats": self.memory.stats()}
+
+        q = (parsed.query or parsed.canonical_name or (parsed.aliases[0] if parsed.aliases else "")).strip()
+        if not q:
+            raise ValueError("Provide 'query' or 'launch_target' for app_manage(action='bind_installed').")
+        hits = search_installed_apps(q, limit=6)
+        if not hits:
+            raise ValueError(
+                f"No installed app matching '{q}' was found. Ask the user to open it once and call app_manage(action='bind_window')."
+            )
+        if detect_ambiguous_candidates(hits):
+            return {
+                "saved": False,
+                "ambiguous": True,
+                "query": q,
+                "candidates": [
+                    {
+                        "score": score,
+                        "display_name": app.display_name,
+                        "launch_kind": app.launch_kind,
+                        "launch_target": app.launch_target,
+                        "process_name": app.process_name,
+                        "source": app.source,
+                    }
+                    for score, app in hits[:5]
+                ],
+                "hint": "Multiple installed apps match. Re-call app_manage(action='bind_installed') with an explicit launch_target, or use bind_window on the open app.",
+            }
+
+        best_app = hits[0][1]
+        canonical_name = (parsed.canonical_name or best_app.display_name).strip()
+        aliases = [a.strip() for a in parsed.aliases if a and a.strip()] or [canonical_name]
+        binding_req = AppBindingUpsertRequest(
+            canonical_name=canonical_name[:120],
+            aliases=aliases[:12],
+            launch_kind=best_app.launch_kind,
+            launch_target=best_app.launch_target,
+            launch_args=best_app.launch_args,
+            working_dir=best_app.working_dir,
+            process_name=best_app.process_name,
+            exe_path=best_app.resolved_exe_path,
+            aumid=best_app.aumid,
+            window_title_hint=(parsed.window_title_hint or best_app.display_name).strip()[:160],
+            source="discovered",
+            replace_aliases=parsed.replace_aliases,
+        )
+        saved, err = self.memory.upsert_app_binding(binding_req)
+        if err is not None or saved is None:
+            raise ValueError(err or "App binding rejected.")
+        return {"saved": True, "binding": saved.model_dump(), "stats": self.memory.stats()}
+
+    def _bring_extension_browser_to_front(
+        self,
+        preferred_browser: str | None = None,
+        *,
+        url_hint: str | None = None,
+    ) -> str | None:
+        """Un-minimize and foreground the browser window controlled by the MV3 extension via Win32.
+
+        Why
+        ---
+        On Windows 11, Chrome's MV3 `chrome.windows.update(..., { focused: true })` is
+        frequently blocked by Windows Foreground Lock when the browser is minimized,
+        leaving the requested tab open inside a still-minimized taskbar window.
+        Following up via `Win32Controller._focus_open_browser` restores and raises the
+        window directly at the OS level.
+
+        Parameters
+        ----------
+        preferred_browser:
+            Explicit browser name (e.g. ``chrome``, ``edge``, ``brave``) or ``default``.
+        url_hint:
+            Optional target URL used to rank matching browser windows.
+
+        Returns
+        -------
+        str | None
+            Focused window title if a browser window was brought to the foreground, else ``None``.
+        """
+        try:
+            ext_browser = str(self.browser_ext.status().get("browser") or "").strip().lower()
+            target_browser = (
+                preferred_browser
+                if preferred_browser and preferred_browser != "default"
+                else (ext_browser if ext_browser in ("chrome", "edge", "brave", "firefox") else "default")
+            )
+            win = self.controller._focus_open_browser(
+                target_browser,
+                url_hint=url_hint,
+                allow_any_fallback=True,
+            )
+            return win.title if win is not None else None
+        except Exception:
+            return None
 
     def _get_active_process_name(self) -> str:
         """Return the foreground process basename (e.g. `code.exe`) or empty string."""
@@ -854,6 +1213,7 @@ class BridgeRuntime:
                     app_process=active_proc,
                     resolution=f"Resolved via verified steps: {' -> '.join(steps_ok[:4])}"[:360],
                 )
+                self.memory.record_error_lesson_prevented(app_process=active_proc, tool_name="computer_use")
                 for sh in steer_hints[:2]:
                     self.memory.record_error_lesson(
                         ErrorLessonUpsertRequest(
@@ -863,9 +1223,10 @@ class BridgeRuntime:
                             error_pattern=f"User corrected approach for: {parsed.goal[:90]}",
                             avoid_rule=f"Follow user correction on similar tasks in {active_proc or 'active app'}.",
                             resolution=sh,
+                            source="user_correction",
                         )
                     )
-            elif cu_res.stopped_reason in ("stuck", "max_steps_reached") or cu_res.state in ("failed", "partial"):
+            elif cu_res.stopped_reason in ("stuck", "max_steps_reached", "goal_verification_failed") or cu_res.state in ("failed", "partial"):
                 if cu_res.stopped_reason == "stuck":
                     self.memory.record_failure_note(
                         goal=parsed.goal,
@@ -874,16 +1235,17 @@ class BridgeRuntime:
                         failed_action=cu_res.actions[-1].action if cu_res.actions else None,
                     )
                 err_code = cu_res.stopped_reason or cu_res.state
-                if err_code not in ("cancelled", "emergency_stopped", "rate_limited", "quota_exhausted", "timeout", "provider_5xx", "connection_error", "user_denied"):
-                    last_act = cu_res.actions[-1] if cu_res.actions else None
-                    self.memory.record_error_lesson(
-                        ErrorLessonUpsertRequest(
-                            app_process=active_proc,
-                            tool_name=last_act.action if last_act else "computer_use",
-                            error_pattern=f"{err_code}: {cu_res.summary[:200]}",
-                            avoid_rule=f"Avoid repeating stalled '{parsed.goal[:80]}' approach ({err_code}).",
-                        )
-                    )
+                reflected = distill_failure_reflection(
+                    goal=parsed.goal,
+                    stopped_reason=err_code,
+                    summary=cu_res.summary,
+                    app_process=active_proc,
+                    tool_name=cu_res.actions[-1].action if cu_res.actions else "computer_use",
+                    missing_steps=cu_res.missing_steps,
+                    verification_evidence=cu_res.verification_evidence or "",
+                )
+                if reflected is not None:
+                    self.memory.record_error_lesson(reflected)
 
             elapsed = round((time.perf_counter() - started) * 1000.0, 2)
             out_dict = cu_res.to_dict()
@@ -1182,9 +1544,20 @@ class BridgeRuntime:
             finally:
                 self.clear_direct_cancel_event(owner_id, req.request_id)
 
+        policy_args = raw_args
+        if name == "launch_app" and isinstance(raw_args.get("target"), str):
+            resolved_binding = self.memory.resolve_app_binding(raw_args["target"])
+            if resolved_binding is not None:
+                merged_args = [*resolved_binding.launch_args, *(raw_args.get("args") or [])]
+                policy_args = {
+                    **raw_args,
+                    "target": resolved_binding.launch_target,
+                    **({"args": merged_args} if merged_args else {}),
+                }
+
         decision = authorize_effect(
             tool_name=name,
-            args=raw_args,
+            args=policy_args,
             safety_mode=req.safety_mode,
             active_process=active_proc,
             on_confirm=_direct_on_confirm if websocket else None,
@@ -1464,12 +1837,14 @@ class BridgeRuntime:
                     if not parsed_rm.name or not parsed_rm.steps:
                         raise ValueError("Both 'name' and at least one step in 'steps' are required for routine_manage(action='save').")
                     validated_steps = [RoutineStep.model_validate(s) for s in parsed_rm.steps]
+                    validated_params = [RoutineParameter.model_validate(p) for p in parsed_rm.parameters]
                     saved_r, err_r = self.memory.upsert_routine(
                         RoutineUpsertRequest(
                             id=parsed_rm.id,
                             name=parsed_rm.name,
                             trigger_phrases=parsed_rm.trigger_phrases,
                             steps=validated_steps,
+                            parameters=validated_params,
                             icon=parsed_rm.icon,
                         )
                     )
@@ -1569,11 +1944,63 @@ class BridgeRuntime:
 
                     data = self.routine_runner.run(
                         found_r,
+                        params=parsed_rm.params or None,
                         api_key=rt_key,
                         safety_mode=req.safety_mode,
                         cancel_event=lease.cancel_event if lease else None,
                         on_confirm=_rt_on_confirm if websocket else None,
                     )
+                    if data.get("ok"):
+                        self.memory.record_error_lesson_prevented(tool_name="routine_manage")
+                    elif data.get("state") in ("partial", "failed"):
+                        ref = distill_failure_reflection(
+                            goal=found_r.name,
+                            stopped_reason=str(data.get("truth_gate", {}).get("stopped_reason") or data.get("state") or "routine_failed"),
+                            summary=str(data.get("summary") or ""),
+                            tool_name="routine_manage",
+                            missing_steps=list(data.get("missing_steps") or []),
+                            verification_evidence=str(data.get("verification_evidence") or ""),
+                        )
+                        if ref is not None:
+                            self.memory.record_error_lesson(ref)
+            elif name == "teach_task":
+                parsed_tt = TeachTaskArgs.model_validate(raw_args)
+                if parsed_tt.action == "start":
+                    data = self.demo_recorder.start(
+                        parsed_tt.task_name or "Taught Task",
+                        narration=parsed_tt.narration or "",
+                        trigger_phrases=parsed_tt.trigger_phrases,
+                    )
+                elif parsed_tt.action == "narrate":
+                    data = self.demo_recorder.add_narration(parsed_tt.narration or "")
+                elif parsed_tt.action == "status":
+                    data = {"ok": True, **self.demo_recorder.status()}
+                elif parsed_tt.action == "cancel":
+                    data = self.demo_recorder.cancel()
+                else:  # stop
+                    tt_key = self._resolve_api_key(req)
+                    data = self.demo_recorder.stop(
+                        api_key=tt_key,
+                        task_name=parsed_tt.task_name,
+                        narration=parsed_tt.narration or "",
+                        auto_parameterize=parsed_tt.auto_parameterize,
+                    )
+            elif name == "record_correction":
+                parsed_rc = RecordCorrectionArgs.model_validate(raw_args)
+                data = capture_user_correction(
+                    self.memory,
+                    mistake=parsed_rc.mistake,
+                    correct_behavior=parsed_rc.correct_behavior,
+                    app_process=parsed_rc.app_process or self._get_active_process_name(),
+                    domain=parsed_rc.domain or "",
+                    preferred_browser=parsed_rc.preferred_browser,
+                    save_as_preference=parsed_rc.save_as_preference,
+                )
+                if data.get("preferred_browser"):
+                    self.apply_preferences(self.memory.get_preferences())
+            elif name == "app_manage":
+                parsed_am = AppManageArgs.model_validate(raw_args)
+                data = self._execute_app_manage(parsed_am)
             elif name == "memory_manage":
                 parsed_mm = MemoryManageArgs.model_validate(raw_args)
                 if parsed_mm.action == "save":
@@ -1724,12 +2151,18 @@ class BridgeRuntime:
                     try:
                         ext_nav = self.browser_ext.navigate_tab_sync(parsed_url.url, same_tab=parsed_url.same_tab)
                         if ext_nav.get("ok"):
+                            focused_title = self._bring_extension_browser_to_front(
+                                parsed_url.browser, url_hint=parsed_url.url
+                            )
                             data = {
                                 "opened": True,
                                 "url": parsed_url.url,
                                 "same_tab": parsed_url.same_tab,
                                 "tab_id": ext_nav.get("tab_id"),
                                 "via": "extension",
+                                "window_ready": True,
+                                "focus_acquired": bool(focused_title),
+                                **({"focused_window": focused_title} if focused_title else {"focus_warning": "Opened tab in browser extension; Windows Foreground Lock kept the window behind."}),
                             }
                         else:
                             data = self.controller.open_url(parsed_url)
@@ -1741,28 +2174,37 @@ class BridgeRuntime:
                     data = self.controller.open_url(parsed_url)
             elif name == "web_search":
                 parsed_ws = WebSearchArgs.model_validate(raw_args)
-                if self.browser_ext.is_connected and parsed_ws.same_tab:
+                ext_browser = str(self.browser_ext.status().get("browser") or "").strip().lower()
+                if self.browser_ext.is_connected and parsed_ws.browser in ("default", ext_browser):
                     from urllib.parse import quote_plus
                     q_enc = quote_plus(parsed_ws.query)
                     search_urls = {
                         "google": f"https://www.google.com/search?q={q_enc}",
                         "youtube": f"https://www.youtube.com/results?search_query={q_enc}",
+                        "maps": f"https://www.google.com/maps/search/{q_enc}",
+                        "perplexity": f"https://www.perplexity.ai/search?q={q_enc}",
                         "bing": f"https://www.bing.com/search?q={q_enc}",
                         "duckduckgo": f"https://duckduckgo.com/?q={q_enc}",
                         "github": f"https://github.com/search?q={q_enc}",
                     }
                     target_url = search_urls.get(parsed_ws.engine, search_urls["google"])
                     try:
-                        ext_nav = self.browser_ext.navigate_tab_sync(target_url, same_tab=True)
+                        ext_nav = self.browser_ext.navigate_tab_sync(target_url, same_tab=parsed_ws.same_tab)
                         if ext_nav.get("ok"):
+                            focused_title = self._bring_extension_browser_to_front(
+                                parsed_ws.browser, url_hint=target_url
+                            )
                             data = {
                                 "opened": True,
                                 "engine": parsed_ws.engine,
                                 "query": parsed_ws.query,
                                 "url": target_url,
-                                "same_tab": True,
+                                "same_tab": parsed_ws.same_tab,
                                 "tab_id": ext_nav.get("tab_id"),
                                 "via": "extension",
+                                "window_ready": True,
+                                "focus_acquired": bool(focused_title),
+                                **({"focused_window": focused_title} if focused_title else {"focus_warning": "Opened search tab in browser extension; Windows Foreground Lock kept the window behind."}),
                             }
                         else:
                             data = self.controller.web_search(parsed_ws)
@@ -1778,6 +2220,12 @@ class BridgeRuntime:
                     data = self.browser_ext.list_tabs_sync()
                 elif parsed_btabs.action == "switch":
                     data = self.browser_ext.switch_tab_sync(tab_id=parsed_btabs.tab_id, query=parsed_btabs.query)
+                    if data.get("ok"):
+                        focused_title = self._bring_extension_browser_to_front(
+                            url_hint=str(data.get("url") or parsed_btabs.query or "")
+                        )
+                        if focused_title:
+                            data = {**data, "focused_window": focused_title}
                 else:
                     data = self.browser_ext.close_tab_sync(tab_id=parsed_btabs.tab_id, query=parsed_btabs.query)
             elif name == "browser_read_page":
@@ -1785,6 +2233,10 @@ class BridgeRuntime:
                 data = self.browser_ext.read_dom_sync(
                     tab_id=parsed_brp.tab_id, max_elements=parsed_brp.max_elements
                 )
+                if data.get("ok"):
+                    focused_title = self._bring_extension_browser_to_front(url_hint=str(data.get("url") or ""))
+                    if focused_title:
+                        data = {**data, "focused_window": focused_title}
             elif name == "browser_act":
                 parsed_ba = BrowserActArgs.model_validate(raw_args)
                 if parsed_ba.action == "click":
@@ -1817,6 +2269,10 @@ class BridgeRuntime:
                         press_enter=parsed_ba.press_enter,
                         clear_first=parsed_ba.clear_first,
                     )
+                if data.get("ok"):
+                    focused_title = self._bring_extension_browser_to_front(url_hint=str(data.get("url") or ""))
+                    if focused_title:
+                        data = {**data, "focused_window": focused_title}
             elif name == "launch_app":
                 data = self.controller.launch_app(LaunchAppArgs.model_validate(raw_args))
             elif name == "inspect_ui":
@@ -1895,6 +2351,19 @@ class BridgeRuntime:
                     saved_les, _ = self.memory.record_error_lesson(les_req)
                     if saved_les is not None and saved_les.resolution and isinstance(data, dict):
                         data["learned_hint"] = saved_les.resolution
+            if isinstance(data, dict) and "truth_gate" not in data:
+                data["truth_gate"] = build_truth_gate(
+                    verified=ok_tool,
+                    state="succeeded" if ok_tool else str(data.get("state") or "failed"),
+                    observed_evidence=str(data.get("summary") or data.get("hint") or err_tool or f"{name} completed."),
+                    missing_steps=list(data.get("missing_steps") or []),
+                    stopped_reason=None if ok_tool else str(data.get("status") or "tool_failed"),
+                )
+            if ok_tool:
+                self.memory.record_error_lesson_prevented(
+                    app_process=active_proc or self._get_active_process_name(),
+                    tool_name=name,
+                )
             res = ToolExecutionResult(
                 request_id=req.request_id,
                 tool_name=name,
@@ -1943,9 +2412,23 @@ async def lifespan(_app: FastAPI):
     runtime.loop = asyncio.get_running_loop()
     runtime.hotkeys.start()
     runtime.arbiter.start()
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        def _startup_brain_sync() -> None:
+            try:
+                runtime.rescan_installed_apps(force_refresh=False)
+            except Exception:
+                pass
+            try:
+                runtime.analyze_error_logs()
+            except Exception:
+                pass
+
+        threading.Thread(target=_startup_brain_sync, name="brain-startup-sync", daemon=True).start()
     try:
         yield
     finally:
+        if runtime.demo_recorder.is_recording:
+            runtime.demo_recorder.cancel()
         runtime.run_manager.emergency_stop_global()
         runtime.arbiter.stop()
         runtime.browser_agent.close()
@@ -1959,7 +2442,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^http://(127\.0\.0\.1|localhost)(:\d+)?$",
     allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-Gemini-Api-Key", "X-Credential-Id", "X-Pill-Capability"],
 )
 
@@ -2111,17 +2594,184 @@ async def get_memory_brief_api(
     q: str = "",
     app_process: str | None = None,
     domain: str | None = None,
-    max_chars: int = 1400,
+    max_chars: int = 1600,
 ) -> dict[str, Any]:
-    """Return a bounded, prioritized brief of Error Lessons, Playbooks, and App Cards."""
+    """Return a bounded, prioritized brief of Learned App Aliases, Error Lessons, Playbooks, and App Cards."""
     _require_http_auth(request)
     brief = runtime.memory.build_execution_brief(
         q,
         app_process=app_process,
         domain=domain,
-        max_chars=max(200, min(2000, int(max_chars))),
+        max_chars=max(200, min(2200, int(max_chars))),
     )
     return {"brief": brief, "stats": runtime.memory.stats()}
+
+
+@app.get("/api/app-bindings")
+async def list_app_bindings_api(request: Request, limit: int = 50) -> dict[str, Any]:
+    """List all persisted user-learned App Bindings."""
+    _require_http_auth(request)
+    items = runtime.memory.list_app_bindings(limit=limit)
+    return {"bindings": [b.model_dump() for b in items], "count": len(items), "stats": runtime.memory.stats()}
+
+
+@app.post("/api/app-bindings")
+async def create_app_binding_api(payload: AppManageArgs, request: Request) -> dict[str, Any]:
+    """Bind an active/named window or installed app to spoken aliases."""
+    _require_http_auth(request)
+    try:
+        return await asyncio.to_thread(runtime._execute_app_manage, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=scrub_sensitive_text(str(exc), max_len=240)) from exc
+
+
+@app.delete("/api/app-bindings/{binding_id}")
+async def delete_app_binding_api(binding_id: str, request: Request) -> dict[str, Any]:
+    """Delete a persisted App Binding by ID, canonical name, or alias."""
+    _require_http_auth(request)
+    deleted = runtime.memory.delete_app_binding(binding_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="App binding not found.")
+    return {"deleted": True, "id": binding_id, "stats": runtime.memory.stats()}
+
+
+@app.get("/api/apps/search")
+async def search_apps_api(request: Request, q: str = "") -> dict[str, Any]:
+    """Search installed Windows apps, open windows, and learned bindings."""
+    _require_http_auth(request)
+    return await asyncio.to_thread(runtime._execute_app_manage, AppManageArgs(action="search_installed", query=q))
+
+
+@app.get("/api/apps/catalog")
+async def list_installed_apps_catalog_api(request: Request, q: str = "", limit: int = 200) -> dict[str, Any]:
+    """List or search the persisted SQLite Installed Apps Map."""
+    _require_http_auth(request)
+    items = runtime.memory.list_installed_apps(query=q, limit=limit)
+    return {"apps": [a.model_dump() for a in items], "count": len(items), "stats": runtime.memory.stats()}
+
+
+@app.post("/api/apps/rescan")
+async def rescan_installed_apps_api(request: Request) -> dict[str, Any]:
+    """Force-rescan Windows Start Menu, Taskbar, Desktop, AppsFolder, and Registry into SQLite."""
+    _require_http_auth(request)
+    return await asyncio.to_thread(runtime.rescan_installed_apps, force_refresh=True)
+
+
+@app.post("/api/apps/catalog/{app_id}/pin")
+async def pin_installed_app_api(app_id: str, request: Request) -> dict[str, Any]:
+    """Toggle pinned priority for an entry in the Installed Apps Map."""
+    _require_http_auth(request)
+    body: dict[str, Any] = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    pinned = bool(body.get("pinned", True))
+    updated = runtime.memory.set_installed_app_pinned(app_id, pinned)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Installed app entry not found.")
+    return {"app": updated.model_dump()}
+
+
+@app.get("/api/teach/status")
+async def teach_status_api(request: Request) -> dict[str, Any]:
+    """Return current Teach-by-Demonstration recording status and captured step count."""
+    _require_http_auth(request)
+    return {"ok": True, **runtime.demo_recorder.status()}
+
+
+@app.post("/api/teach/start")
+async def teach_start_api(request: Request) -> dict[str, Any]:
+    """Start Teach Mode recording to learn a task from a single user demonstration."""
+    _require_http_auth(request)
+    body: dict[str, Any] = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    parsed = TeachTaskArgs.model_validate({"action": "start", **body})
+    return runtime.demo_recorder.start(
+        parsed.task_name or "Taught Task",
+        narration=parsed.narration or "",
+        trigger_phrases=parsed.trigger_phrases,
+    )
+
+
+@app.post("/api/teach/stop")
+async def teach_stop_api(request: Request) -> dict[str, Any]:
+    """Stop Teach Mode recording, compile into a parameterized Routine, and persist it."""
+    _require_http_auth(request)
+    body: dict[str, Any] = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    parsed = TeachTaskArgs.model_validate({"action": "stop", **body})
+    api_key = request.headers.get("x-gemini-api-key")
+    cred_id = request.headers.get("x-credential-id")
+    resolved_key = runtime.vault.resolve(cred_id) if cred_id else (api_key or (runtime.vault.resolve(runtime.vault._default_id) if runtime.vault._default_id else None))
+    return await asyncio.to_thread(
+        runtime.demo_recorder.stop,
+        api_key=resolved_key,
+        task_name=parsed.task_name,
+        narration=parsed.narration or "",
+        auto_parameterize=parsed.auto_parameterize,
+    )
+
+
+@app.post("/api/teach/cancel")
+async def teach_cancel_api(request: Request) -> dict[str, Any]:
+    """Cancel an active Teach Mode recording without saving."""
+    _require_http_auth(request)
+    return runtime.demo_recorder.cancel()
+
+
+@app.post("/api/lessons/analyze")
+async def analyze_lessons_api(request: Request) -> dict[str, Any]:
+    """Mine recent RunTrace JSONL logs into reliability stats and recurring error lessons."""
+    _require_http_auth(request)
+    report = await asyncio.to_thread(runtime.analyze_error_logs)
+    items = runtime.memory.list_error_lessons(limit=50)
+    return {"analysis": report, "lessons": [l.model_dump() for l in items], "count": len(items)}
+
+
+@app.patch("/api/lessons/{lesson_id}")
+async def update_lesson_api(lesson_id: str, request: Request) -> dict[str, Any]:
+    """Pin, resolve/reactivate, or edit an existing Error Lesson from the Dashboard."""
+    _require_http_auth(request)
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON object body.")
+    updated = runtime.memory.update_error_lesson(
+        lesson_id,
+        pinned=body.get("pinned") if "pinned" in body else None,
+        status=body.get("status") if body.get("status") in ("active", "resolved") else None,
+        avoid_rule=str(body["avoid_rule"]) if "avoid_rule" in body and body["avoid_rule"] is not None else None,
+        resolution=str(body["resolution"]) if "resolution" in body and body["resolution"] is not None else None,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Error lesson not found.")
+    return {"lesson": updated.model_dump()}
+
+
+@app.post("/api/corrections")
+async def record_correction_api(payload: RecordCorrectionArgs, request: Request) -> dict[str, Any]:
+    """Record an explicit user correction as a pinned Error Lesson + standing preference."""
+    _require_http_auth(request)
+    res = capture_user_correction(
+        runtime.memory,
+        mistake=payload.mistake,
+        correct_behavior=payload.correct_behavior,
+        app_process=payload.app_process or "",
+        domain=payload.domain or "",
+        preferred_browser=payload.preferred_browser,
+        save_as_preference=payload.save_as_preference,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("error") or "Correction rejected."))
+    if res.get("preferred_browser"):
+        runtime.apply_preferences(runtime.memory.get_preferences())
+    return res
 
 
 @app.get("/api/lessons")
@@ -2133,7 +2783,11 @@ async def list_lessons_api(
 ) -> dict[str, Any]:
     _require_http_auth(request)
     items = runtime.memory.list_error_lessons(app_process=app_process, domain=domain, limit=limit)
-    return {"lessons": [l.model_dump() for l in items], "count": len(items)}
+    return {
+        "lessons": [l.model_dump() for l in items],
+        "count": len(items),
+        "analysis": runtime._last_log_analysis,
+    }
 
 
 @app.delete("/api/lessons/{lesson_id}")
@@ -2249,6 +2903,13 @@ async def run_routine_api(routine_id: str, request: Request) -> dict[str, Any]:
     found = runtime.memory.find_routine_by_trigger(routine_id)
     if found is None:
         raise HTTPException(status_code=404, detail="Routine not found.")
+    run_params: dict[str, str] | None = None
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and isinstance(body.get("params"), dict):
+            run_params = {str(k): str(v) for k, v in body["params"].items()}
+    except Exception:
+        run_params = None
     api_key = request.headers.get("x-gemini-api-key")
     cred_id = request.headers.get("x-credential-id")
     resolved_key = runtime.vault.resolve(cred_id) if cred_id else (api_key or (runtime.vault.resolve(runtime.vault._default_id) if runtime.vault._default_id else None))
@@ -2258,6 +2919,7 @@ async def run_routine_api(routine_id: str, request: Request) -> dict[str, Any]:
     result = await asyncio.to_thread(
         runtime.routine_runner.run,
         found,
+        params=run_params,
         api_key=resolved_key,
         safety_mode=rt_safety_mode,
         on_confirm=rt_confirm,

@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import io
+import os
 import re
 import threading
 import time
@@ -29,7 +30,13 @@ from PIL import Image, ImageChops, ImageStat
 
 from .actions import KEY_ALIASES, validate_desktop_action
 from .geometry import RectPx
-from .goal_verifier import GoalSpec, infer_goal_spec
+from .goal_verifier import (
+    GoalSpec,
+    VisualGoalJudgment,
+    infer_goal_spec,
+    is_destructive_or_submit_goal,
+    verify_goal_with_visual_judge,
+)
 from .input_arbiter import InputArbiter
 from .input_guard import ElevatedWindowBlockedError
 from .screen_capture import CaptureFenceError
@@ -59,17 +66,19 @@ from .schemas import (
     InspectUiArgs,
     KeyboardHotkeyArgs,
     KeyboardTypeArgs,
+    ListWindowsArgs,
     MonitorInfo,
     MouseClickArgs,
     MouseMoveDragArgs,
     MouseScrollArgs,
     OpenUrlArgs,
     WebSearchArgs,
+    WindowInfo,
 )
 from .task_store import TaskCheckpoint
 from .trace import RunTrace
 from .verify import StuckLoopDetector, compute_roi_fingerprint, verify_roi_change
-from .win32_controller import VK_MAP, Win32Controller
+from .win32_controller import APP_ALIASES, BROWSER_SPECS, VK_MAP, Win32Controller
 
 DEFAULT_COMPUTER_USE_MODEL = "gemini-3.5-flash-lite"
 # Strictly pinned to gemini-3.5-flash-lite per user requirement (never switch to other models).
@@ -759,6 +768,8 @@ class ComputerUseAgent:
         memory_context: str = "",
         arbiter: InputArbiter | None = None,
         goal_oracle: Callable[[], bool] | None = None,
+        visual_judge_fn: Callable[..., VisualGoalJudgment] | None = None,
+        enable_visual_judge: bool = True,
         trace: RunTrace,
         owner_id: str,
         request_id: str,
@@ -892,6 +903,9 @@ class ComputerUseAgent:
         last_verified: str | None = None
         last_effect: EffectStatus = "none"
         pending_action: str | None = None
+        verification_evidence: str | None = None
+        missing_steps_out: list[str] = []
+        recovery_attempts = 0
         max_turns = min(30, max_steps + 5)
 
         def _finish(state, summary: str, stopped_reason: str | None = None, diagnostic=None, pending: str | None = None) -> ComputerUseOutcome:
@@ -929,6 +943,9 @@ class ComputerUseAgent:
                 actions=actions_log,
                 phase_timings_ms=dict(trace.phase_totals_ms),
                 logging_healthy=trace.logging_healthy,
+                verification_evidence=verification_evidence,
+                missing_steps=list(missing_steps_out),
+                recovery_attempts=recovery_attempts,
             )
 
         def _call_interruptible(fn: Callable[[], Any]) -> Any:
@@ -1168,6 +1185,110 @@ class ComputerUseAgent:
                         finish_reason=current_turn.finish_reason,
                         has_independent_evidence=has_indep,
                     )
+                    should_run_visual_judge = (
+                        (
+                            visual_judge_fn is not None
+                            or (
+                                enable_visual_judge
+                                and isinstance(self.controller, Win32Controller)
+                                and not os.environ.get("PYTEST_CURRENT_TEST")
+                            )
+                        )
+                        and goal_oracle is None
+                        and not goal_spec.read_only
+                        and not goal_spec.required_predicates
+                        and state not in ("needs_user", "blocked", "cancelled")
+                        and issued_mutations > 0
+                    )
+                    if should_run_visual_judge:
+                        if on_step:
+                            on_step(
+                                {
+                                    "run_id": trace.run_id,
+                                    "step": issued_mutations,
+                                    "turn": turn_num,
+                                    "max_steps": max_steps,
+                                    "phase": "verifying",
+                                    "model": model,
+                                    "mode": provider.route_name,
+                                    "intent": "Verifying final screen against goal…",
+                                }
+                            )
+                        try:
+                            v_img, _v_rgb, _vw, _vh, _vms = self._capture_frame(
+                                monitor.index,
+                                crop_rect=full_monitor_rect,
+                                monitor=monitor,
+                            )
+                        except Exception:
+                            v_img = raw_img
+                        v_hwnd = int(self.controller._get_active_hwnd() or 0)
+                        v_title = (self.controller._get_window_title(v_hwnd) or "") if v_hwnd else ""
+                        v_proc = self._get_process_name_for_hwnd(v_hwnd) if hasattr(self, "_get_process_name_for_hwnd") else ""
+                        act_brief = "; ".join(f"{a.action}({a.status})" for a in actions_log[-6:])
+                        judge_callable = visual_judge_fn or verify_goal_with_visual_judge
+                        judgment = judge_callable(
+                            goal=goal,
+                            api_key=api_key,
+                            screenshot_png=v_img,
+                            active_window_title=v_title,
+                            active_process=v_proc,
+                            actions_summary=act_brief,
+                            ui_context=ui_hint[:600],
+                            extra_secrets=extra_secrets,
+                        )
+                        verification_evidence = judgment.observed_evidence or summary
+                        missing_steps_out = list(judgment.missing_steps)
+                        if judgment.satisfied and judgment.confidence >= 0.72 and not judgment.contradictions:
+                            state = "succeeded"
+                            reason = None
+                            summary = judgment.observed_evidence or summary
+                            return _finish(state, summary, stopped_reason=reason)
+                        # Not satisfied: attempt at most 1 safe recovery retry for non-destructive goals
+                        can_retry_safely = (
+                            recovery_attempts < 1
+                            and not is_destructive_or_submit_goal(goal, act_brief)
+                            and issued_mutations < max_steps
+                            and turn_num < max_turns
+                            and time.monotonic() < deadline_monotonic - 5.0
+                        )
+                        if can_retry_safely:
+                            recovery_attempts += 1
+                            if on_step:
+                                on_step(
+                                    {
+                                        "run_id": trace.run_id,
+                                        "step": issued_mutations + 1,
+                                        "turn": turn_num,
+                                        "max_steps": max_steps,
+                                        "phase": "recovering",
+                                        "model": model,
+                                        "mode": provider.route_name,
+                                        "intent": "Verification found missing steps — attempting 1 safe recovery…",
+                                    }
+                                )
+                            miss_txt = "; ".join(judgment.missing_steps) or "Finish the remaining steps visible on screen."
+                            initial_prompt = (
+                                f"Goal: {goal}{memory_block}\n"
+                                f"RECOVERY ATTEMPT 1/1: An independent verifier inspected the screen and confirmed the goal is NOT finished yet.\n"
+                                f"Observed on screen: {judgment.observed_evidence}\n"
+                                f"Missing steps to complete now: {miss_txt}\n"
+                                f"Screen: monitor {monitor.index} ({monitor.width}x{monitor.height}).\n"
+                                "Complete ONLY the missing steps and stop once visibly confirmed."
+                            )
+                            raw_img = v_img
+                            active_source_rect = full_monitor_rect
+                            current_turn = None
+                            pending_results = []
+                            continue
+                        fail_state = "partial" if issued_mutations > 0 else "failed"
+                        miss_note = f" Missing: {'; '.join(judgment.missing_steps)}." if judgment.missing_steps else ""
+                        contra_note = f" Contradiction: {'; '.join(judgment.contradictions)}." if judgment.contradictions else ""
+                        honest_summary = (
+                            f"Goal not verified complete. Observed: {judgment.observed_evidence or 'no confirmation visible'}."
+                            f"{miss_note}{contra_note}"
+                        )
+                        return _finish(fail_state, honest_summary, stopped_reason="goal_verification_failed")
                     return _finish(state, summary, stopped_reason=reason)
 
                 if issued_mutations >= max_steps:
@@ -1792,6 +1913,123 @@ class ComputerUseAgent:
             # must already be released when the task stops.
             provider.close()
 
+    def _ensure_goal_target_window_visible(
+        self,
+        goal: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> WindowInfo | None:
+        """Restore and bring a minimized or explicitly named target window to front before step 1.
+
+        Strategy
+        --------
+        - Prevents Computer Use from capturing an obscured desktop or unrelated app when
+          the user asks to act on an app/browser that is currently minimized.
+        - Matches open windows (skipping the Gemini Live pill itself) when `goal` names an
+          installed app alias, an open window's process stem, or a web/site target while a
+          browser window is minimized.
+        - Uses `_present_browser_window` for browser processes and `_force_foreground` for
+          native desktop apps, then settles briefly so frame 1 captures the restored UI.
+
+        Parameters
+        ----------
+        goal:
+            Natural-language Computer Use task description.
+        cancel_event:
+            Optional cooperative cancellation event.
+
+        Returns
+        -------
+        WindowInfo | None
+            The restored/focused target window if one was brought forward, else ``None``.
+        """
+        low_goal = (goal or "").strip().lower()
+        if not low_goal or self.controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()):
+            return None
+        try:
+            wins = self.controller.list_windows(ListWindowsArgs(max_results=50))
+            if not isinstance(wins, list) or not wins:
+                return None
+            valid_wins = [
+                w for w in wins
+                if isinstance(w, WindowInfo) and "gemini live" not in w.title.lower()
+            ]
+            if not valid_wins:
+                return None
+
+            browser_procs = {spec["proc"].lower() for spec in BROWSER_SPECS.values()}
+
+            def _present(win: WindowInfo) -> WindowInfo | None:
+                is_browser = win.process_name.lower() in browser_procs
+                ok = (
+                    self.controller._present_browser_window(win.hwnd)
+                    if is_browser
+                    else self.controller._force_foreground(win.hwnd)
+                )
+                if ok:
+                    self._interruptible_sleep(0.12, cancel_event)
+                    return win
+                return None
+
+            # 1. Explicit app alias match in goal (e.g. "in chrome", "open notepad", "spotify")
+            alias_matches: list[WindowInfo] = []
+            for alias_key in sorted(APP_ALIASES.keys(), key=len, reverse=True):
+                if len(alias_key) < 3:
+                    continue
+                if re.search(rf"\b{re.escape(alias_key)}\b", low_goal):
+                    for w in valid_wins:
+                        if self.controller._launch_window_matches(w, alias_key, APP_ALIASES[alias_key]):
+                            if w not in alias_matches:
+                                alias_matches.append(w)
+                    if alias_matches:
+                        break
+
+            # 2. Direct open-window process stem or title segment match for minimized windows
+            if not alias_matches:
+                goal_tokens = {
+                    t for t in re.findall(r"[a-z0-9]{3,}", low_goal)
+                    if t not in _GOAL_STOPWORDS
+                }
+                for w in valid_wins:
+                    proc_stem = w.process_name.lower().removesuffix(".exe")
+                    title_low = w.title.lower()
+                    title_segs = [s.strip() for s in re.split(r"\s+[-–—|]\s+", title_low) if len(s.strip()) >= 3]
+                    if (len(proc_stem) >= 4 and re.search(rf"\b{re.escape(proc_stem)}\b", low_goal)) or any(
+                        seg in low_goal for seg in title_segs
+                    ) or (w.is_minimized and goal_tokens and any(tok in title_low for tok in goal_tokens)):
+                        alias_matches.append(w)
+
+            if alias_matches:
+                # Prefer already-active non-minimized window (no-op) before restoring a minimized one
+                for w in alias_matches:
+                    if w.is_active and not w.is_minimized:
+                        return None
+                alias_matches.sort(key=lambda w: (not w.is_minimized, not w.is_active))
+                for w in alias_matches:
+                    restored = _present(w)
+                    if restored is not None:
+                        return restored
+
+            # 3. Web/site goal while a browser window is minimized and no browser is active
+            web_signals = (
+                "http://", "https://", ".com", ".org", ".io", ".net",
+                "instagram", "youtube", "gmail", "github", "twitter", "reddit",
+                "linkedin", "facebook", "amazon", "netflix", "whatsapp",
+                "website", "webpage", "browser", "tab",
+            )
+            if any(sig in low_goal for sig in web_signals):
+                browser_wins = [w for w in valid_wins if w.process_name.lower() in browser_procs]
+                if browser_wins and not any(w.is_active and not w.is_minimized for w in browser_wins):
+                    minimized_browsers = [w for w in browser_wins if w.is_minimized]
+                    targets = minimized_browsers or browser_wins
+                    for w in targets:
+                        restored = _present(w)
+                        if restored is not None:
+                            return restored
+            return None
+        except Exception:
+            return None
+
     def run(
         self,
         *,
@@ -1807,6 +2045,8 @@ class ComputerUseAgent:
         memory_context: str = "",
         arbiter: InputArbiter | None = None,
         goal_oracle: Callable[[], bool] | None = None,
+        visual_judge_fn: Callable[..., VisualGoalJudgment] | None = None,
+        enable_visual_judge: bool = True,
         monitor_index: int = 1,
         max_steps: int = 14,
         run_id: str | None = None,
@@ -1854,6 +2094,9 @@ class ComputerUseAgent:
         cooled = [c for c in raw_candidates if _is_route_cooled_down(c[0], c[1])]
         candidates = healthy + cooled if healthy else raw_candidates
 
+        # Un-minimize and raise any explicitly targeted or minimized browser/app window before frame 1
+        self._ensure_goal_target_window_visible(goal, cancel_event=cancel_event)
+
         errors: list[str] = []
         last_diag: ProviderDiagnostic | None = None
         for idx, (cand_route, cand_model) in enumerate(candidates):
@@ -1889,6 +2132,8 @@ class ComputerUseAgent:
                     memory_context=memory_context,
                     arbiter=arbiter,
                     goal_oracle=goal_oracle,
+                    visual_judge_fn=visual_judge_fn,
+                    enable_visual_judge=enable_visual_judge,
                     trace=trace,
                     owner_id=owner_id,
                     request_id=request_id,

@@ -68,6 +68,8 @@ class WindowInfo(BaseModel):
     top: int
     width: int
     height: int
+    executable_path: str = ""
+    window_class: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -753,7 +755,7 @@ class BrowserActArgs(BaseModel):
 
 
 class RoutineManageArgs(BaseModel):
-    """Arguments for managing or executing Deterministic One-Voice Routines (v1.3.0)."""
+    """Arguments for managing or executing Deterministic & Parameterized One-Voice Routines."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -762,7 +764,53 @@ class RoutineManageArgs(BaseModel):
     id: str | None = Field(default=None, max_length=64)
     trigger_phrases: list[str] = Field(default_factory=list, max_length=12)
     steps: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    parameters: list[dict[str, Any]] = Field(default_factory=list, max_length=12)
+    params: dict[str, str] = Field(default_factory=dict)
     icon: Literal["paint", "browser", "scan", "layout", "settings", "zap"] = "zap"
+
+
+class TeachTaskArgs(BaseModel):
+    """Zero-trust arguments for Teach-by-Demonstration task recording (v1.10.0)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["start", "stop", "status", "cancel", "narrate"]
+    task_name: str | None = Field(default=None, max_length=80)
+    narration: str | None = Field(default=None, max_length=320)
+    trigger_phrases: list[str] = Field(default_factory=list, max_length=10)
+    auto_parameterize: bool = True
+
+
+class RecordCorrectionArgs(BaseModel):
+    """Zero-trust arguments for capturing a user's verbal correction into pinned rules & preferences."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mistake: str = Field(min_length=2, max_length=240)
+    correct_behavior: str = Field(min_length=2, max_length=320)
+    app_process: str | None = Field(default=None, max_length=96)
+    domain: str | None = Field(default=None, max_length=120)
+    preferred_browser: Literal["default", "edge", "chrome", "brave", "firefox"] | None = None
+    save_as_preference: bool = True
+
+
+class AppManageArgs(BaseModel):
+    """Zero-trust arguments for Teach-by-Demonstration app binding and installed-app search (v1.10.0)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["bind_window", "bind_installed", "search_installed", "rescan_installed", "list", "delete"]
+    canonical_name: str | None = Field(default=None, max_length=120)
+    aliases: list[str] = Field(default_factory=list, max_length=12)
+    hwnd: int | None = None
+    title_or_process: str | None = Field(default=None, max_length=200)
+    query: str | None = Field(default=None, max_length=200)
+    launch_target: str | None = Field(default=None, max_length=1024)
+    launch_kind: Literal["executable", "shortcut", "aumid", "app_uri"] | None = None
+    window_title_hint: str | None = Field(default=None, max_length=160)
+    id_or_alias: str | None = Field(default=None, max_length=120)
+    from_cursor: bool = False
+    replace_aliases: bool = False
 
 
 # ---------------------------------------------------------------------------
