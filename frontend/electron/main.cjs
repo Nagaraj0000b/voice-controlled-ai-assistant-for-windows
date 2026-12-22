@@ -74,16 +74,16 @@ const DASHBOARD_SIZE = { width: 460, height: 620 };
 const DASHBOARD_MARGIN = 8;
 
 const PILL_GLASS_PARAMS = {
-  blurSigma: 4.5,
-  displacementScale: 48,
-  aberrationIntensity: 1.5,
-  saturation: 1.5,
+  blurSigma: 2.0,
+  displacementScale: 62,
+  aberrationIntensity: 2.0,
+  saturation: 1.65,
 };
 const APPROVAL_GLASS_PARAMS = {
-  blurSigma: 6,
-  displacementScale: 38,
-  aberrationIntensity: 1.0,
-  saturation: 1.35,
+  blurSigma: 3.5,
+  displacementScale: 46,
+  aberrationIntensity: 1.2,
+  saturation: 1.45,
 };
 const APPROVAL_CORNER_RADIUS_DIP = 12;
 const GLASS_LIGHT_ENTER_LUMA = 162;

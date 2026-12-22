@@ -62,41 +62,38 @@
   --pill-fg: #f8fafc;
   --pill-fg-muted: rgba(241, 245, 249, 0.78);
   --pill-fg-subtle: rgba(241, 245, 249, 0.56);
-  --pill-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.36);
+  --pill-text-shadow: 0 1px 3px rgba(0, 0, 0, 0.58), 0 0 8px rgba(0, 0, 0, 0.24);
   --pill-hover-bg: rgba(255, 255, 255, 0.16);
-  --pill-muted-chip-bg: rgba(255, 255, 255, 0.12);
-  --pill-muted-chip-hover: rgba(255, 255, 255, 0.2);
-  --pill-primary-bg: rgba(255, 255, 255, 0.94);
+  --pill-muted-chip-bg: rgba(255, 255, 255, 0.1);
+  --pill-muted-chip-hover: rgba(255, 255, 255, 0.18);
+  --pill-primary-bg: rgba(255, 255, 255, 0.9);
   --pill-primary-fg: #09090b;
   --pill-primary-hover: #ffffff;
-  --pill-live-end-bg: rgba(24, 24, 27, 0.62);
+  --pill-live-end-bg: rgba(24, 24, 27, 0.36);
   --pill-live-end-fg: #fca5a5;
   --pill-live-end-hover: rgba(239, 68, 68, 0.28);
-  --pill-ptt-idle-bg: rgba(255, 255, 255, 0.1);
+  --pill-ptt-idle-bg: rgba(255, 255, 255, 0.08);
   --pill-ptt-idle-fg: #6ee7b7;
   --pill-ptt-idle-hover: rgba(16, 185, 129, 0.24);
-  --pill-rim-top: rgba(255, 255, 255, 0.62);
+  --pill-rim-top: rgba(255, 255, 255, 0.68);
   --pill-rim-mid: rgba(255, 255, 255, 0.14);
-  --pill-rim-bottom: rgba(255, 255, 255, 0.32);
+  --pill-rim-bottom: rgba(255, 255, 255, 0.34);
 
   position: relative;
-  background:
-    linear-gradient(
-      180deg,
-      rgba(255, 255, 255, 0.13) 0%,
-      rgba(255, 255, 255, 0.03) 38%,
-      rgba(16, 18, 24, 0.42) 100%
-    ),
-    rgba(16, 18, 24, 0.66);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.09) 0%,
+    rgba(255, 255, 255, 0.01) 38%,
+    rgba(12, 14, 20, 0.26) 100%
+  );
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
   box-shadow:
-    0 10px 26px rgba(0, 0, 0, 0.38),
-    0 2px 6px rgba(0, 0, 0, 0.24),
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.42),
-    inset 0 -1px 0.5px rgba(255, 255, 255, 0.12),
-    inset 0 0 14px rgba(255, 255, 255, 0.04);
+    0 10px 26px rgba(0, 0, 0, 0.3),
+    0 2px 6px rgba(0, 0, 0, 0.2),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.48),
+    inset 0 -1px 0.5px rgba(255, 255, 255, 0.14);
 }
 
 .pill-surface::before {
@@ -126,66 +123,64 @@
 .pill-surface[data-glass-mode='native'] {
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.16) 0%,
-    rgba(255, 255, 255, 0.02) 34%,
-    rgba(10, 12, 18, 0.22) 100%
+    rgba(255, 255, 255, 0.07) 0%,
+    rgba(255, 255, 255, 0) 36%,
+    rgba(12, 14, 20, 0.08) 100%
   );
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  border-color: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.06);
   box-shadow:
-    0 10px 24px rgba(0, 0, 0, 0.3),
-    0 2px 6px rgba(0, 0, 0, 0.2),
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.52),
-    inset 0 -1px 0.5px rgba(255, 255, 255, 0.2),
-    inset 0 0 12px rgba(255, 255, 255, 0.06);
+    0 10px 24px rgba(0, 0, 0, 0.24),
+    0 2px 6px rgba(0, 0, 0, 0.16),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.55),
+    inset 0 -1px 0.5px rgba(255, 255, 255, 0.18);
 }
 
 .pill-surface[data-glass-tone='light'] {
   --pill-fg: #0f172a;
-  --pill-fg-muted: rgba(15, 23, 42, 0.72);
-  --pill-fg-subtle: rgba(15, 23, 42, 0.5);
-  --pill-text-shadow: 0 1px 0 rgba(255, 255, 255, 0.45);
-  --pill-hover-bg: rgba(15, 23, 42, 0.09);
+  --pill-fg-muted: rgba(15, 23, 42, 0.78);
+  --pill-fg-subtle: rgba(15, 23, 42, 0.56);
+  --pill-text-shadow: 0 1px 2px rgba(255, 255, 255, 0.72);
+  --pill-hover-bg: rgba(15, 23, 42, 0.1);
   --pill-muted-chip-bg: rgba(15, 23, 42, 0.09);
   --pill-muted-chip-hover: rgba(15, 23, 42, 0.16);
   --pill-primary-bg: #0f172a;
   --pill-primary-fg: #f8fafc;
   --pill-primary-hover: #1e293b;
-  --pill-live-end-bg: rgba(15, 23, 42, 0.12);
+  --pill-live-end-bg: rgba(15, 23, 42, 0.1);
   --pill-live-end-fg: #dc2626;
   --pill-live-end-hover: rgba(220, 38, 38, 0.16);
   --pill-ptt-idle-bg: rgba(15, 23, 42, 0.08);
   --pill-ptt-idle-fg: #047857;
   --pill-ptt-idle-hover: rgba(16, 185, 129, 0.18);
-  --pill-rim-top: rgba(255, 255, 255, 0.9);
-  --pill-rim-mid: rgba(255, 255, 255, 0.38);
-  --pill-rim-bottom: rgba(15, 23, 42, 0.16);
+  --pill-rim-top: rgba(255, 255, 255, 0.92);
+  --pill-rim-mid: rgba(255, 255, 255, 0.35);
+  --pill-rim-bottom: rgba(15, 23, 42, 0.18);
 
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.44) 0%,
-    rgba(255, 255, 255, 0.18) 46%,
-    rgba(241, 245, 249, 0.28) 100%
+    rgba(255, 255, 255, 0.18) 0%,
+    rgba(255, 255, 255, 0.04) 44%,
+    rgba(241, 245, 249, 0.12) 100%
   );
-  border-color: rgba(15, 23, 42, 0.14);
+  border-color: rgba(15, 23, 42, 0.12);
   box-shadow:
-    0 10px 24px rgba(15, 23, 42, 0.16),
-    0 2px 6px rgba(15, 23, 42, 0.1),
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.88),
-    inset 0 -1px 0.5px rgba(15, 23, 42, 0.08),
-    inset 0 0 10px rgba(255, 255, 255, 0.24);
+    0 10px 24px rgba(15, 23, 42, 0.14),
+    0 2px 6px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.85),
+    inset 0 -1px 0.5px rgba(15, 23, 42, 0.08);
 }
 
 .pill-surface-approval {
-  --pill-rim-top: rgba(253, 224, 71, 0.55);
-  --pill-rim-mid: rgba(251, 191, 36, 0.2);
-  --pill-rim-bottom: rgba(251, 191, 36, 0.36);
+  --pill-rim-top: rgba(253, 224, 71, 0.58);
+  --pill-rim-mid: rgba(251, 191, 36, 0.22);
+  --pill-rim-bottom: rgba(251, 191, 36, 0.38);
 
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.1) 0%,
-    rgba(12, 14, 20, 0.56) 100%
+    rgba(255, 255, 255, 0.08) 0%,
+    rgba(12, 14, 20, 0.32) 100%
   );
   border-color: rgba(251, 191, 36, 0.38);
 }
@@ -193,20 +188,20 @@
 .pill-surface-approval[data-glass-mode='native'] {
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.12) 0%,
-    rgba(12, 14, 20, 0.44) 100%
+    rgba(255, 255, 255, 0.07) 0%,
+    rgba(12, 14, 20, 0.22) 100%
   );
 }
 
 .pill-surface-approval[data-glass-tone='light'] {
   --pill-rim-top: rgba(255, 255, 255, 0.9);
-  --pill-rim-mid: rgba(217, 119, 6, 0.28);
-  --pill-rim-bottom: rgba(217, 119, 6, 0.42);
+  --pill-rim-mid: rgba(217, 119, 6, 0.3);
+  --pill-rim-bottom: rgba(217, 119, 6, 0.44);
 
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.62) 0%,
-    rgba(248, 250, 252, 0.5) 100%
+    rgba(255, 255, 255, 0.32) 0%,
+    rgba(248, 250, 252, 0.2) 100%
   );
   border-color: rgba(217, 119, 6, 0.46);
 }
