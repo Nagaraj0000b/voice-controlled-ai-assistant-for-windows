@@ -23,6 +23,7 @@ import base64
 import io
 import json
 import re
+import struct
 import time
 import wave
 from typing import Literal
@@ -44,20 +45,20 @@ _MAX_AUDIO_BYTES = 450_000
 
 _NEGATION_OR_HESITATION_RE = re.compile(
     r"\b(?:don['’]?t|do\s+not|not|never|wait|hold\s+on|maybe|later|stop|cancel|deny|denied|"
-    r"no|nope|nah|reject|abort|refuse|decline|pause|nahi|mat|ruk|ruko|non|nein|nope)\b",
+    r"block|skip|no|nope|nah|reject|abort|refuse|decline|pause|nahi|mat|ruk|ruko|non|nein)\b",
     re.IGNORECASE,
 )
 
 _EXPLICIT_DENY_RE = re.compile(
-    r"\b(?:no|nope|nah|deny|denied|cancel|stop|don['’]?t|do\s+not|reject|abort|refuse|decline|"
-    r"never\s+mind|nahi|mat\s+karo)\b",
+    r"\b(?:no|nope|nah|deny|denied|cancel|stop|stop\s+it|block|skip|don['’]?t|do\s+not|"
+    r"don['’]?t\s+do\s+(?:it|that)|reject|abort|refuse|decline|never\s+mind|nahi|mat\s+karo)\b",
     re.IGNORECASE,
 )
 
 _AFFIRMATIVE_RE = re.compile(
-    r"\b(?:approve|approved|allow|allowed|yes|yeah|yep|yup|go\s+ahead|proceed|confirm|confirmed|"
-    r"do\s+it|run\s+it|sure|okay\s+go\s+ahead|ok\s+go\s+ahead|ok\s+approve|okay\s+approve|"
-    r"go\s+for\s+it|yes\s+please|okay|ok|alright|haan|ha|ji|oui|si|ja)\b",
+    r"\b(?:approve|approved|allow|allowed|yes|yeah|yep|yup|go\s+ahead|go|proceed|confirm|confirmed|"
+    r"continue|resume|grant|accept|permit|do\s+it|run\s+it|sure|okay\s+go\s+ahead|ok\s+go\s+ahead|"
+    r"ok\s+approve|okay\s+approve|go\s+for\s+it|yes\s+please|okay|ok|alright|haan|ha|ji|oui|si|ja)\b",
     re.IGNORECASE,
 )
 
@@ -152,6 +153,73 @@ def pcm16_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 16000, channels: 
     return buf.getvalue()
 
 
+def normalize_pcm16_wav_bytes(wav_bytes: bytes) -> bytes:
+    """Gently normalize quiet mono 16-bit PCM WAV speech up to roughly -6 dBFS.
+
+    Why:
+        Laptop and headset microphones often deliver conversational speech at
+        0.02-0.12 peak amplitude, which can reduce ASR accuracy on short
+        one-word replies like "Yes" or "No". Pure silence/room noise
+        (`peak < 0.015`) is left untouched to avoid amplifying hiss into fake words.
+
+    Parameters
+    ----------
+    wav_bytes:
+        Input WAV container bytes.
+
+    Returns
+    -------
+    bytes
+        Gain-normalized WAV bytes when input is quiet mono PCM16, otherwise
+        the original `wav_bytes` unchanged.
+    """
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                return wav_bytes
+            framerate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+    except Exception:
+        return wav_bytes
+
+    if not frames or len(frames) % 2 != 0:
+        return wav_bytes
+
+    sample_count = len(frames) // 2
+    samples = struct.unpack(f"<{sample_count}h", frames)
+    peak = max(abs(s) for s in samples) / 32768.0
+    if peak < 0.015 or peak >= 0.35:
+        return wav_bytes
+
+    gain = min(8.0, 0.5 / peak)
+    scaled = [max(-32768, min(32767, int(round(s * gain)))) for s in samples]
+    return pcm16_to_wav_bytes(
+        struct.pack(f"<{sample_count}h", *scaled),
+        sample_rate=framerate,
+        channels=1,
+    )
+
+
+def _strip_json_fences(raw: str) -> str:
+    """Strip optional leading/trailing markdown code fences around JSON output.
+
+    Parameters
+    ----------
+    raw:
+        Raw text payload returned by the Gemini model.
+
+    Returns
+    -------
+    str
+        Trimmed text with surrounding triple-backtick fences removed if present.
+    """
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
 def validate_voice_approval_verdict(
     output: VoiceApprovalModelOutput,
 ) -> tuple[VoiceApprovalDecision, str]:
@@ -212,7 +280,7 @@ def classify_voice_approval(
     *,
     api_key: str,
     model: str = VOICE_APPROVAL_MODEL,
-    timeout_ms: int = 6000,
+    timeout_ms: int = 10000,
     client: genai.Client | None = None,
 ) -> VoiceApprovalClassifyResponse:
     """Classify a single spoken approval utterance using `gemini-3.5-flash-lite`.
@@ -249,7 +317,9 @@ def classify_voice_approval(
     if not raw_audio or len(raw_audio) > _MAX_AUDIO_BYTES:
         raise ValueError("Audio payload must be between 1 and 450,000 bytes.")
 
-    wav_bytes = raw_audio if req.mime_type == "audio/wav" else pcm16_to_wav_bytes(raw_audio, sample_rate=16000)
+    wav_bytes = normalize_pcm16_wav_bytes(
+        raw_audio if req.mime_type == "audio/wav" else pcm16_to_wav_bytes(raw_audio, sample_rate=16000)
+    )
 
     owns_client = client is None
     active = client or genai.Client(
@@ -267,10 +337,12 @@ def classify_voice_approval(
             f"Pending action awaiting confirmation: {summary or 'Windows action'}.{lang_note}\n"
             "Classify the attached user audio strictly as approve, deny, or unclear."
         )
+        response_schema = to_gemini_response_schema(VoiceApprovalModelOutput)
+        response_schema["required"] = ["transcript", "decision", "confidence", "negated"]
         cfg = types.GenerateContentConfig(
             system_instruction=_SYSTEM_INSTRUCTION,
             response_mime_type="application/json",
-            response_schema=to_gemini_response_schema(VoiceApprovalModelOutput),
+            response_schema=response_schema,
             thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
             temperature=0.0,
         )
@@ -293,7 +365,25 @@ def classify_voice_approval(
             raw_text = "".join(
                 p.text for p in c_parts if getattr(p, "text", None) and not getattr(p, "thought", False)
             )
-        parsed = VoiceApprovalModelOutput.model_validate(json.loads(raw_text))
+        fenced_clean = _strip_json_fences(raw_text)
+        if not fenced_clean:
+            return VoiceApprovalClassifyResponse(
+                decision="unclear",
+                transcript="",
+                confidence=0.0,
+                reason="malformed_model_output",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+        try:
+            parsed = VoiceApprovalModelOutput.model_validate(json.loads(fenced_clean))
+        except (ValueError, json.JSONDecodeError):
+            return VoiceApprovalClassifyResponse(
+                decision="unclear",
+                transcript="",
+                confidence=0.0,
+                reason="malformed_model_output",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
         decision, reason = validate_voice_approval_verdict(parsed)
         safe_transcript = scrub_sensitive_text(parsed.transcript, max_len=200)
         return VoiceApprovalClassifyResponse(

@@ -17,6 +17,7 @@ from app.voice_approval import (
     VoiceApprovalClassifyRequest,
     VoiceApprovalModelOutput,
     classify_voice_approval,
+    normalize_pcm16_wav_bytes,
     pcm16_to_wav_bytes,
     validate_voice_approval_verdict,
 )
@@ -32,9 +33,14 @@ from app.voice_approval import (
         ("confirm", "approve", 0.72, False, "approve"),
         ("run it", "approve", 0.90, False, "approve"),
         ("proceed", "approve", 0.85, False, "approve"),
+        ("continue", "approve", 0.88, False, "approve"),
+        ("resume", "approve", 0.88, False, "approve"),
+        ("grant", "approve", 0.82, False, "approve"),
         ("हाँ कर दो", "approve", 0.91, False, "approve"),
         # Fail-closed against negations & hesitations even if model erroneously says "approve"
         ("don't approve", "approve", 0.99, False, "deny"),
+        ("don't do it", "approve", 0.95, False, "deny"),
+        ("block", "approve", 0.90, False, "deny"),
         ("do not allow", "approve", 0.95, False, "deny"),
         ("no wait", "approve", 0.95, False, "deny"),
         ("wait a second", "approve", 0.95, False, "unclear"),
@@ -115,11 +121,75 @@ def test_classify_voice_approval_mocked_gemini_v1_pinned_model() -> None:
     assert res.decision == "approve"
     assert res.transcript == "yes go ahead"
     assert captured["model"] == VOICE_APPROVAL_MODEL == "gemini-3.5-flash-lite"
+    # Verify response_schema enforces all required fields
+    schema = captured["config"].response_schema
+    assert set(schema["required"]) == {"transcript", "decision", "confidence", "negated"}
     # Verify inline audio part is audio/wav
     parts = captured["contents"][0].parts
     audio_parts = [p for p in parts if getattr(p, "inline_data", None) is not None]
     assert len(audio_parts) == 1
     assert audio_parts[0].inline_data.mime_type == "audio/wav"
+
+
+def test_normalize_pcm16_wav_bytes_boosts_quiet_speech_and_skips_silence() -> None:
+    import io
+    import wave
+
+    # Quiet speech (peak ~0.05) should be boosted cleanly without clipping
+    quiet_amp = int(32768 * 0.05)
+    quiet_pcm = struct.pack("<" + "h" * 160, *([quiet_amp, -quiet_amp] * 80))
+    quiet_wav = pcm16_to_wav_bytes(quiet_pcm)
+    norm_wav = normalize_pcm16_wav_bytes(quiet_wav)
+    with wave.open(io.BytesIO(norm_wav), "rb") as wf:
+        frames = wf.readframes(wf.getnframes())
+    norm_samples = struct.unpack(f"<{len(frames) // 2}h", frames)
+    norm_peak = max(abs(s) for s in norm_samples) / 32768.0
+    assert 0.35 <= norm_peak <= 0.55
+
+    # Pure silence / tiny noise (peak < 0.015) MUST remain untouched
+    silent_pcm = struct.pack("<" + "h" * 160, *([10, -10] * 80))
+    silent_wav = pcm16_to_wav_bytes(silent_pcm)
+    assert normalize_pcm16_wav_bytes(silent_wav) == silent_wav
+
+
+def test_classify_voice_approval_handles_fenced_and_malformed_json() -> None:
+    pcm = struct.pack("<" + "h" * 800, *([100] * 800))
+    b64 = base64.b64encode(pcm16_to_wav_bytes(pcm)).decode("ascii")
+    req = VoiceApprovalClassifyRequest(audio_base64=b64, mime_type="audio/wav", action_summary="test")
+
+    client = MagicMock()
+    client.models.generate_content.return_value = SimpleNamespace(
+        text='```json\n{"transcript":"approve","decision":"approve","confidence":0.95,"negated":false}\n```'
+    )
+    res_ok = classify_voice_approval(req, api_key="test-key-123456", client=client)
+    assert res_ok.decision == "approve"
+    assert res_ok.transcript == "approve"
+
+    client.models.generate_content.return_value = SimpleNamespace(text="not valid json {{{")
+    res_bad = classify_voice_approval(req, api_key="test-key-123456", client=client)
+    assert res_bad.decision == "unclear"
+    assert res_bad.reason == "malformed_model_output"
+
+    client.models.generate_content.return_value = SimpleNamespace(text="   ")
+    res_empty = classify_voice_approval(req, api_key="test-key-123456", client=client)
+    assert res_empty.decision == "unclear"
+    assert res_empty.reason == "malformed_model_output"
+
+
+def test_runtime_direct_cancel_and_rest_confirm_fail_closed() -> None:
+    # No WS clients connected -> REST confirm callback fails closed (returns None)
+    runtime.clients.clear()
+    runtime._ws_owners.clear()
+    assert runtime.build_active_ws_confirm_callback("req_no_ws") is None
+
+    # Registered direct cancel event is set cleanly by cancel_direct_requests
+    ev = runtime.register_direct_cancel_event("owner_test", "req_cancel_1")
+    assert not ev.is_set()
+    assert runtime.cancel_direct_requests(owner_id="owner_other", request_id="req_cancel_1") == 0
+    assert not ev.is_set()
+    assert runtime.cancel_direct_requests(owner_id="owner_test", request_id="req_cancel_1") == 1
+    assert ev.is_set()
+    runtime.clear_direct_cancel_event("owner_test", "req_cancel_1")
 
 
 def test_http_voice_approval_endpoint_auth_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:

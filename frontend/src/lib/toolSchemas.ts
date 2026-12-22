@@ -1291,7 +1291,7 @@ const BASE_TOOL_DECLARATIONS = [
   },
   {
     name: 'run_command',
-    description: 'Run a PowerShell command (protected — prompts user for 1-click confirmation).',
+    description: 'Run a PowerShell command (protected — prompts user for hands-free voice confirmation).',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -1375,7 +1375,7 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     '   - Multi-step GUI workflows across any app -> computer_use(goal="...").',
     '   - User preferences, recurring facts, or "remember this" -> memory_manage (never store passwords, API keys, or card numbers).',
     '   - Repeatable multi-step routines ("run my morning setup", "save this as a routine", "remember how you just did that") -> routine_manage (use action="save_last_process" to capture verified steps; runs locally in <1s).',
-    '5. VOICE APPROVAL & LEARNED MEMORY: High-stakes confirmations are voice-first (the Pill listens directly for "Approve" or "Deny" without requiring clicks). Always obey [AVOID — LEARNED ERRORS] and reuse [VERIFIED PROCESS / PLAYBOOK] entries in <memory>, and follow any `learned_hint` returned on a tool error.',
+    '5. VOICE APPROVAL & LEARNED MEMORY: All permission requests, approvals, and confirmations are 100% hands-free voice-only (the Pill listens directly for "Approve"/"Deny", "Continue"/"Pause", or "Resume"/"Cancel" with zero clicks required). Always obey [AVOID — LEARNED ERRORS] and reuse [VERIFIED PROCESS / PLAYBOOK] entries in <memory>, and follow any `learned_hint` returned on a tool error.',
     '6. For on-screen annotations, use draw_on_screen (action="text_box" with auto_fit=true for large readable callouts; set_overlay_theme to customize colors).',
     '7. Keep spoken replies concise (1-2 short sentences). If the user corrects a misheard word, execute the corrected action cleanly.',
   ];

@@ -144,7 +144,7 @@ export function PillBar({
   const statusText = (() => {
     if (emergencyStopped) return 'Stopped';
     if (preemptState.preempted) {
-      return preemptState.requiresExplicitResume ? 'Paused · You typed' : 'Paused · You took control';
+      return preemptState.requiresExplicitResume ? 'Paused · Say Resume' : 'Paused · You took control';
     }
     if (connectionState === 'error') return 'Error';
     if (isConnecting) return pttActive ? 'PTT Connecting…' : 'Connecting';

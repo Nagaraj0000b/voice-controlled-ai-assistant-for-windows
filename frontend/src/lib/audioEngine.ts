@@ -117,6 +117,9 @@ export class LiveAudioEngine {
   private playbackNode: AudioWorkletNode | null = null;
   private callbacks: AudioEngineCallbacks;
   private muted = false;
+  private userMuted = false;
+  private sessionActive = false;
+  private approvalCaptureActive = false;
 
   /**
    * Create a new `LiveAudioEngine`.
@@ -135,7 +138,9 @@ export class LiveAudioEngine {
    */
   async start(startMuted = false): Promise<void> {
     await this.stop();
-    this.muted = startMuted;
+    this.sessionActive = true;
+    this.userMuted = startMuted;
+    this.muted = this.approvalCaptureActive ? false : startMuted;
 
     this.mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -182,12 +187,105 @@ export class LiveAudioEngine {
 
   /**
    * Mute or unmute microphone capture without tearing down the audio stream.
+   * While approval capture is active, the requested mute preference is recorded
+   * and restored automatically when approval capture exits so PTT releases never
+   * cut off an in-flight spoken confirmation.
    *
-   * @param muted - True to silence mic streaming; false to resume.
+   * @param muted - True to silence mic streaming to Live; false to resume.
    */
   setMuted(muted: boolean): void {
+    this.userMuted = muted;
+    if (this.approvalCaptureActive) return;
     this.muted = muted;
     this.captureNode?.port.postMessage({ muted });
+  }
+
+  /**
+   * Ensure live microphone PCM chunks are flowing strictly for a pending voice approval,
+   * even when the Live session is muted, in Push-to-Talk mode, or completely idle.
+   * Preserves `userMuted` so the previous mic state is restored when approval ends.
+   *
+   * @returns `true` if microphone capture is active, `false` if capture could not be opened.
+   */
+  async enterApprovalCapture(): Promise<boolean> {
+    this.approvalCaptureActive = true;
+    if (this.captureNode) {
+      this.muted = false;
+      this.captureNode.port.postMessage({ muted: false });
+      if (this.captureCtx?.state === 'suspended') {
+        await this.captureCtx.resume().catch(() => undefined);
+      }
+      return true;
+    }
+
+    try {
+      this.mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+
+      this.captureCtx = new AudioContext({ latencyHint: 'interactive' });
+      await this.captureCtx.audioWorklet.addModule('/worklets/pcm-capture-processor.js');
+      const source = this.captureCtx.createMediaStreamSource(this.mediaStream);
+      this.captureNode = new AudioWorkletNode(this.captureCtx, 'pcm-capture-processor');
+      this.muted = false;
+      this.captureNode.port.postMessage({ muted: false });
+      this.captureNode.port.onmessage = (event: MessageEvent<{ type: string; buffer?: ArrayBuffer; rms?: number }>) => {
+        const msg = event.data;
+        if (msg.type === 'pcm' && msg.buffer) {
+          this.callbacks.onMicChunk(arrayBufferToBase64(msg.buffer), msg.rms ?? 0);
+        }
+      };
+      source.connect(this.captureNode);
+
+      if (this.captureCtx.state === 'suspended') {
+        await this.captureCtx.resume();
+      }
+      return true;
+    } catch {
+      await this.teardownCaptureOnly();
+      this.approvalCaptureActive = false;
+      return false;
+    }
+  }
+
+  /**
+   * Exit approval capture mode and restore the exact prior Live session mute state
+   * (or close temporary capture hardware when no Live session is running).
+   */
+  async exitApprovalCapture(): Promise<void> {
+    if (!this.approvalCaptureActive) return;
+    this.approvalCaptureActive = false;
+    if (this.sessionActive && this.captureNode) {
+      this.muted = this.userMuted;
+      this.captureNode.port.postMessage({ muted: this.userMuted });
+      return;
+    }
+    if (!this.sessionActive) {
+      await this.teardownCaptureOnly();
+    }
+  }
+
+  private async teardownCaptureOnly(): Promise<void> {
+    this.captureNode?.disconnect();
+    this.captureNode = null;
+
+    if (this.mediaStream) {
+      for (const track of this.mediaStream.getTracks()) {
+        track.stop();
+      }
+      this.mediaStream = null;
+    }
+
+    if (this.captureCtx) {
+      await this.captureCtx.close().catch(() => undefined);
+      this.captureCtx = null;
+    }
   }
 
   /**
@@ -215,22 +313,14 @@ export class LiveAudioEngine {
    * Tear down microphone tracks and close both Web Audio contexts cleanly.
    */
   async stop(): Promise<void> {
-    this.captureNode?.disconnect();
+    this.sessionActive = false;
+    this.approvalCaptureActive = false;
+    this.userMuted = false;
+    this.muted = false;
+    await this.teardownCaptureOnly();
     this.playbackNode?.disconnect();
-    this.captureNode = null;
     this.playbackNode = null;
 
-    if (this.mediaStream) {
-      for (const track of this.mediaStream.getTracks()) {
-        track.stop();
-      }
-      this.mediaStream = null;
-    }
-
-    if (this.captureCtx) {
-      await this.captureCtx.close().catch(() => undefined);
-      this.captureCtx = null;
-    }
     if (this.playbackCtx) {
       await this.playbackCtx.close().catch(() => undefined);
       this.playbackCtx = null;

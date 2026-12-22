@@ -123,6 +123,9 @@ export interface PendingApproval {
   args: Record<string, unknown>;
   risk: RiskLevel;
   createdAt: number;
+  kind?: 'tool' | 'budget' | 'preempt';
+  approveHint?: string;
+  denyHint?: string;
 }
 
 export interface AuditEntry {
@@ -180,7 +183,9 @@ export interface MemoryItem {
 }
 
 export type VoiceApprovalState =
+  | 'speaking_prompt'
   | 'listening'
+  | 'hearing'
   | 'checking'
   | 'retry'
   | 'approved'

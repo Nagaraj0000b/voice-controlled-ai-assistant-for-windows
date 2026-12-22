@@ -1225,9 +1225,9 @@ class ComputerUseAgent:
                                     "max_steps": max_steps,
                                     "phase": "preempted",
                                     "intent": (
-                                        "Paused — you typed. Click Resume to continue."
+                                        "Paused — you typed. Say Resume or Cancel."
                                         if st_pre.requires_explicit_resume
-                                        else "Paused — you took control. Wait 2s or click Resume."
+                                        else "Paused — you took control. Wait 2s or say Resume."
                                     ),
                                     "model": model,
                                     "mode": provider.route_name,

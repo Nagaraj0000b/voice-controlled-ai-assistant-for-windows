@@ -60,7 +60,7 @@ const WATCHDOG_MAX_RESTARTS = 5;
 const WATCHDOG_BACKOFF_MS = [1000, 2000, 5000, 5000, 5000];
 
 const PILL_SIZE = { width: 380, height: 84 };        // includes soft drop-shadow padding
-const ALERT_SIZE = { width: 428, height: 120 };      // compact destructive approval bar
+const ALERT_SIZE = { width: 428, height: 128 };      // compact hands-free voice approval HUD
 const EXPANDED_SIZE = { width: 484, height: 648 };   // full 5-tab Command Sheet with clean shadow margin
 
 let mainWindow = null;

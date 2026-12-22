@@ -87,7 +87,20 @@ _HIGH_STAKES_INTENT_PATTERN = re.compile(
 )
 
 READ_ONLY_TOOLS: frozenset[str] = frozenset(
-    {"list_windows", "inspect_ui", "capture_screen", "get_cursor_info", "get_system_info", "agent_status"}
+    {
+        "list_windows",
+        "inspect_ui",
+        "inspect_app_capabilities",
+        "capture_screen",
+        "get_cursor_info",
+        "get_system_info",
+        "agent_status",
+        "agent_stop",
+        "memory_manage",
+        "set_overlay_theme",
+        "browser_read_page",
+        "quick_read_screen",
+    }
 )
 
 

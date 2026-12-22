@@ -26,13 +26,16 @@ import {
 import {
   classifyToolRisk,
   formatToolVerb,
-  requiresUserConfirmation,
   validateToolArgs,
   type SafetyMode,
 } from './lib/toolSchemas';
 import { RunStore } from './lib/runStore';
 import { CursorStore, type SurfaceBindingState, type VirtualCursorState } from './lib/cursorStore';
-import { VoiceApprovalController, classifyTypedApprovalText } from './lib/voiceApproval';
+import {
+  VoiceApprovalController,
+  classifyTypedApprovalText,
+  formatSpokenApprovalPrompt,
+} from './lib/voiceApproval';
 import type {
   BrowserExtStatus,
   CanonicalRunTrace,
@@ -294,6 +297,11 @@ export function App() {
   const activeVoiceApprovalRef = useRef<string | null>(null);
   const voiceApprovalCtrlRef = useRef<VoiceApprovalController | null>(null);
   const cancelledCallsRef = useRef<Set<string>>(new Set());
+  const liveCallByRequestIdRef = useRef<Map<string, string>>(new Map());
+  const requestIdByLiveCallRef = useRef<Map<string, string>>(new Map());
+  const requestIdByConfirmIdRef = useRef<Map<string, string>>(new Map());
+  const preemptApprovalIdRef = useRef<string | null>(null);
+  const activeApprovalRef = useRef<PendingApproval | null>(null);
 
   const bridgeRef = useRef<WindowsBridgeClient | null>(null);
   const geminiRef = useRef<GeminiLiveController | null>(null);
@@ -571,6 +579,42 @@ export function App() {
     if (hit) {
       lastBudgetMilestoneRef.current = hit;
       setBudgetToast({ pct: hit, costUsd: safeCost, needsConfirm: hit >= 50 });
+      if (hit >= 50) {
+        const budgetCallId = `budget_${hit}_${Date.now()}`;
+        const budgetTimer = window.setTimeout(() => {
+          const r = approvalResolversRef.current.get(budgetCallId);
+          if (r) {
+            approvalResolversRef.current.delete(budgetCallId);
+            r(false);
+          }
+        }, 45_000);
+        approvalResolversRef.current.set(budgetCallId, (approved) => {
+          window.clearTimeout(budgetTimer);
+          setPendingApprovals((prev) => prev.filter((p) => p.callId !== budgetCallId));
+          setBudgetToast(null);
+          if (!approved) {
+            bridgeRef.current?.cancelComputerUse({ reason: 'budget_pause' });
+            setComputerUseActive(false);
+            appendSystemNotice('Paused task at session budget checkpoint.');
+          } else {
+            appendSystemNotice(`Continuing session past ${hit}% budget checkpoint.`);
+          }
+        });
+        setPendingApprovals((prev) => [
+          ...prev,
+          {
+            callId: budgetCallId,
+            toolName: 'budget_confirm',
+            kind: 'budget',
+            approveHint: 'Continue',
+            denyHint: 'Pause',
+            args: { pct: hit, reason: `Session budget ${hit}%` },
+            risk: 'safe',
+            createdAt: Date.now(),
+          },
+        ]);
+        return;
+      }
       const timer = window.setTimeout(() => setBudgetToast(null), 20_000);
       return () => window.clearTimeout(timer);
     }
@@ -619,7 +663,6 @@ export function App() {
 
       const safeArgs = validation.data;
       const risk = classifyToolRisk(call.name, safeArgs);
-      const needsConfirm = requiresUserConfirmation(safetyModeRef.current, call.name, safeArgs);
 
       setFeed((prev) => [
         ...prev.slice(-120),
@@ -630,47 +673,10 @@ export function App() {
           toolName: call.name,
           args: safeArgs,
           risk,
-          status: needsConfirm ? 'pending_approval' : 'running',
+          status: 'running',
           timestamp: ts,
         },
       ]);
-
-      if (needsConfirm) {
-        setActiveToolVerb(`Confirm ${call.name.replace(/_/g, ' ')}`);
-        setPendingApprovals((prev) => [
-          ...prev,
-          { callId: call.id, toolName: call.name, args: safeArgs, risk, createdAt: Date.now() },
-        ]);
-
-        const approved = await new Promise<boolean>((resolve) => {
-          const timer = window.setTimeout(() => {
-            if (approvalResolversRef.current.has(call.id)) {
-              approvalResolversRef.current.delete(call.id);
-              resolve(false);
-            }
-          }, 45000);
-          approvalResolversRef.current.set(call.id, (decision) => {
-            window.clearTimeout(timer);
-            resolve(decision);
-          });
-        });
-
-        setPendingApprovals((prev) => prev.filter((p) => p.callId !== call.id));
-
-        if (cancelledCallsRef.current.has(call.id)) {
-          cancelledCallsRef.current.delete(call.id);
-          setActiveToolVerb(null);
-          updateToolCard(call.id, { status: 'cancelled', summary: 'Cancelled' });
-          return;
-        }
-        if (!approved) {
-          setActiveToolVerb(null);
-          updateToolCard(call.id, { status: 'denied', summary: 'Denied' });
-          geminiRef.current?.sendToolResponse(call.id, call.name, { ok: false, error: 'Denied by user.' });
-          return;
-        }
-        updateToolCard(call.id, { status: 'running' });
-      }
 
       if (cancelledCallsRef.current.has(call.id)) {
         cancelledCallsRef.current.delete(call.id);
@@ -685,6 +691,8 @@ export function App() {
       const isInteractiveAutomation = isComputerUse || call.name === 'browser_task';
       const requestId = `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       runStoreRef.current.registerCall(requestId, call.id);
+      liveCallByRequestIdRef.current.set(requestId, call.id);
+      requestIdByLiveCallRef.current.set(call.id, requestId);
 
       let wasExpandedBeforeCU = false;
       if (isInteractiveAutomation && !activeAutomationRequestRef.current) {
@@ -865,6 +873,11 @@ export function App() {
         if (term.shouldNotifyLive) {
           geminiRef.current?.sendToolResponse(call.id, call.name, { ok: false, error: errMsg });
         }
+      } finally {
+        liveCallByRequestIdRef.current.delete(requestId);
+        if (requestIdByLiveCallRef.current.get(call.id) === requestId) {
+          requestIdByLiveCallRef.current.delete(call.id);
+        }
       }
     },
     [isElectron, updateToolCard]
@@ -937,9 +950,44 @@ export function App() {
       },
       onUserPreempted: (trigger, requiresExplicitResume) => {
         setPreemptState({ preempted: true, trigger, requiresExplicitResume });
+        if (requiresExplicitResume && !preemptApprovalIdRef.current) {
+          const pId = `preempt_${Date.now()}`;
+          preemptApprovalIdRef.current = pId;
+          approvalResolversRef.current.set(pId, (approved) => {
+            if (preemptApprovalIdRef.current === pId) preemptApprovalIdRef.current = null;
+            setPendingApprovals((prev) => prev.filter((p) => p.callId !== pId));
+            setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+            if (approved) {
+              bridgeRef.current?.resumePreempt();
+              appendSystemNotice('Resumed agent control by voice.');
+            } else {
+              bridgeRef.current?.cancelComputerUse({ reason: 'user_cancelled_preempt' });
+              appendSystemNotice('Cancelled paused task by voice.');
+            }
+          });
+          setPendingApprovals((prev) => [
+            ...prev,
+            {
+              callId: pId,
+              toolName: 'preempt_resume',
+              kind: 'preempt',
+              approveHint: 'Resume',
+              denyHint: 'Cancel',
+              args: { reason: 'Paused because you typed' },
+              risk: 'safe',
+              createdAt: Date.now(),
+            },
+          ]);
+        }
       },
       onUserResumed: () => {
         setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
+        const pId = preemptApprovalIdRef.current;
+        if (pId) {
+          preemptApprovalIdRef.current = null;
+          approvalResolversRef.current.delete(pId);
+          setPendingApprovals((prev) => prev.filter((p) => p.callId !== pId));
+        }
       },
       onDoubleEscStop: () => {
         activeAutomationRequestRef.current = null;
@@ -1037,24 +1085,41 @@ export function App() {
       onComputerUseConfirm: (confirm) => {
         const cid = confirm.confirm_id;
         if (approvalResolversRef.current.has(cid)) return;
+        requestIdByConfirmIdRef.current.set(cid, confirm.request_id);
+        const linkedCallId = liveCallByRequestIdRef.current.get(confirm.request_id);
+        if (linkedCallId) {
+          updateToolCard(linkedCallId, { status: 'pending_approval' });
+        }
         setActiveToolVerb(`Confirm: ${confirm.action}`);
         setPendingApprovals((prev) => [
           ...prev,
           {
             callId: cid,
             toolName: `computer_use:${confirm.action}`,
+            kind: 'tool',
+            approveHint: 'Approve',
+            denyHint: 'Deny',
             args: { reason: confirm.explanation, ...confirm.args },
             risk: 'destructive',
             createdAt: Date.now(),
           },
         ]);
         approvalResolversRef.current.set(cid, (approved) => {
+          requestIdByConfirmIdRef.current.delete(cid);
           setPendingApprovals((prev) => prev.filter((p) => p.callId !== cid));
+          const cardId = liveCallByRequestIdRef.current.get(confirm.request_id);
+          if (cardId) {
+            updateToolCard(
+              cardId,
+              approved ? { status: 'running' } : { status: 'denied', summary: 'Denied by voice' }
+            );
+          }
           bridgeRef.current?.replyComputerUseConfirm(cid, approved, confirm.run_id, confirm.revision);
         });
       },
       onComputerUseConfirmDone: (id) => {
         approvalResolversRef.current.delete(id);
+        requestIdByConfirmIdRef.current.delete(id);
         setPendingApprovals((prev) => prev.filter((p) => p.callId !== id));
       },
       onError: (msg) => appendSystemNotice(msg),
@@ -1065,15 +1130,16 @@ export function App() {
     const audio = new LiveAudioEngine({
       onMicChunk: (b64, rms) => {
         micRmsRef.current = rms;
-        if (micMutedRef.current) {
-          micPreBufferRef.current.clear();
-          return;
-        }
-        // Approval speech is routed into our dedicated local-VAD Gemini audio classifier
-        // instead of Gemini Live so spoken confirmations NEVER trigger toolCallCancellation.
+        // Approval speech MUST route into our dedicated adaptive-VAD voice classifier
+        // BEFORE checking micMutedRef, so PTT / muted / idle sessions still handle approvals
+        // hands-free while keeping Gemini Live strictly gated off.
         if (activeVoiceApprovalRef.current) {
           micPreBufferRef.current.clear();
           voiceApprovalCtrlRef.current?.pushMicChunk(b64, rms);
+          return;
+        }
+        if (micMutedRef.current) {
+          micPreBufferRef.current.clear();
           return;
         }
         // While Computer Use is actively operating the desktop, gate quiet room noise/clicks
@@ -1128,7 +1194,19 @@ export function App() {
       },
       onToolCallsCancelled: (ids) => {
         let cancelledActiveAutomation = false;
+        const cancelledConfirmIds: string[] = [];
         for (const id of ids) {
+          const directReqId = requestIdByLiveCallRef.current.get(id);
+          if (directReqId) {
+            bridgeRef.current?.cancelComputerUse({ requestId: directReqId, reason: 'live_cancelled' });
+            for (const [cid, rId] of requestIdByConfirmIdRef.current.entries()) {
+              if (rId === directReqId) {
+                cancelledConfirmIds.push(cid);
+                requestIdByConfirmIdRef.current.delete(cid);
+                approvalResolversRef.current.delete(cid);
+              }
+            }
+          }
           const run = runStoreRef.current.markCancelledByLive(id);
           if (run && !run.terminal) {
             bridgeRef.current?.cancelComputerUse({ requestId: run.requestId, runId: run.runId ?? undefined, revision: run.revision, reason: 'live_cancelled' });
@@ -1150,7 +1228,9 @@ export function App() {
           setComputerUseActive(false);
           setActiveToolVerb(null);
         }
-        setPendingApprovals((prev) => prev.filter((p) => !ids.includes(p.callId)));
+        setPendingApprovals((prev) =>
+          prev.filter((p) => !ids.includes(p.callId) && !cancelledConfirmIds.includes(p.callId))
+        );
       },
       onLatencyUpdate: (patch) => {
         setMetrics((prev) => ({
@@ -1382,6 +1462,7 @@ export function App() {
   };
 
   const activeApproval = pendingApprovals[0] ?? null;
+  activeApprovalRef.current = activeApproval;
   const approvalVoiceId = activeApproval?.callId ?? null;
   const approvalVoiceDescription = activeApproval
     ? (typeof activeApproval.args.reason === 'string'
@@ -1395,28 +1476,60 @@ export function App() {
       voiceApprovalCtrlRef.current = null;
       activeVoiceApprovalRef.current = null;
       setVoiceApprovalStatus(null);
+      void audioRef.current?.exitApprovalCapture();
       return;
     }
 
+    const current = activeApprovalRef.current;
     const id = approvalVoiceId;
     const desc = approvalVoiceDescription.slice(0, 260);
+    const approveHint = current?.approveHint ?? 'Approve';
+    const denyHint = current?.denyHint ?? 'Deny';
+    const spokenPrompt = current
+      ? formatSpokenApprovalPrompt(current.toolName, current.args, current.kind)
+      : `Approve ${desc}? Say ${approveHint.toLowerCase()} or ${denyHint.toLowerCase()}.`;
+
     let cancelled = false;
+    let ttsSafetyTimer: number | null = null;
+    let lastRetryCueMs = 0;
+
     activeVoiceApprovalRef.current = id;
     audioRef.current?.flushPlayback();
+    geminiRef.current?.sendAudioStreamEnd();
 
-    const speakCue = (text: string) => {
+    const clearTtsTimer = () => {
+      if (ttsSafetyTimer !== null) {
+        window.clearTimeout(ttsSafetyTimer);
+        ttsSafetyTimer = null;
+      }
+    };
+
+    const speakCue = (text: string, ctrl: VoiceApprovalController | null) => {
+      clearTtsTimer();
       try {
-        window.speechSynthesis?.cancel();
+        if (!window.speechSynthesis) return;
+        window.speechSynthesis.cancel();
         const utt = new SpeechSynthesisUtterance(text);
-        utt.rate = 1.12;
-        window.speechSynthesis?.speak(utt);
+        utt.rate = 1.1;
+        ctrl?.setPromptSpeaking(true);
+        const finishSpeaking = () => {
+          clearTtsTimer();
+          if (!cancelled) ctrl?.setPromptSpeaking(false);
+        };
+        utt.onend = finishSpeaking;
+        utt.onerror = finishSpeaking;
+        // Safety timer guarantees VAD always reopens even if Windows SAPI skips onend
+        ttsSafetyTimer = window.setTimeout(finishSpeaking, 6000);
+        window.speechSynthesis.speak(utt);
       } catch {
-        // TTS is optional
+        clearTtsTimer();
+        ctrl?.setPromptSpeaking(false);
       }
     };
 
     const resolveApproval = (approved: boolean) => {
       if (cancelled) return;
+      clearTtsTimer();
       try {
         window.speechSynthesis?.cancel();
       } catch {}
@@ -1424,6 +1537,7 @@ export function App() {
       voiceApprovalCtrlRef.current?.dispose();
       voiceApprovalCtrlRef.current = null;
       setVoiceApprovalStatus(null);
+      void audioRef.current?.exitApprovalCapture();
       const resolver = approvalResolversRef.current.get(id);
       if (resolver) {
         approvalResolversRef.current.delete(id);
@@ -1431,35 +1545,20 @@ export function App() {
       }
     };
 
-    if (micMuted) {
-      setVoiceApprovalStatus({
-        state: 'muted',
-        message: 'Mic muted · Type Approve/Deny or click',
-      });
-      speakCue(`Confirm ${desc}. Unmute, type, or click to approve.`);
-      return () => {
-        cancelled = true;
-        if (activeVoiceApprovalRef.current === id) activeVoiceApprovalRef.current = null;
-        try {
-          window.speechSynthesis?.cancel();
-        } catch {}
-      };
-    }
-
-    speakCue(`Confirm ${desc}. Say approve or deny.`);
-
-    const runOfflineSapiFallback = () => {
+    const runOfflineSapiFallback = (ctrl: VoiceApprovalController | null) => {
       const voice = window.pillBridge;
       if (!voice?.voiceApproval || cancelled) {
+        ctrl?.setPaused(false);
         setVoiceApprovalStatus({
           state: 'retry',
-          message: 'Voice classifier offline — click Allow or Deny',
+          message: `Listening again · Say "${approveHint}" or "${denyHint}"`,
         });
         return;
       }
+      ctrl?.setPaused(true);
       setVoiceApprovalStatus({
         state: 'fallback',
-        message: 'Offline voice mode · Say "approve this action"',
+        message: 'Offline voice mode · Say "approve this action" or "deny this action"',
       });
       void voice
         .voiceApproval(id, `Confirm ${desc}. Say approve this action or deny this action.`, true)
@@ -1468,17 +1567,20 @@ export function App() {
           if (res.decision === 'approve' || res.decision === 'deny') {
             resolveApproval(res.decision === 'approve');
           } else {
+            // Never dead-end on a manual click message — resume hands-free listening!
+            ctrl?.setPaused(false);
             setVoiceApprovalStatus({
               state: 'retry',
-              message: 'Voice not recognized — click Allow or Deny',
+              message: `Listening again · Say "${approveHint}" or "${denyHint}"`,
             });
           }
         })
         .catch(() => {
           if (!cancelled) {
+            ctrl?.setPaused(false);
             setVoiceApprovalStatus({
               state: 'retry',
-              message: 'Voice unavailable — click Allow or Deny',
+              message: `Listening again · Say "${approveHint}" or "${denyHint}"`,
             });
           }
         });
@@ -1486,6 +1588,8 @@ export function App() {
 
     const ctrl = new VoiceApprovalController({
       actionSummary: desc,
+      approveHint,
+      denyHint,
       classify: async (wavB64, summary) => {
         if (!bridgeRef.current) throw new Error('Bridge offline');
         return bridgeRef.current.classifyVoiceApproval({
@@ -1498,9 +1602,15 @@ export function App() {
         });
       },
       onStatus: (ev) => {
-        if (!cancelled) setVoiceApprovalStatus(ev);
+        if (cancelled) return;
+        setVoiceApprovalStatus(ev);
+        if (ev.state === 'retry' && Date.now() - lastRetryCueMs > 5000) {
+          lastRetryCueMs = Date.now();
+          speakCue(`Say ${approveHint.toLowerCase()} or ${denyHint.toLowerCase()}.`, ctrl);
+        }
       },
       onBargeIn: () => {
+        clearTtsTimer();
         try {
           window.speechSynthesis?.cancel();
         } catch {}
@@ -1509,22 +1619,33 @@ export function App() {
         resolveApproval(decision === 'approve');
       },
       onClassifierError: () => {
-        runOfflineSapiFallback();
+        runOfflineSapiFallback(ctrl);
       },
     });
     voiceApprovalCtrlRef.current = ctrl;
 
+    void (audioRef.current ? audioRef.current.enterApprovalCapture() : Promise.resolve(false)).then((ok) => {
+      if (cancelled) return;
+      if (!ok) {
+        runOfflineSapiFallback(ctrl);
+        return;
+      }
+      speakCue(spokenPrompt, ctrl);
+    });
+
     return () => {
       cancelled = true;
+      clearTtsTimer();
       ctrl.dispose();
       if (voiceApprovalCtrlRef.current === ctrl) voiceApprovalCtrlRef.current = null;
       if (activeVoiceApprovalRef.current === id) activeVoiceApprovalRef.current = null;
       try {
         window.speechSynthesis?.cancel();
       } catch {}
+      void audioRef.current?.exitApprovalCapture();
       void window.pillBridge?.cancelVoiceApproval?.(id).catch(() => {});
     };
-  }, [approvalVoiceId, approvalVoiceDescription, micMuted]);
+  }, [approvalVoiceId, approvalVoiceDescription]);
   const alignClass = dockPosition === 'bottom' ? 'flex-col-reverse justify-start' : 'flex-col justify-start';
 
   return (
@@ -1585,7 +1706,7 @@ export function App() {
         <ApprovalStrip
           approval={activeApproval}
           voiceStatus={voiceApprovalStatus}
-          onApprove={handleApproveAction}
+          micRmsRef={micRmsRef}
           onDeny={handleDenyAction}
         />
       )}
@@ -1596,7 +1717,7 @@ export function App() {
             <ApprovalStrip
               approval={activeApproval}
               voiceStatus={voiceApprovalStatus}
-              onApprove={handleApproveAction}
+              micRmsRef={micRmsRef}
               onDeny={handleDenyAction}
             />
           )}

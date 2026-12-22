@@ -1,19 +1,29 @@
 /**
- * Voice-first inline confirmation strip popped beneath the Pill when a
- * destructive Windows action, routine step, or Computer Use safety gate awaits approval.
- * Displays live voice recognition status while keeping Allow/Deny buttons & Enter/Esc as fallbacks.
+ * Pure hands-free Voice Approval HUD popped beneath the Pill whenever a destructive
+ * Windows action, Computer Use safety gate, Agent Browser step, Routine/Playbook gate,
+ * session budget checkpoint, or keyboard preemption awaits confirmation.
+ *
+ * Intentionally renders zero clickable Allow/Deny buttons and no Enter-to-approve
+ * shortcut so every permission decision flows strictly through voice mode (with `Esc`
+ * retained solely as a silent safety abort/deny).
  */
 
-import { Check, Loader2, Mic, MicOff, ShieldAlert, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Check, Loader2, Mic, MicOff, ShieldAlert, Volume2, X } from 'lucide-react';
+import { type RefObject, useEffect, useRef, useState } from 'react';
 import type { PendingApproval, VoiceApprovalStatus } from '../types/app';
 
 export interface ApprovalStripProps {
+  /** Active confirmation payload awaiting a spoken verdict. */
   approval: PendingApproval;
+  /** Latest voice listener state transition from `VoiceApprovalController`. */
   voiceStatus?: VoiceApprovalStatus | null;
-  onApprove: (callId: string) => void;
-  onDeny: (callId: string) => void;
+  /** Live microphone RMS ref (`0..1`) driving reactive level bars without React re-renders. */
+  micRmsRef?: RefObject<number>;
+  /** Silent emergency deny callback invoked strictly by pressing `Escape`. */
+  onDeny?: (callId: string) => void;
 }
+
+const LEVEL_WEIGHTS = [0.45, 0.78, 1.0, 0.72, 0.42] as const;
 
 function summarizeApproval(a: PendingApproval): string {
   const target =
@@ -26,9 +36,16 @@ function summarizeApproval(a: PendingApproval): string {
   return target ? `${a.toolName}: ${target}` : a.toolName;
 }
 
-export function ApprovalStrip({ approval, voiceStatus, onApprove, onDeny }: ApprovalStripProps) {
+/**
+ * Render the click-free Voice Approval HUD beneath the floating Pill.
+ *
+ * @param props - Approval metadata, live voice status, optional mic RMS ref, and silent `Esc` handler.
+ * @returns Compact voice-only confirmation HUD element.
+ */
+export function ApprovalStrip({ approval, voiceStatus, micRmsRef, onDeny }: ApprovalStripProps) {
   const timeoutSec = 45;
   const [remainingSec, setRemainingSec] = useState<number>(timeoutSec);
+  const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
 
   useEffect(() => {
     const update = () => {
@@ -41,83 +58,134 @@ export function ApprovalStrip({ approval, voiceStatus, onApprove, onDeny }: Appr
   }, [approval.callId, approval.createdAt]);
 
   useEffect(() => {
+    if (!onDeny) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
-        e.preventDefault();
-        onApprove(approval.callId);
-      } else if (e.key === 'Escape') {
+      if (e.key === 'Escape') {
         e.preventDefault();
         onDeny(approval.callId);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [approval.callId, onApprove, onDeny]);
+  }, [approval.callId, onDeny]);
 
   const vState = voiceStatus?.state ?? 'listening';
+  const approveHint = approval.approveHint ?? 'Approve';
+  const denyHint = approval.denyHint ?? 'Deny';
+  const isMeterActive =
+    vState === 'listening' || vState === 'hearing' || vState === 'retry' || vState === 'fallback';
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return;
+    let rafId = 0;
+    const tick = () => {
+      const rawRms = isMeterActive ? (micRmsRef?.current ?? 0) : 0;
+      const norm = Math.min(1, Math.max(0, rawRms * 16));
+      for (let i = 0; i < LEVEL_WEIGHTS.length; i++) {
+        const el = barRefs.current[i];
+        if (!el) continue;
+        const scale = isMeterActive ? Math.max(0.18, norm * LEVEL_WEIGHTS[i]) : 0.14;
+        el.style.transform = `scaleY(${scale.toFixed(3)})`;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isMeterActive, micRmsRef]);
+
   const vMsg =
     voiceStatus?.message ||
-    (vState === 'muted'
-      ? 'Mic muted · Type Approve/Deny or click'
-      : vState === 'checking'
-        ? 'Checking voice…'
-        : 'Listening · Say "Approve" or "Deny"');
+    (vState === 'speaking_prompt'
+      ? 'Speaking prompt…'
+      : vState === 'hearing'
+        ? 'Hearing you…'
+        : vState === 'checking'
+          ? 'Checking voice…'
+          : vState === 'approved'
+            ? 'Approved by voice'
+            : vState === 'denied'
+              ? 'Denied by voice'
+              : vState === 'muted'
+                ? 'Opening microphone for voice approval…'
+                : vState === 'fallback'
+                  ? `Offline voice mode · Say "${approveHint}" or "${denyHint}"`
+                  : `Listening · Say "${approveHint}" or "${denyHint}"`);
+
+  const statusColorClass =
+    vState === 'denied'
+      ? 'text-red-300'
+      : vState === 'approved'
+        ? 'text-emerald-300'
+        : vState === 'retry' || vState === 'fallback'
+          ? 'text-amber-300'
+          : vState === 'checking' || vState === 'speaking_prompt'
+            ? 'text-cyan-300'
+            : vState === 'muted'
+              ? 'text-zinc-400'
+              : 'text-emerald-300';
+
+  const barColorClass =
+    vState === 'hearing'
+      ? 'bg-emerald-400'
+      : vState === 'retry' || vState === 'fallback'
+        ? 'bg-amber-400'
+        : 'bg-emerald-300/80';
 
   return (
-    <div className="pill-surface pill-no-drag flex w-[412px] flex-col gap-1.5 rounded-xl border border-amber-400/35 px-3 py-2 text-[12px]">
+    <div
+      className="pill-surface pill-no-drag flex w-[412px] flex-col gap-1.5 rounded-xl border border-amber-400/35 px-3 py-2 text-[12px]"
+      role="status"
+      aria-live="polite"
+    >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
           <span className="truncate font-mono text-[11px] text-zinc-100" title={summarizeApproval(approval)}>
             {summarizeApproval(approval)}
           </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="rounded bg-white/5 px-1.5 py-0.5 text-[9px] font-medium text-zinc-300">
+            Voice: &ldquo;{approveHint}&rdquo; / &ldquo;{denyHint}&rdquo;
+          </span>
           <span className="tabular shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
             {remainingSec}s
           </span>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={() => onDeny(approval.callId)}
-            title="Deny (Esc)"
-            className="inline-flex h-6 items-center gap-1 rounded-md border border-white/10 px-2 text-[10px] font-medium text-zinc-300 transition hover:bg-white/10 hover:text-white"
-          >
-            <X className="h-3 w-3" />
-            Deny
-          </button>
-          <button
-            type="button"
-            onClick={() => onApprove(approval.callId)}
-            title="Allow (Enter)"
-            className="inline-flex h-6 items-center gap-1 rounded-md bg-white px-2 text-[10px] font-semibold text-zinc-950 transition hover:bg-zinc-200"
-          >
-            <Check className="h-3 w-3" />
-            Allow
-          </button>
-        </div>
       </div>
 
-      <div
-        className={`flex items-center gap-1.5 text-[10px] ${
-          vState === 'retry'
-            ? 'text-amber-300'
-            : vState === 'checking'
-              ? 'text-cyan-300'
-              : vState === 'muted'
-                ? 'text-zinc-400'
-                : 'text-emerald-300'
-        }`}
-      >
-        {vState === 'checking' ? (
-          <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-        ) : vState === 'muted' ? (
-          <MicOff className="h-3 w-3 shrink-0" />
-        ) : (
-          <Mic className={`h-3 w-3 shrink-0 ${vState === 'listening' ? 'animate-pulse' : ''}`} />
-        )}
-        <span className="truncate font-medium" title={vMsg}>
-          {vMsg}
-        </span>
+      <div className={`flex items-center justify-between gap-2 text-[10px] ${statusColorClass}`}>
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {vState === 'checking' ? (
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+          ) : vState === 'speaking_prompt' ? (
+            <Volume2 className="h-3 w-3 shrink-0 animate-pulse" />
+          ) : vState === 'approved' ? (
+            <Check className="h-3 w-3 shrink-0" />
+          ) : vState === 'denied' ? (
+            <X className="h-3 w-3 shrink-0" />
+          ) : vState === 'muted' ? (
+            <MicOff className="h-3 w-3 shrink-0" />
+          ) : (
+            <Mic className={`h-3 w-3 shrink-0 ${vState === 'listening' || vState === 'hearing' ? 'animate-pulse' : ''}`} />
+          )}
+          <span className="truncate font-medium" title={vMsg}>
+            {vMsg}
+          </span>
+        </div>
+
+        <div className="flex h-3 shrink-0 items-center gap-[2px]" aria-hidden="true">
+          {LEVEL_WEIGHTS.map((_, i) => (
+            <span
+              key={i}
+              ref={(el) => {
+                barRefs.current[i] = el;
+              }}
+              className={`block h-3 w-[2px] origin-center rounded-full ${isMeterActive ? barColorClass : 'bg-zinc-600'}`}
+              style={{ transform: 'scaleY(0.14)' }}
+            />
+          ))}
+        </div>
       </div>
     </div>
   );

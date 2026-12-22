@@ -17,7 +17,22 @@ try {
     $recognizer.SetInputToDefaultAudioDevice()
     # Dictation retains the whole utterance. A constrained yes/no grammar could
     # force unrelated speech into a confirmation and lose a preceding negation.
-    $recognizer.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+    # If Windows 11 lacks a legacy dictation pack, fall back to strict multi-word phrases.
+    try {
+        $recognizer.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+    } catch {
+        $choices = New-Object System.Speech.Recognition.Choices
+        $choices.Add([string[]]@(
+            'approve this action',
+            'yes approve this action',
+            'deny this action',
+            'no deny this action',
+            'cancel this action'
+        ))
+        $builder = New-Object System.Speech.Recognition.GrammarBuilder
+        $builder.Append($choices)
+        $recognizer.LoadGrammar((New-Object System.Speech.Recognition.Grammar $builder))
+    }
     $recognizer.MaxAlternates = 4
     $recognizer.InitialSilenceTimeout = [TimeSpan]::FromSeconds(5)
     $recognizer.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(500)
