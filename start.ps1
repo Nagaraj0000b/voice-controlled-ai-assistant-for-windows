@@ -83,5 +83,5 @@ Start-Process -FilePath $ElectronExe `
     -RedirectStandardError $NullErr `
     -WindowStyle Hidden
 
-Write-Host "Gemini Live Pill launched (v1.4.0 · Right Alt PTT/Session Shortcuts + Comfortable Persistent Drag)." -ForegroundColor Green
+Write-Host "Gemini Live Pill launched (v1.5.0 · Skydive Frame Fence, UIPI Guard, Fitts Pacing & Cached UIA)." -ForegroundColor Green
 Write-Host "Hotkeys: Right Alt + , (PTT Hold) | Right Alt + . (Session) | Ctrl+Shift+Space (Mic) | Ctrl+Shift+L (Panel) | Ctrl+D (Voice/Text) | Esc x2 (Stop Task) | Ctrl+Alt+Bksp (Kill)" -ForegroundColor DarkGray

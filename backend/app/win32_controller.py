@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import math
 import os
 from pathlib import Path
 import re
@@ -30,7 +31,13 @@ import winreg
 import psutil
 
 from .desktop_session import attach_thread_to_input_desktop
-from .input_guard import InputGuard
+from .input_guard import (
+    ElevatedWindowBlockedError,
+    InputGuard,
+    is_current_process_elevated,
+    is_hwnd_elevated,
+    is_point_blocked_by_elevated_window,
+)
 from .schemas import (
     ClickUiElementArgs,
     ClipboardActionArgs,
@@ -800,17 +807,30 @@ class Win32Controller:
             self.overlay.set_agent_cursor(monitor, px, py, operation)
         return result
 
-    def _pacing_timings(self) -> tuple[float, float, int]:
-        """Return `(move_duration_s, click_delay_s, move_steps)` for the active `action_speed`."""
-        if self._action_speed == "deliberate":
-            return 0.22, 0.11, 14
+    def _pacing_timings(self, dist_px: float = 600.0) -> tuple[float, float, int]:
+        """Return Fitts-law `(move_duration_s, click_delay_s, move_steps)` calibrated at 600 px."""
         if self._action_speed == "fast":
             return 0.0, 0.006, 1
-        return 0.045, 0.025, 5
+        d = max(0.0, float(dist_px))
+        if self._action_speed == "deliberate":
+            if d < 8.0:
+                return 0.0, 0.11, 1
+            dur = max(0.055, min(0.260, 0.165 * math.log2(1.0 + d / 600.0)))
+            steps = max(5, min(18, int(round(dur / 0.014))))
+            return dur, 0.11, steps
+        if d < 8.0:
+            return 0.0, 0.025, 1
+        dur = max(0.012, min(0.090, 0.048 * math.log2(1.0 + d / 600.0)))
+        steps = max(2, min(8, int(round(dur / 0.011))))
+        return dur, 0.025, steps
 
     def _move_cursor_paced(self, px: int, py: int, monitor: MonitorInfo | None = None, label: str = "") -> None:
-        """Move cursor to `(px, py)` honoring `action_speed`, `input_arbiter` preemption, and Ghost Cursor."""
-        move_dur, _click_delay, steps = self._pacing_timings()
+        """Move cursor to `(px, py)` with Fitts-law ease-out pacing, preemption, and Ghost Cursor."""
+        pt = POINT(0, 0)
+        got_cur = bool(user32.GetCursorPos(ctypes.byref(pt)))
+        sx, sy = (int(pt.x), int(pt.y)) if got_cur else (px, py)
+        dist_px = math.hypot(px - sx, py - sy) if got_cur else 600.0
+        move_dur, _click_delay, steps = self._pacing_timings(dist_px)
         if steps <= 1 or move_dur <= 0.0:
             if self.input_arbiter is not None and self.input_arbiter.is_preempted:
                 raise RuntimeError("Paused before physical pointer input.")
@@ -819,17 +839,15 @@ class Win32Controller:
                 self.overlay.set_agent_cursor(monitor, px, py, label)
             return
 
-        pt = POINT(0, 0)
-        user32.GetCursorPos(ctypes.byref(pt))
-        sx, sy = int(pt.x), int(pt.y)
         step_sleep = move_dur / float(steps)
         for idx in range(1, steps + 1):
             self._assert_input_fence()
             if self.input_arbiter is not None and self.input_arbiter.is_preempted:
                 raise RuntimeError("Paused before physical pointer input.")
             t = idx / float(steps)
-            cx = int(round(sx + (px - sx) * t))
-            cy = int(round(sy + (py - sy) * t))
+            ease = 1.0 - (1.0 - t) ** 2
+            cx = int(round(sx + (px - sx) * ease))
+            cy = int(round(sy + (py - sy) * ease))
             self._move_cursor_exact(cx, cy)
             if self._show_ghost_cursor and monitor is not None and (idx == steps or idx % 3 == 0):
                 self.overlay.set_agent_cursor(monitor, cx, cy, label)
@@ -872,6 +890,21 @@ class Win32Controller:
         generation = getattr(self._lease_local, "generation", None)
         if generation is not None:
             self.input_guard.assert_valid(generation)
+
+    def _assert_not_elevated_target(
+        self,
+        *,
+        px: int | None = None,
+        py: int | None = None,
+        hwnd: int | None = None,
+    ) -> None:
+        """Fail fast when Windows UIPI blocks unelevated input to an Administrator window."""
+        if is_current_process_elevated():
+            return
+        if px is not None and py is not None and is_point_blocked_by_elevated_window(px, py):
+            raise ElevatedWindowBlockedError("An elevated (Administrator) window blocked input.")
+        if hwnd and is_hwnd_elevated(hwnd):
+            raise ElevatedWindowBlockedError("An elevated (Administrator) window blocked input.")
 
     # ------------------------------------------------------------------
     # Emergency Stop & Cleanup
@@ -1051,9 +1084,17 @@ class Win32Controller:
         raise ValueError("No active foreground window found.")
 
     def _move_cursor_exact(self, px: int, py: int) -> None:
+        """Move cursor to `(px, py)` and verify landing within 2 px via `GetCursorPos`."""
         self._assert_input_fence()
         attach_thread_to_input_desktop()
-        if not user32.SetCursorPos(px, py):
+        moved = bool(user32.SetCursorPos(px, py))
+        needs_fallback = not moved
+        if moved:
+            pt = POINT(0, 0)
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                if abs(int(pt.x) - int(px)) > 2 or abs(int(pt.y) - int(py)) > 2:
+                    needs_fallback = True
+        if needs_fallback:
             vleft = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
             vtop = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
             vwidth = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
@@ -1771,13 +1812,12 @@ class Win32Controller:
     # Click-Through On-Screen Drawing (Works Over Windows + Taskbar!)
     # ------------------------------------------------------------------
 
-    def draw_on_screen(self, args: DrawOnScreenArgs) -> dict[str, Any]:
-        """Draw crisp, scalable annotations, text boxes, shapes, or highlights over any window or taskbar."""
-        if args.action == "clear":
-            removed = self.overlay.clear()
-            return {"cleared": True, "removed_count": removed}
-
-        monitor = self.screen.get_monitor(args.monitor_index)
+    def _build_overlay_shape(
+        self,
+        args: DrawOnScreenArgs,
+        monitor: MonitorInfo,
+    ) -> tuple[OverlayShape, list[int]]:
+        """Convert validated `DrawOnScreenArgs` into a monitor-relative `OverlayShape` and pixel bounds."""
         color = resolve_color(args.color, COLOR_PALETTE["emerald"])
         bg_color = resolve_color(args.bg_color) if args.bg_color else None
         text_color = resolve_color(args.text_color) if args.text_color else None
@@ -1844,7 +1884,53 @@ class Win32Controller:
             bg_color=bg_color,
             text_color=text_color,
             bold=args.bold,
+            shape_id=args.shape_id or "",
         )
+        bounds = [min(rx1, rx2), min(ry1, ry2), max(rx1, rx2), max(ry1, ry2)]
+        return shape, bounds
+
+    def draw_on_screen(self, args: DrawOnScreenArgs) -> dict[str, Any]:
+        """Draw crisp, scalable annotations, batches, or erase individual shapes over any window or taskbar."""
+        if args.action == "clear":
+            removed = self.overlay.clear()
+            return {"cleared": True, "removed_count": removed}
+
+        if args.action == "erase":
+            target_id = (args.shape_id or "").strip()
+            if not target_id:
+                raise ValueError("shape_id is required when action='erase'.")
+            info = self.overlay.remove_shape(target_id, wait_for_paint=True)
+            return {"erased": bool(info.get("removed")), **info}
+
+        monitor = self.screen.get_monitor(args.monitor_index)
+
+        if args.action == "batch":
+            raw_items = args.items or []
+            if not raw_items:
+                raise ValueError("items must contain 1..12 drawable shapes when action='batch'.")
+            if len(raw_items) > 12:
+                raise ValueError("items cannot exceed 12 shapes per batch.")
+            shapes: list[OverlayShape] = []
+            for raw_item in raw_items:
+                sub = DrawOnScreenArgs.model_validate(raw_item)
+                if sub.action in ("batch", "clear", "erase"):
+                    raise ValueError(f"Nested action '{sub.action}' is not allowed inside draw_on_screen batch.")
+                sh, _bounds = self._build_overlay_shape(sub, monitor)
+                shapes.append(sh)
+            paint_info = self.overlay.add_shapes(monitor, shapes, wait_for_paint=True)
+            if not paint_info.get("painted"):
+                raise RuntimeError(paint_info.get("error") or "Win32 layered overlay failed to paint batch.")
+            return {
+                "drawn": True,
+                "painted": True,
+                "action": "batch",
+                "count": len(shapes),
+                "shape_ids": paint_info.get("shape_ids", []),
+                "paint_ms": paint_info.get("paint_ms", 0.0),
+                "active_annotations": paint_info.get("active_annotations", len(shapes)),
+            }
+
+        shape, pixel_bounds = self._build_overlay_shape(args, monitor)
         paint_info = self.overlay.add_shape(monitor, shape, wait_for_paint=True)
         if not paint_info.get("painted"):
             raise RuntimeError(paint_info.get("error") or "Win32 layered overlay failed to paint.")
@@ -1852,11 +1938,12 @@ class Win32Controller:
         return {
             "drawn": True,
             "painted": True,
+            "shape_id": paint_info.get("shape_id") or shape.shape_id,
             "action": args.action,
             "color": args.color,
             "paint_ms": paint_info.get("paint_ms", 0.0),
             "font_size_used": paint_info.get("font_size_used"),
-            "pixel_bounds": [min(rx1, rx2), min(ry1, ry2), max(rx1, rx2), max(ry1, ry2)],
+            "pixel_bounds": pixel_bounds,
             "active_annotations": paint_info.get("active_annotations", 1),
             "duration_seconds": args.duration_seconds,
         }
@@ -1929,6 +2016,7 @@ class Win32Controller:
         if show_ripple:
             self.overlay.pulse_click_ripple(monitor, px, py)
 
+        self._assert_not_elevated_target(px=px, py=py)
         _move_dur, click_delay, _steps = self._pacing_timings()
         previous = POINT(0, 0)
         restore_pointer = pixel_target is not None and bool(user32.GetCursorPos(ctypes.byref(previous)))
@@ -1975,6 +2063,8 @@ class Win32Controller:
         attach_thread_to_input_desktop()
         monitor = self.screen.get_monitor(args.monitor_index)
         p1x, p1y = normalized_to_pixel(args.x1, args.y1, monitor)
+        if args.drag:
+            self._assert_not_elevated_target(px=p1x, py=p1y)
 
         with self._input_lock:
             self._assert_input_fence()
@@ -2082,6 +2172,7 @@ class Win32Controller:
             pid_v = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(active_hwnd, ctypes.byref(pid_v))
             active_proc = self._get_process_name(int(pid_v.value)).lower()
+            self._assert_not_elevated_target(hwnd=active_hwnd)
 
         # Fast path: atomic clipboard-paste typing for >= 24 chars (~25ms instead of 400-800ms)
         if target is None and args.use_clipboard_paste and self._action_speed != "deliberate" and len(args.text) >= 24 and active_proc not in _CONSOLE_PROCESS_NAMES:
@@ -2156,6 +2247,9 @@ class Win32Controller:
 
     def keyboard_hotkey(self, args: KeyboardHotkeyArgs) -> dict[str, Any]:
         self._assert_input_fence()
+        active_hwnd = self._get_active_hwnd()
+        if active_hwnd:
+            self._assert_not_elevated_target(hwnd=active_hwnd)
         vks: list[int] = []
         for token in args.keys:
             vk = VK_MAP.get(token)

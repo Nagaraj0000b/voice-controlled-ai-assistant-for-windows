@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApprovalStrip } from './components/ApprovalStrip';
 import { CommandSheet, type SheetTab } from './components/CommandSheet';
 import { PillBar } from './components/PillBar';
-import { LiveAudioEngine } from './lib/audioEngine';
+import { LiveAudioEngine, MicPreBuffer } from './lib/audioEngine';
 import {
   WindowsBridgeClient,
   type MonitorInfo,
@@ -247,6 +247,7 @@ export function App() {
   memoryItemsRef.current = memoryItems;
 
   const micRmsRef = useRef(0);
+  const micPreBufferRef = useRef(new MicPreBuffer(3));
   const speakerRmsRef = useRef(0);
   const isSpeakingRef = useRef(false);
 
@@ -399,6 +400,7 @@ export function App() {
     setPendingApprovals([]);
 
     audioRef.current?.flushPlayback();
+    micPreBufferRef.current.clear();
     void audioRef.current?.stop();
     geminiRef.current?.disconnect();
     pttActiveRef.current = false;
@@ -415,7 +417,10 @@ export function App() {
     setMicMuted((prev) => {
       const next = !prev;
       audioRef.current?.setMuted(next);
-      if (next) geminiRef.current?.sendAudioStreamEnd();
+      if (next) {
+        micPreBufferRef.current.clear();
+        geminiRef.current?.sendAudioStreamEnd();
+      }
       return next;
     });
   }, []);
@@ -449,6 +454,7 @@ export function App() {
     setPttActive(false);
     setMicMuted(true);
     audioRef.current?.setMuted(true);
+    micPreBufferRef.current.clear();
     geminiRef.current?.sendAudioStreamEnd();
   }, []);
 
@@ -1059,23 +1065,36 @@ export function App() {
     const audio = new LiveAudioEngine({
       onMicChunk: (b64, rms) => {
         micRmsRef.current = rms;
-        if (micMutedRef.current) return;
+        if (micMutedRef.current) {
+          micPreBufferRef.current.clear();
+          return;
+        }
         // Approval speech is routed into our dedicated local-VAD Gemini audio classifier
         // instead of Gemini Live so spoken confirmations NEVER trigger toolCallCancellation.
         if (activeVoiceApprovalRef.current) {
+          micPreBufferRef.current.clear();
           voiceApprovalCtrlRef.current?.pushMicChunk(b64, rms);
           return;
         }
         // While Computer Use is actively operating the desktop, gate quiet room noise/clicks
         // so accidental 1-word transcripts ("Vale.") don't trigger Live toolCallCancellation,
-        // while intentional spoken interruptions (rms >= 0.028) still pass through cleanly.
+        // while keeping a 96 ms ring pre-buffer so speech onset ("Stop!", "Wait…") is never clipped.
         if (computerUseActiveRef.current) {
           const now = Date.now();
+          const wasGated = now > cuSpeechHoldUntilRef.current;
           if (rms >= 0.028) {
             cuSpeechHoldUntilRef.current = now + 550;
-          } else if (now > cuSpeechHoldUntilRef.current) {
+            if (wasGated) {
+              for (const buffered of micPreBufferRef.current.drain()) {
+                geminiRef.current?.sendAudioChunk(buffered.base64, buffered.rms);
+              }
+            }
+          } else if (wasGated) {
+            micPreBufferRef.current.push({ base64: b64, rms });
             return;
           }
+        } else if (micPreBufferRef.current.size > 0) {
+          micPreBufferRef.current.clear();
         }
         geminiRef.current?.sendAudioChunk(b64, rms);
       },
@@ -1202,11 +1221,13 @@ export function App() {
     setMicMuted(startMuted);
 
     const activeWin = windowsRef.current.find((w) => w.is_active);
+    const activeMon = monitors.find((m) => m.index === selectedMonitor) ?? monitors[0];
     const openTitles = windowsRef.current
       .slice(0, 6)
       .map((w) => `${w.title} (${w.process_name})`)
       .join(', ');
     const desktopCtx = [
+      activeMon ? `Monitor ${activeMon.index}: ${activeMon.width}x${activeMon.height}` : null,
       activeWin ? `Active: "${activeWin.title}" (${activeWin.process_name})` : 'No active window',
       openTitles ? `Open: [${openTitles}]` : null,
       volumeRef.current !== null ? `Volume: ${volumeRef.current}%` : null,
@@ -1240,7 +1261,15 @@ export function App() {
     };
 
     try {
-      await Promise.all([audioRef.current!.start(startMuted), supplyCredential()]);
+      const briefPromise =
+        activeWin?.process_name && bridgeRef.current?.isConnected()
+          ? bridgeRef.current.getMemoryBrief({ appProcess: activeWin.process_name }).catch(() => null)
+          : Promise.resolve(null);
+      const [, , initialBrief] = await Promise.all([
+        audioRef.current!.start(startMuted),
+        supplyCredential(),
+        briefPromise,
+      ]);
 
       await geminiRef.current!.connect({
         getCredential: supplyCredential,
@@ -1256,7 +1285,7 @@ export function App() {
         preferredLanguageCode: preferencesRef.current.preferred_language_code,
         preferredLanguageLabel: preferencesRef.current.preferred_language_label,
         customInstructions: preferencesRef.current.custom_instructions,
-        memoryContext: buildLiveMemorySnippet(memoryItemsRef.current),
+        memoryContext: initialBrief?.brief || buildLiveMemorySnippet(memoryItemsRef.current),
       });
 
       // Handle early release if user tapped & released Right Alt + , while connecting
@@ -1294,6 +1323,7 @@ export function App() {
       setScreenStreamActive(false);
     }
     setActiveToolVerb(null);
+    micPreBufferRef.current.clear();
     geminiRef.current?.disconnect();
     void audioRef.current?.stop();
     micRmsRef.current = 0;

@@ -28,7 +28,7 @@ from .outcomes import scrub_sensitive_text
 LOG_DIR = Path(__file__).resolve().parents[1] / "logs"
 LOG_FILE = LOG_DIR / "cu.jsonl"
 FIXTURE_LOG_FILE = LOG_DIR / "cu_fixture.jsonl"
-BUILD_ID = "1.4.0"
+BUILD_ID = "1.5.0"
 MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 MAX_BACKUPS = 4
 RETENTION_SECONDS = 7 * 24 * 3600  # 7 days

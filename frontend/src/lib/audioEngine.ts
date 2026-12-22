@@ -46,6 +46,66 @@ export interface AudioEngineCallbacks {
   onSpeakerLevel: (rms: number, speaking: boolean) => void;
 }
 
+export interface BufferedMicChunk {
+  /** Base64-encoded 16 kHz 16-bit LE mono PCM audio chunk. */
+  base64: string;
+  /** Root-mean-square amplitude (0..1) computed by the AudioWorklet. */
+  rms: number;
+}
+
+/**
+ * Bounded FIFO ring buffer preserving the last `maxChunks` (default 3 × 32 ms = 96 ms)
+ * of gated microphone PCM audio so speech onset syllables ("Stop!", "Wait…") are never
+ * clipped when the Computer Use noise gate opens.
+ */
+export class MicPreBuffer {
+  private readonly maxChunks: number;
+  private buffer: BufferedMicChunk[] = [];
+
+  /**
+   * Create a new `MicPreBuffer`.
+   *
+   * @param maxChunks - Maximum number of chunks retained (clamped to `>= 1`).
+   */
+  constructor(maxChunks = 3) {
+    this.maxChunks = Math.max(1, Math.floor(maxChunks));
+  }
+
+  /** Number of chunks currently buffered. */
+  get size(): number {
+    return this.buffer.length;
+  }
+
+  /**
+   * Append a mic chunk, evicting the oldest entry if the ring is full.
+   *
+   * @param chunk - PCM chunk and RMS energy pair.
+   */
+  push(chunk: BufferedMicChunk): void {
+    if (this.buffer.length >= this.maxChunks) {
+      this.buffer.shift();
+    }
+    this.buffer.push(chunk);
+  }
+
+  /**
+   * Return all buffered chunks in FIFO chronological order and clear the ring.
+   *
+   * @returns Chronological array of buffered PCM chunks.
+   */
+  drain(): BufferedMicChunk[] {
+    if (this.buffer.length === 0) return [];
+    const out = this.buffer;
+    this.buffer = [];
+    return out;
+  }
+
+  /** Discard all buffered chunks immediately. */
+  clear(): void {
+    this.buffer.length = 0;
+  }
+}
+
 /**
  * Manages full-duplex Web Audio contexts and custom AudioWorklet nodes.
  */

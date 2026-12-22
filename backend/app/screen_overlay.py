@@ -751,7 +751,81 @@ class ScreenOverlayService:
         self._last_paint_ok: bool = False
         self._last_paint_ms: float = 0.0
         self._last_paint_error: str | None = None
+        self._capture_excluded: bool = False
+        self._capture_exclusion_error: str | None = None
+        self._dib_screen_dc: Any = None
+        self._dib_mem_dc: Any = None
+        self._dib_hbmp: Any = None
+        self._dib_old_obj: Any = None
+        self._dib_bits_ptr: ctypes.c_void_p = ctypes.c_void_p(0)
+        self._dib_size: tuple[int, int] = (0, 0)
         self._wndproc_ref: Any = None
+
+    def capture_exclusion_status(self) -> dict[str, Any]:
+        """Return whether the overlay is verified excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`)."""
+        with self._lock:
+            return {
+                "capture_excluded": self._capture_excluded,
+                "error": self._capture_exclusion_error,
+            }
+
+    def _release_dib(self) -> None:
+        """Free any cached GDI DIBSection and memory DC owned by the overlay thread."""
+        if self._dib_mem_dc and self._dib_old_obj:
+            gdi32.SelectObject(self._dib_mem_dc, self._dib_old_obj)
+            self._dib_old_obj = None
+        if self._dib_hbmp:
+            gdi32.DeleteObject(self._dib_hbmp)
+            self._dib_hbmp = None
+        if self._dib_mem_dc:
+            gdi32.DeleteDC(self._dib_mem_dc)
+            self._dib_mem_dc = None
+        if self._dib_screen_dc:
+            user32.ReleaseDC(None, self._dib_screen_dc)
+            self._dib_screen_dc = None
+        self._dib_bits_ptr = ctypes.c_void_p(0)
+        self._dib_size = (0, 0)
+
+    def _ensure_dib(self, width: int, height: int) -> bool:
+        """Create or reuse the full-monitor 32-bpp top-down DIBSection on the overlay thread."""
+        target_size = (int(width), int(height))
+        if (
+            self._dib_size == target_size
+            and self._dib_screen_dc
+            and self._dib_mem_dc
+            and self._dib_hbmp
+            and self._dib_bits_ptr.value
+        ):
+            return True
+        self._release_dib()
+        screen_dc = user32.GetDC(None)
+        if not screen_dc:
+            return False
+        mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+        if not mem_dc:
+            user32.ReleaseDC(None, screen_dc)
+            return False
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = target_size[0]
+        bmi.bmiHeader.biHeight = -target_size[1]  # top-down DIB
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = BI_RGB
+        bits_ptr = ctypes.c_void_p(0)
+        hbmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0)
+        if not hbmp or not bits_ptr.value:
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(None, screen_dc)
+            return False
+        old_obj = gdi32.SelectObject(mem_dc, hbmp)
+        self._dib_screen_dc = screen_dc
+        self._dib_mem_dc = mem_dc
+        self._dib_hbmp = hbmp
+        self._dib_old_obj = old_obj
+        self._dib_bits_ptr = bits_ptr
+        self._dib_size = target_size
+        return True
 
     def set_theme(
         self,
@@ -938,7 +1012,17 @@ class ScreenOverlayService:
         self._hwnd = int(hwnd) if hwnd else None
         if self._hwnd:
             # The agent must observe application pixels, not its own cursor or annotations.
-            user32.SetWindowDisplayAffinity(self._hwnd, 0x00000011)  # WDA_EXCLUDEFROMCAPTURE
+            ctypes.set_last_error(0)
+            excluded_ok = bool(user32.SetWindowDisplayAffinity(self._hwnd, 0x00000011))  # WDA_EXCLUDEFROMCAPTURE
+            with self._lock:
+                self._capture_excluded = excluded_ok
+                if excluded_ok:
+                    self._capture_exclusion_error = None
+                else:
+                    err_code = ctypes.get_last_error()
+                    self._capture_exclusion_error = (
+                        f"Could not exclude overlay drawing from capture (Win32 error {err_code})."
+                    )
             user32.SetTimer(self._hwnd, TIMER_PRUNE_ID, 250, None)
             user32.SetTimer(self._hwnd, TIMER_HOVER_ID, 50, None)
         self._ready.set()
@@ -952,6 +1036,7 @@ class ScreenOverlayService:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            self._release_dib()
             if self._hwnd:
                 user32.KillTimer(self._hwnd, TIMER_PRUNE_ID)
                 user32.KillTimer(self._hwnd, TIMER_HOVER_ID)
@@ -999,65 +1084,44 @@ class ScreenOverlayService:
         img = render_overlay_rgba(mon.width, mon.height, shapes, hovered_shape_id=hovered, agent_cursor=cursor)
         bgra = _rgba_to_premultiplied_bgra(img)
 
-        screen_dc = user32.GetDC(None)
-        mem_dc = gdi32.CreateCompatibleDC(screen_dc)
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = mon.width
-        bmi.bmiHeader.biHeight = -mon.height  # top-down DIB
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-
-        bits_ptr = ctypes.c_void_p(0)
-        hbmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0)
-        if not hbmp or not bits_ptr.value:
-            gdi32.DeleteDC(mem_dc)
-            user32.ReleaseDC(None, screen_dc)
+        if not self._ensure_dib(mon.width, mon.height):
             self._last_paint_ok = False
             self._last_paint_error = "CreateDIBSection failed."
             return False
 
-        old_obj = gdi32.SelectObject(mem_dc, hbmp)
         ok = False
-        try:
-            ctypes.memmove(bits_ptr.value, bgra, len(bgra))
-            pt_dst = POINT(mon.left, mon.top)
-            sz = SIZE(mon.width, mon.height)
-            pt_src = POINT(0, 0)
-            blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+        ctypes.memmove(self._dib_bits_ptr.value, bgra, len(bgra))
+        pt_dst = POINT(mon.left, mon.top)
+        sz = SIZE(mon.width, mon.height)
+        pt_src = POINT(0, 0)
+        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
 
-            ctypes.set_last_error(0)
-            ok = bool(
-                user32.UpdateLayeredWindow(
-                    self._hwnd,
-                    screen_dc,
-                    ctypes.byref(pt_dst),
-                    ctypes.byref(sz),
-                    mem_dc,
-                    ctypes.byref(pt_src),
-                    0,
-                    ctypes.byref(blend),
-                    ULW_ALPHA,
-                )
+        ctypes.set_last_error(0)
+        ok = bool(
+            user32.UpdateLayeredWindow(
+                self._hwnd,
+                self._dib_screen_dc,
+                ctypes.byref(pt_dst),
+                ctypes.byref(sz),
+                self._dib_mem_dc,
+                ctypes.byref(pt_src),
+                0,
+                ctypes.byref(blend),
+                ULW_ALPHA,
             )
-            err_code = ctypes.get_last_error() if not ok else 0
-            if ok:
-                user32.SetWindowPos(
-                    self._hwnd, HWND_TOPMOST, mon.left, mon.top, mon.width, mon.height, SWP_NOACTIVATE | SWP_SHOWWINDOW
-                )
-                user32.ShowWindow(self._hwnd, SW_SHOWNOACTIVATE)
-                self._last_paint_error = None
-            else:
-                self._last_paint_error = f"UpdateLayeredWindow failed (Win32 error {err_code})."
-            self._last_paint_ok = ok
-            self._last_paint_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            return ok
-        finally:
-            gdi32.SelectObject(mem_dc, old_obj)
-            gdi32.DeleteObject(hbmp)
-            gdi32.DeleteDC(mem_dc)
-            user32.ReleaseDC(None, screen_dc)
+        )
+        err_code = ctypes.get_last_error() if not ok else 0
+        if ok:
+            user32.SetWindowPos(
+                self._hwnd, HWND_TOPMOST, mon.left, mon.top, mon.width, mon.height, SWP_NOACTIVATE | SWP_SHOWWINDOW
+            )
+            user32.ShowWindow(self._hwnd, SW_SHOWNOACTIVATE)
+            self._last_paint_error = None
+        else:
+            self._last_paint_error = f"UpdateLayeredWindow failed (Win32 error {err_code})."
+        self._last_paint_ok = ok
+        self._last_paint_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return ok
 
     def add_shape(self, monitor: MonitorInfo, shape: OverlayShape, wait_for_paint: bool = True) -> dict[str, Any]:
         """Queue a shape on `monitor` with a unique paint generation ID and per-request acknowledgment."""
@@ -1102,13 +1166,118 @@ class ScreenOverlayService:
                 }
             return {
                 "painted": bool(res["painted"]),
+                "shape_id": shape.shape_id,
                 "paint_generation": gen,
                 "active_annotations": count,
                 "paint_ms": res["paint_ms"],
                 "font_size_used": shape.rendered_font_size,
                 "error": res["error"],
             }
-        return {"painted": True, "paint_generation": gen, "active_annotations": count, "paint_ms": 0.0}
+        return {
+            "painted": True,
+            "shape_id": shape.shape_id,
+            "paint_generation": gen,
+            "active_annotations": count,
+            "paint_ms": 0.0,
+        }
+
+    def add_shapes(
+        self,
+        monitor: MonitorInfo,
+        shapes: list[OverlayShape],
+        wait_for_paint: bool = True,
+    ) -> dict[str, Any]:
+        """Append multiple shapes on `monitor` and trigger ONE single layered repaint."""
+        if not shapes:
+            return {"painted": True, "shape_ids": [], "active_annotations": self.active_count(), "paint_ms": 0.0}
+        self._ensure_started()
+        wait_ev = threading.Event() if wait_for_paint else None
+        shape_ids: list[str] = []
+        with self._lock:
+            self._monitor = monitor
+            for sh in shapes:
+                if not sh.shape_id:
+                    self._shape_seq += 1
+                    sh.shape_id = f"sh_{self._shape_seq}"
+                shape_ids.append(sh.shape_id)
+                self._shapes.append(sh)
+            count = len(self._shapes)
+            self._paint_gen += 1
+            gen = self._paint_gen
+            if wait_ev is not None:
+                self._paint_waiters[gen] = wait_ev
+
+        if not self._hwnd:
+            with self._lock:
+                self._paint_waiters.pop(gen, None)
+            return {
+                "painted": False,
+                "shape_ids": shape_ids,
+                "paint_generation": gen,
+                "active_annotations": count,
+                "paint_ms": 0.0,
+                "error": "Overlay window failed to start on this desktop session.",
+            }
+
+        self._queue_redraw()
+        if wait_ev is not None:
+            completed = wait_ev.wait(timeout=1.5)
+            with self._lock:
+                self._paint_waiters.pop(gen, None)
+                res = self._paint_results.pop(gen, None)
+            if not completed or not res:
+                return {
+                    "painted": False,
+                    "shape_ids": shape_ids,
+                    "paint_generation": gen,
+                    "active_annotations": count,
+                    "paint_ms": 1500.0,
+                    "error": "Timed out waiting for overlay paint acknowledgment.",
+                }
+            return {
+                "painted": bool(res["painted"]),
+                "shape_ids": shape_ids,
+                "paint_generation": gen,
+                "active_annotations": count,
+                "paint_ms": res["paint_ms"],
+                "error": res["error"],
+            }
+        return {"painted": True, "shape_ids": shape_ids, "paint_generation": gen, "active_annotations": count, "paint_ms": 0.0}
+
+    def remove_shape(self, shape_id: str, wait_for_paint: bool = True) -> dict[str, Any]:
+        """Remove a single annotation matching `shape_id` and repaint if found."""
+        target = (shape_id or "").strip()
+        if not target:
+            return {"removed": False, "shape_id": "", "active_annotations": self.active_count(), "paint_ms": 0.0}
+        wait_ev = threading.Event() if wait_for_paint else None
+        with self._lock:
+            before = len(self._shapes)
+            self._shapes = [s for s in self._shapes if s.shape_id != target]
+            removed = len(self._shapes) < before
+            if self._hovered_shape_id == target:
+                self._hovered_shape_id = None
+            count = len(self._shapes)
+            if removed:
+                self._paint_gen += 1
+                gen = self._paint_gen
+                if wait_ev is not None and self._hwnd:
+                    self._paint_waiters[gen] = wait_ev
+            else:
+                gen = self._paint_gen
+        if removed and self._hwnd:
+            self._queue_redraw()
+            if wait_ev is not None:
+                wait_ev.wait(timeout=1.0)
+                with self._lock:
+                    self._paint_waiters.pop(gen, None)
+                    res = self._paint_results.pop(gen, None)
+                return {
+                    "removed": True,
+                    "shape_id": target,
+                    "active_annotations": count,
+                    "paint_ms": res["paint_ms"] if res else 0.0,
+                }
+        return {"removed": removed, "shape_id": target, "active_annotations": count, "paint_ms": 0.0}
 
     def pulse_click_ripple(self, monitor: MonitorInfo, px: int, py: int) -> None:
         """Display a subtle non-blocking 320 ms visual ripple at `(px, py)` whenever Gemini clicks."""

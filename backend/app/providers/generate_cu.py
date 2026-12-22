@@ -33,6 +33,12 @@ _THINKING_MAP: dict[str, types.ThinkingLevel] = {
     "high": types.ThinkingLevel.HIGH,
 }
 
+_MEDIA_RESOLUTION_MAP: dict[str, types.MediaResolution] = {
+    "low": types.MediaResolution.MEDIA_RESOLUTION_LOW,
+    "medium": types.MediaResolution.MEDIA_RESOLUTION_MEDIUM,
+    "high": types.MediaResolution.MEDIA_RESOLUTION_HIGH,
+}
+
 
 def parse_gc_response(
     reply: Any,
@@ -232,12 +238,20 @@ class GenerateContentComputerUseProvider(ComputerUseProvider):
             if profile.thinking_level and profile.thinking_level.lower() in _THINKING_MAP
             else None
         )
-        self._config = types.GenerateContentConfig(
-            system_instruction=profile.system_instruction,
-            tools=tools,
-            thinking_config=thinking_cfg,
-            temperature=profile.temperature,
+        media_res = (
+            _MEDIA_RESOLUTION_MAP.get(profile.media_resolution.lower())
+            if profile.media_resolution
+            else None
         )
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": profile.system_instruction,
+            "tools": tools,
+            "thinking_config": thinking_cfg,
+            "temperature": profile.temperature,
+        }
+        if media_res is not None:
+            cfg_kwargs["media_resolution"] = media_res
+        self._config = types.GenerateContentConfig(**cfg_kwargs)
         self._history = [
             types.Content(
                 role="user",

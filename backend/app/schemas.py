@@ -556,7 +556,11 @@ class DrawOnScreenArgs(BaseModel):
         "line",
         "freehand",
         "clear",
+        "erase",
+        "batch",
     ]
+    shape_id: str | None = Field(default=None, max_length=64)
+    items: list[dict[str, Any]] | None = Field(default=None, max_length=12)
     x: int | None = Field(default=None, ge=0, le=1000)
     y: int | None = Field(default=None, ge=0, le=1000)
     x2: int | None = Field(default=None, ge=0, le=1000)
@@ -770,10 +774,11 @@ class ScreenStreamConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     monitor_index: int = Field(default=1, ge=1, le=16)
-    fps: float = Field(default=1.0, ge=0.2, le=3.0)
+    fps: float = Field(default=1.0, ge=0.2, le=4.0)
     max_width: int = Field(default=960, ge=512, le=1280)
     jpeg_quality: int = Field(default=62, ge=40, le=90)
     skip_if_unchanged: bool = Field(default=True)
+    adaptive_fps: bool = Field(default=True)
 
 
 class ToolExecutionRequest(BaseModel):
