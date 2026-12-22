@@ -150,7 +150,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.3.2"
+BRIDGE_VERSION = "1.4.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -173,6 +173,7 @@ class BridgeRuntime:
             on_preempt=self._handle_user_preempt,
             on_resume=self._handle_user_resume,
             on_double_esc=self._handle_double_esc,
+            on_shortcut=self._handle_global_hotkey,
             mouse_cooldown_ms=750,
             auto_resume_keyboard=True,
         )
@@ -2659,6 +2660,8 @@ async def control_websocket(websocket: WebSocket) -> None:
         for task in list(tool_tasks):
             task.cancel()
         runtime.clients.discard(websocket)
+        if not runtime.clients:
+            runtime.arbiter.release_ptt_if_held()
 
 
 if (FRONTEND_DIST_DIR / "assets").is_dir():

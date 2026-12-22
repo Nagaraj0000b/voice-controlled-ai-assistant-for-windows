@@ -4,10 +4,12 @@
  * (0 React re-renders during speech), and instant mic/vision/play/expand actions.
  */
 
-import { ChevronDown, ChevronUp, Eye, Mic, MicOff, OctagonX, Play, RotateCcw, Square, X } from 'lucide-react';
-import { useEffect, useRef, type MutableRefObject } from 'react';
+import { ChevronDown, ChevronUp, Eye, GripVertical, Mic, MicOff, OctagonX, Play, RotateCcw, Square, X } from 'lucide-react';
+import { useEffect, useRef, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react';
 import type { ConnectionState } from '../lib/geminiLiveClient';
 import type { UserPreemptState } from '../types/app';
+
+export const PILL_DRAG_THRESHOLD_PX = 4;
 
 export interface PillBarProps {
   connectionState: ConnectionState;
@@ -18,6 +20,8 @@ export interface PillBarProps {
   bridgeConnected: boolean;
   hasApiKey: boolean;
   micMuted: boolean;
+  triggerMode?: 'vad' | 'ptt';
+  pttActive?: boolean;
   isSpeakingRef: MutableRefObject<boolean>;
   micRmsRef: MutableRefObject<number>;
   speakerRmsRef: MutableRefObject<number>;
@@ -28,6 +32,8 @@ export interface PillBarProps {
   emergencyStopped: boolean;
   onStartStop: () => void;
   onToggleMute: () => void;
+  onPttDown?: () => void;
+  onPttUp?: () => void;
   onToggleVision: () => void;
   onToggleExpand: () => void;
   onOpenSetup: () => void;
@@ -48,6 +54,8 @@ export function PillBar({
   bridgeConnected,
   hasApiKey,
   micMuted,
+  triggerMode = 'vad',
+  pttActive = false,
   isSpeakingRef,
   micRmsRef,
   speakerRmsRef,
@@ -58,6 +66,8 @@ export function PillBar({
   emergencyStopped,
   onStartStop,
   onToggleMute,
+  onPttDown,
+  onPttUp,
   onToggleVision,
   onToggleExpand,
   onOpenSetup,
@@ -67,8 +77,18 @@ export function PillBar({
   onHidePill,
 }: PillBarProps) {
   const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    dragging: boolean;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
   const isLive = connectionState === 'live' || connectionState === 'resuming';
   const isConnecting = connectionState === 'connecting';
+  const isPttMode = triggerMode === 'ptt';
 
   useEffect(() => {
     let rafId = 0;
@@ -127,12 +147,13 @@ export function PillBar({
       return preemptState.requiresExplicitResume ? 'Paused · You typed' : 'Paused · You took control';
     }
     if (connectionState === 'error') return 'Error';
-    if (isConnecting) return 'Connecting';
+    if (isConnecting) return pttActive ? 'PTT Connecting…' : 'Connecting';
     if (connectionState === 'resuming') return 'Resuming';
     if (activeToolVerb) return activeToolVerb;
+    if (pttActive) return 'Listening · PTT';
     if (isLive) {
       if (interactionStatus === 'IN_PROGRESS') return 'Thinking…';
-      if (micMuted) return 'Muted (Ctrl+D)';
+      if (micMuted) return isPttMode ? 'Hold RAlt+,' : 'Muted (Ctrl+D)';
       if (ttfaMs !== null) return `${ttfaMs}ms`;
       if (lastToolMs !== null) return `${lastToolMs}ms`;
       return 'Live';
@@ -142,19 +163,107 @@ export function PillBar({
     return 'Gemini Live';
   })();
 
+  /**
+   * Handle pointer drag-vs-click on the Pill status surface:
+   * movement > 4 px drags the Electron window cleanly; short click expands/collapses.
+   */
+  const handleStatusPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 || !window.pillBridge?.isElectron) return;
+    suppressClickRef.current = false;
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.screenX,
+      startY: e.screenY,
+      lastX: e.screenX,
+      lastY: e.screenY,
+      dragging: false,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+  };
+
+  const handleStatusPointerMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const st = dragRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    const totalDx = e.screenX - st.startX;
+    const totalDy = e.screenY - st.startY;
+    if (!st.dragging && Math.hypot(totalDx, totalDy) >= PILL_DRAG_THRESHOLD_PX) {
+      st.dragging = true;
+      suppressClickRef.current = true;
+      if (window.pillBridge?.dragStart) {
+        void window.pillBridge.dragStart();
+      }
+    }
+    if (st.dragging) {
+      if (window.pillBridge?.dragMove) {
+        void window.pillBridge.dragMove();
+      } else {
+        const dx = e.screenX - st.lastX;
+        const dy = e.screenY - st.lastY;
+        if (dx !== 0 || dy !== 0) void window.pillBridge?.moveBy(dx, dy);
+      }
+      st.lastX = e.screenX;
+      st.lastY = e.screenY;
+    }
+  };
+
+  const handleStatusPointerEnd = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const st = dragRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    if (st.dragging && window.pillBridge?.dragEnd) {
+      void window.pillBridge.dragEnd();
+    }
+    dragRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {}
+  };
+
+  const micTooltip = isPttMode
+    ? 'Hold to talk (Right Alt + ,) · Right Alt + . toggles session'
+    : isLive
+      ? 'Mute / unmute (Ctrl+Shift+Space) · Hold Right Alt + , for PTT'
+      : 'Start Live session · Hold Right Alt + , for PTT · Right Alt + . toggles session';
+
   return (
     <div
-      className={`group pill-drag pill-surface flex h-[48px] w-[364px] items-center justify-between gap-2 rounded-full px-3 ${
-        preemptState.preempted ? 'ring-1 ring-amber-400/50' : ''
+      className={`group pill-drag pill-surface flex h-[48px] w-[364px] items-center justify-between gap-1.5 rounded-full px-2.5 ${
+        pttActive
+          ? 'ring-1 ring-emerald-400/75'
+          : preemptState.preempted
+            ? 'ring-1 ring-amber-400/50'
+            : ''
       }`}
     >
+      <div
+        className="pill-drag flex h-7 w-4 shrink-0 cursor-grab items-center justify-center text-zinc-500 transition hover:text-zinc-200 active:cursor-grabbing"
+        title="Drag to move Pill"
+        aria-label="Drag handle"
+      >
+        <GripVertical className="h-3.5 w-3.5" />
+      </div>
+
       <button
         type="button"
-        onClick={!hasApiKey && !isLive ? onOpenSetup : onToggleExpand}
-        className="pill-no-drag flex min-w-0 flex-1 items-center gap-2.5 text-left outline-none"
-        title={expanded ? 'Collapse panel (Ctrl+Shift+L)' : 'Expand panel (Ctrl+Shift+L)'}
+        onPointerDown={handleStatusPointerDown}
+        onPointerMove={handleStatusPointerMove}
+        onPointerUp={handleStatusPointerEnd}
+        onPointerCancel={handleStatusPointerEnd}
+        onClick={() => {
+          if (suppressClickRef.current) {
+            suppressClickRef.current = false;
+            return;
+          }
+          if (!hasApiKey && !isLive) onOpenSetup();
+          else onToggleExpand();
+        }}
+        className="pill-no-drag flex min-w-0 flex-1 cursor-grab items-center gap-2 text-left outline-none active:cursor-grabbing"
+        title={expanded ? 'Drag to move · Click to collapse (Ctrl+Shift+L)' : 'Drag to move · Click to expand (Ctrl+Shift+L)'}
       >
-        <span className={`h-2 w-2 shrink-0 rounded-full ${dotColor}`} />
+        <span className={`h-2 w-2 shrink-0 rounded-full ${pttActive ? 'bg-emerald-400 animate-pulse' : dotColor}`} />
 
         <div className="flex h-4 shrink-0 items-center gap-[2px]" aria-hidden="true">
           {BAR_WEIGHTS.map((_, i) => (
@@ -209,20 +318,50 @@ export function PillBar({
           </button>
         )}
 
-        {isLive && (
-          <button
-            type="button"
-            onClick={onToggleMute}
-            title="Mute / unmute mic (Ctrl+Shift+Space)"
-            className={`flex h-7 w-7 items-center justify-center rounded-full ${
-              micMuted
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            if (!isPttMode || e.button !== 0) return;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+            onPttDown?.();
+          }}
+          onPointerUp={() => {
+            if (isPttMode) onPttUp?.();
+          }}
+          onPointerCancel={() => {
+            if (isPttMode) onPttUp?.();
+          }}
+          onLostPointerCapture={() => {
+            if (isPttMode) onPttUp?.();
+          }}
+          onClick={() => {
+            if (isPttMode) return;
+            if (!hasApiKey && !isLive) {
+              onOpenSetup();
+              return;
+            }
+            if (isLive) onToggleMute();
+            else onStartStop();
+          }}
+          title={micTooltip}
+          aria-label={isPttMode ? 'Push to talk' : 'Microphone toggle'}
+          aria-pressed={pttActive || (isLive && !micMuted)}
+          className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
+            pttActive
+              ? 'bg-emerald-500 text-zinc-950 shadow-[0_0_12px_rgba(16,185,129,0.55)]'
+              : isLive && micMuted
                 ? 'bg-zinc-800 text-amber-400 hover:bg-zinc-700'
-                : 'text-zinc-300 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            {micMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-          </button>
-        )}
+                : isLive
+                  ? 'text-zinc-200 hover:bg-white/10 hover:text-white'
+                  : isPttMode
+                    ? 'bg-zinc-800/80 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200'
+                    : 'text-zinc-400 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          {isLive && micMuted && !pttActive ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+        </button>
 
         <button
           type="button"

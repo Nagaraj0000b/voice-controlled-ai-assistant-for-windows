@@ -6,14 +6,22 @@ import threading
 import time
 
 from app.input_arbiter import (
+    ALTGR_SYNTH_LCTRL_SCANCODE,
     LLKHF_INJECTED,
     LLKHF_LOWER_IL_INJECTED,
     LLMHF_INJECTED,
     LLMHF_LOWER_IL_INJECTED,
     VK_ESCAPE,
+    VK_LCONTROL,
+    VK_OEM_COMMA,
+    VK_OEM_PERIOD,
+    VK_RMENU,
     WM_KEYDOWN,
+    WM_KEYUP,
     WM_LBUTTONDOWN,
     WM_MOUSEMOVE,
+    WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
     InputArbiter,
 )
 
@@ -107,3 +115,84 @@ def test_arbiter_wait_if_preempted_unblocks_on_resume_and_cancel() -> None:
     finally:
         t2.cancel()
         time.sleep(0.01)
+
+
+def test_right_alt_comma_ptt_hold_release_and_suppression() -> None:
+    events: list[str] = []
+    arb = InputArbiter(on_shortcut=events.append)
+    arb.set_agent_active(True)
+
+    # Synthetic AltGr LCtrl prefix must not trigger preemption
+    assert arb.evaluate_key_event(
+        msg=WM_KEYDOWN, vk_code=VK_LCONTROL, flags=0, scan_code=ALTGR_SYNTH_LCTRL_SCANCODE
+    ) == (None, False)
+    assert arb.is_preempted is False
+
+    # Right Alt down should not preempt Computer Use
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_RMENU, flags=0) == (None, False)
+    assert arb.is_preempted is False
+
+    # Holding Right Alt + , fires ptt_down ONCE and swallows , (including auto-repeat)
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_OEM_COMMA, flags=0) == ("ptt_down", True)
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_OEM_COMMA, flags=0) == (None, True)
+    assert arb.is_preempted is False
+
+    # Releasing , fires ptt_up and swallows the matching key-up
+    assert arb.evaluate_key_event(msg=WM_SYSKEYUP, vk_code=VK_OEM_COMMA, flags=0) == ("ptt_up", True)
+    assert arb.evaluate_key_event(msg=WM_KEYUP, vk_code=VK_RMENU, flags=0) == (None, False)
+    assert events == ["ptt_down", "ptt_up"]
+
+
+def test_right_alt_released_before_comma_still_releases_ptt() -> None:
+    events: list[str] = []
+    arb = InputArbiter(on_shortcut=events.append)
+
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_RMENU, flags=0) == (None, False)
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_OEM_COMMA, flags=0) == ("ptt_down", True)
+
+    # Releasing Right Alt first MUST immediately release PTT
+    assert arb.evaluate_key_event(msg=WM_KEYUP, vk_code=VK_RMENU, flags=0) == ("ptt_up", False)
+    # Dangling comma key-up is still swallowed cleanly with no duplicate ptt_up
+    assert arb.evaluate_key_event(msg=WM_KEYUP, vk_code=VK_OEM_COMMA, flags=0) == (None, True)
+    assert events == ["ptt_down", "ptt_up"]
+
+
+def test_right_alt_period_toggles_session_without_preempt() -> None:
+    events: list[str] = []
+    arb = InputArbiter(on_shortcut=events.append)
+    arb.set_agent_active(True)
+
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_RMENU, flags=0) == (None, False)
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_OEM_PERIOD, flags=0) == ("toggle_session", True)
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_OEM_PERIOD, flags=0) == (None, True)
+    assert arb.evaluate_key_event(msg=WM_SYSKEYUP, vk_code=VK_OEM_PERIOD, flags=0) == (None, True)
+    assert arb.evaluate_key_event(msg=WM_KEYUP, vk_code=VK_RMENU, flags=0) == (None, False)
+    assert arb.is_preempted is False
+    assert events == ["toggle_session"]
+
+
+def test_left_alt_and_injected_chords_do_not_trigger_shortcuts() -> None:
+    events: list[str] = []
+    arb = InputArbiter(on_shortcut=events.append)
+
+    # Without VK_RMENU, comma/period pass through normally
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=0xA4, flags=0) == (None, False)  # VK_LMENU
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_OEM_COMMA, flags=0) == (None, False)
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_OEM_PERIOD, flags=0) == (None, False)
+
+    # Injected Right Alt + , must be ignored
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_RMENU, flags=LLKHF_INJECTED) == (None, False)
+    assert arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_OEM_COMMA, flags=LLKHF_INJECTED) == (None, False)
+    assert events == []
+
+
+def test_release_ptt_if_held_safety_helper() -> None:
+    events: list[str] = []
+    arb = InputArbiter(on_shortcut=events.append)
+
+    assert arb.release_ptt_if_held() is False
+    arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_RMENU, flags=0)
+    arb.evaluate_key_event(msg=WM_SYSKEYDOWN, vk_code=VK_OEM_COMMA, flags=0)
+    assert arb.release_ptt_if_held() is True
+    assert arb.release_ptt_if_held() is False
+    assert events == ["ptt_down", "ptt_up"]

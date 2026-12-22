@@ -77,6 +77,78 @@ let anchorX = null;
 let anchorTopY = null;
 let anchorBottomY = null;
 let quitting = false;
+let dragState = null;
+let savePosTimer = null;
+
+const WINDOW_POS_PATH = path.join(app.getPath('userData'), 'window-position.json');
+
+/**
+ * Load persisted window anchor if it is valid and intersects an active display.
+ */
+function loadSavedWindowPosition() {
+  try {
+    if (!fs.existsSync(WINDOW_POS_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(WINDOW_POS_PATH, 'utf8'));
+    if (!raw || typeof raw !== 'object') return;
+    if (raw.dockPosition === 'bottom' || raw.dockPosition === 'top') {
+      dockPosition = raw.dockPosition;
+    }
+    if (
+      raw.userMoved === true &&
+      Number.isFinite(raw.anchorX) &&
+      Number.isFinite(raw.anchorTopY) &&
+      Number.isFinite(raw.anchorBottomY)
+    ) {
+      const display = screen.getDisplayNearestPoint({
+        x: Math.round(raw.anchorX),
+        y: Math.round(raw.anchorTopY),
+      });
+      const wa = display?.workArea;
+      const visibleOnScreen =
+        wa &&
+        raw.anchorX >= wa.x + 16 &&
+        raw.anchorX <= wa.x + wa.width - 16 &&
+        raw.anchorTopY >= wa.y - 24 &&
+        raw.anchorTopY <= wa.y + wa.height - 24;
+      if (visibleOnScreen) {
+        userMoved = true;
+        anchorX = Math.round(raw.anchorX);
+        anchorTopY = Math.round(raw.anchorTopY);
+        anchorBottomY = Math.round(raw.anchorBottomY);
+      }
+    }
+  } catch {
+    // Ignore malformed or missing position state
+  }
+}
+
+/**
+ * Persist current window anchor to userData JSON (best-effort atomic write).
+ */
+function saveWindowPositionNow() {
+  if (savePosTimer) {
+    clearTimeout(savePosTimer);
+    savePosTimer = null;
+  }
+  try {
+    fs.mkdirSync(path.dirname(WINDOW_POS_PATH), { recursive: true });
+    const payload = {
+      userMoved: Boolean(userMoved),
+      anchorX,
+      anchorTopY,
+      anchorBottomY,
+      dockPosition,
+    };
+    fs.writeFileSync(WINDOW_POS_PATH, JSON.stringify(payload), 'utf8');
+  } catch {
+    // Non-fatal
+  }
+}
+
+function scheduleSaveWindowPosition() {
+  if (savePosTimer) clearTimeout(savePosTimer);
+  savePosTimer = setTimeout(saveWindowPositionNow, 250);
+}
 
 // Ensure only one floating Pill runs at a time
 const gotLock = app.requestSingleInstanceLock();
@@ -381,11 +453,14 @@ async function restartBackendManually() {
 }
 
 function computeTargetBounds() {
-  const display = screen.getPrimaryDisplay();
+  const hasSavedAnchor = userMoved && anchorX !== null && anchorTopY !== null;
+  const display = hasSavedAnchor
+    ? screen.getDisplayNearestPoint({ x: Math.round(anchorX), y: Math.round(anchorTopY) })
+    : screen.getPrimaryDisplay();
   const wa = display.workArea;
   const size = isExpanded ? EXPANDED_SIZE : isAlertMode ? ALERT_SIZE : PILL_SIZE;
 
-  let centerX = userMoved && anchorX !== null ? anchorX : Math.round(wa.x + wa.width / 2);
+  const centerX = userMoved && anchorX !== null ? anchorX : Math.round(wa.x + wa.width / 2);
   let x = Math.round(centerX - size.width / 2);
   x = Math.max(wa.x + 8, Math.min(wa.x + wa.width - size.width - 8, x));
 
@@ -413,6 +488,7 @@ function resetPillPosition() {
   anchorX = null;
   anchorTopY = null;
   anchorBottomY = null;
+  saveWindowPositionNow();
   applyWindowSize();
   if (mainWindow) mainWindow.show();
 }
@@ -509,7 +585,7 @@ function createWindow() {
     }
   });
 
-  // Remember user-dragged position for anchored expansion/collapse
+  // Remember user-dragged position for anchored expansion/collapse and restarts
   let moveTimer = null;
   mainWindow.on('move', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -521,6 +597,7 @@ function createWindow() {
       anchorX = Math.round(b.x + b.width / 2);
       anchorTopY = b.y;
       anchorBottomY = b.y + b.height;
+      scheduleSaveWindowPosition();
     }, 120);
   });
 
@@ -684,13 +761,50 @@ function registerIpc() {
 
   ipcMain.handle('pill:set-dock', (event, pos) => {
     if (!isTrustedIpcSender(event)) return { dock: dockPosition };
-    dockPosition = pos === 'bottom' ? 'bottom' : 'top';
-    userMoved = false;
-    anchorX = null;
-    anchorTopY = null;
-    anchorBottomY = null;
-    applyWindowSize();
+    const nextDock = pos === 'bottom' ? 'bottom' : 'top';
+    // Only reset saved user position on an explicit dock-edge change (not initial mount sync).
+    if (nextDock !== dockPosition) {
+      dockPosition = nextDock;
+      userMoved = false;
+      anchorX = null;
+      anchorTopY = null;
+      anchorBottomY = null;
+      saveWindowPositionNow();
+      applyWindowSize();
+    }
     return { dock: dockPosition };
+  });
+
+  ipcMain.handle('pill:drag-start', (event) => {
+    if (!isTrustedIpcSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    const cursor = screen.getCursorScreenPoint();
+    const bounds = mainWindow.getBounds();
+    dragState = {
+      startCursorX: cursor.x,
+      startCursorY: cursor.y,
+      startWinX: bounds.x,
+      startWinY: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+    };
+  });
+
+  ipcMain.handle('pill:drag-move', (event) => {
+    if (!isTrustedIpcSender(event) || !dragState || !mainWindow || mainWindow.isDestroyed()) return;
+    const cursor = screen.getCursorScreenPoint();
+    const nx = Math.round(dragState.startWinX + (cursor.x - dragState.startCursorX));
+    const ny = Math.round(dragState.startWinY + (cursor.y - dragState.startCursorY));
+    mainWindow.setPosition(nx, ny, false);
+    userMoved = true;
+    anchorX = Math.round(nx + dragState.width / 2);
+    anchorTopY = ny;
+    anchorBottomY = ny + dragState.height;
+  });
+
+  ipcMain.handle('pill:drag-end', (event) => {
+    if (!isTrustedIpcSender(event)) return;
+    dragState = null;
+    saveWindowPositionNow();
   });
 
   ipcMain.handle('pill:move-by', (event, dx, dy) => {
@@ -703,6 +817,7 @@ function registerIpc() {
     anchorX = Math.round(nx + b.width / 2);
     anchorTopY = ny;
     anchorBottomY = ny + b.height;
+    scheduleSaveWindowPosition();
   });
 
   ipcMain.handle('pill:hide', (event) => {
@@ -738,6 +853,7 @@ function registerIpc() {
 }
 
 app.whenReady().then(async () => {
+  loadSavedWindowPosition();
   const alreadyUp = await resolvePortAndBridge();
   if (!alreadyUp) {
     startBackendIfNeeded();

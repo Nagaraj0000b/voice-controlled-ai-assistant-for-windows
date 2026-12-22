@@ -96,6 +96,7 @@ const STORAGE_KEY_REMEMBER = 'gemini_live_win_remember_key';
 const STORAGE_KEY_DOCK = 'gemini_live_win_dock';
 const STORAGE_KEY_MODEL = 'gemini_live_win_model';
 const STORAGE_KEY_CU_MODEL = 'gemini_live_win_cu_model_v2';
+const STORAGE_KEY_TRIGGER_MODE = 'gemini_live_win_trigger_mode';
 
 const DEFAULT_VOICES: VoicePreset[] = [
   { name: 'Puck', label: 'Puck', description: 'Crisp, conversational' },
@@ -175,7 +176,14 @@ export function App() {
   const [vadSpeed, setVadSpeed] = useState<VadSpeed>('snap');
   const [voices, setVoices] = useState<VoicePreset[]>(DEFAULT_VOICES);
   const [selectedVoice, setSelectedVoice] = useState('Puck');
-  const [triggerMode, setTriggerMode] = useState<'vad' | 'ptt'>('vad');
+  const [triggerMode, setTriggerMode] = useState<'vad' | 'ptt'>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_TRIGGER_MODE) === 'ptt' ? 'ptt' : 'vad';
+    } catch {
+      return 'vad';
+    }
+  });
+  const [pttActive, setPttActive] = useState(false);
   const [enableGoogleSearch, setEnableGoogleSearch] = useState(false);
 
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
@@ -246,6 +254,13 @@ export function App() {
   safetyModeRef.current = safetyMode;
   const micMutedRef = useRef(micMuted);
   micMutedRef.current = micMuted;
+  const pttActiveRef = useRef(pttActive);
+  pttActiveRef.current = pttActive;
+  const pttStartedSessionRef = useRef(false);
+  const connectionStateRef = useRef<ConnectionState>(connectionState);
+  connectionStateRef.current = connectionState;
+  const handleStartSessionRef = useRef<(opts?: { startMuted?: boolean }) => Promise<void>>(async () => {});
+  const handleStartStopRef = useRef<() => void>(() => {});
   const computerUseActiveRef = useRef(computerUseActive);
   computerUseActiveRef.current = computerUseActive;
   const cuSpeechHoldUntilRef = useRef(0);
@@ -309,6 +324,12 @@ export function App() {
       localStorage.setItem(STORAGE_KEY_CU_MODEL, computerUseModel);
     } catch {}
   }, [computerUseModel]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_TRIGGER_MODE, triggerMode);
+    } catch {}
+  }, [triggerMode]);
 
   // Migrate key securely into backend DPAPI/memory vault and remove plaintext localStorage once verified
   useEffect(() => {
@@ -380,6 +401,9 @@ export function App() {
     audioRef.current?.flushPlayback();
     void audioRef.current?.stop();
     geminiRef.current?.disconnect();
+    pttActiveRef.current = false;
+    pttStartedSessionRef.current = false;
+    setPttActive(false);
     setMicMuted(true);
     micRmsRef.current = 0;
     speakerRmsRef.current = 0;
@@ -394,6 +418,38 @@ export function App() {
       if (next) geminiRef.current?.sendAudioStreamEnd();
       return next;
     });
+  }, []);
+
+  /**
+   * Activate Push-to-Talk while `Right Alt + ,` or the Pill Mic button is held.
+   * Auto-starts a Live session with mic open if currently idle.
+   */
+  const handlePttDown = useCallback(() => {
+    if (pttActiveRef.current) return;
+    pttActiveRef.current = true;
+    setPttActive(true);
+    const st = connectionStateRef.current;
+    if (st === 'idle' || st === 'error') {
+      pttStartedSessionRef.current = true;
+      void handleStartSessionRef.current({ startMuted: false });
+      return;
+    }
+    if (st === 'live' || st === 'resuming') {
+      setMicMuted(false);
+      audioRef.current?.setMuted(false);
+    }
+  }, []);
+
+  /**
+   * Release Push-to-Talk: mute mic and flush `audioStreamEnd` while keeping the session warm.
+   */
+  const handlePttUp = useCallback(() => {
+    if (!pttActiveRef.current) return;
+    pttActiveRef.current = false;
+    setPttActive(false);
+    setMicMuted(true);
+    audioRef.current?.setMuted(true);
+    geminiRef.current?.sendAudioStreamEnd();
   }, []);
 
   const handleToggleVoiceText = useCallback(() => {
@@ -814,6 +870,9 @@ export function App() {
       if (action === 'emergency_stop') handleEmergencyStop();
       if (action === 'toggle_mic') handleToggleMute();
       if (action === 'toggle_voice_text') handleToggleVoiceText();
+      if (action === 'ptt_down') handlePttDown();
+      if (action === 'ptt_up') handlePttUp();
+      if (action === 'toggle_session') handleStartStopRef.current();
     });
     const unsubState = window.pillBridge.onState((state) => {
       if (typeof state.expanded === 'boolean') setExpanded(state.expanded);
@@ -829,13 +888,16 @@ export function App() {
       unsubState();
       unsubBackend?.();
     };
-  }, [appendSystemNotice, handleEmergencyStop, handleToggleMute, handleToggleVoiceText]);
+  }, [appendSystemNotice, handleEmergencyStop, handlePttDown, handlePttUp, handleToggleMute, handleToggleVoiceText]);
 
   useEffect(() => {
     const bridge = new WindowsBridgeClient({
       onConnectionChange: (connected) => {
         setBridgeConnected(connected);
-        if (!connected) setScreenStreamActive(false);
+        if (!connected) {
+          setScreenStreamActive(false);
+          if (pttActiveRef.current) handlePttUp();
+        }
       },
       onReady: (mons, _hotkeys, vol, muted, meta) => {
         setMonitors(mons);
@@ -941,9 +1003,22 @@ export function App() {
         setIsMuted(muted);
       },
       onGlobalHotkey: (action) => {
-        // Emergency Stop is exclusively owned by Python bridge and MUST ALWAYS be handled even in Electron!
+        // Emergency Stop and Right Alt WH_KEYBOARD_LL chords are owned by the Python bridge
+        // and MUST ALWAYS be handled even in Electron mode.
         if (action === 'emergency_stop') {
           handleEmergencyStop();
+          return;
+        }
+        if (action === 'ptt_down') {
+          handlePttDown();
+          return;
+        }
+        if (action === 'ptt_up') {
+          handlePttUp();
+          return;
+        }
+        if (action === 'toggle_session') {
+          handleStartStopRef.current();
           return;
         }
         if (window.pillBridge?.isElectron) return;
@@ -1088,7 +1163,7 @@ export function App() {
       void audio.stop();
       bridge.disconnect();
     };
-  }, [appendSystemNotice, appendTranscriptChunk, dispatchSingleToolCall, handleEmergencyStop, handleToggleMute, updateToolCard]);
+  }, [appendSystemNotice, appendTranscriptChunk, dispatchSingleToolCall, handleEmergencyStop, handlePttDown, handlePttUp, handleToggleMute, updateToolCard]);
 
   const handleVerifyKey = async () => {
     if (!apiKey.trim() && !credentialIdRef.current) return;
@@ -1110,8 +1185,11 @@ export function App() {
     }
   };
 
-  const handleStartSession = async () => {
+  const handleStartSession = async (opts?: { startMuted?: boolean }) => {
     if (!apiKey.trim() && !credentialId) {
+      pttActiveRef.current = false;
+      pttStartedSessionRef.current = false;
+      setPttActive(false);
       setExpanded(true);
       setActiveTab('setup');
       return;
@@ -1120,7 +1198,7 @@ export function App() {
     setConnectionError(null);
     runStoreRef.current.bumpSessionEpoch();
 
-    const startMuted = triggerMode === 'ptt';
+    const startMuted = typeof opts?.startMuted === 'boolean' ? opts.startMuted : triggerMode === 'ptt';
     setMicMuted(startMuted);
 
     const activeWin = windowsRef.current.find((w) => w.is_active);
@@ -1181,8 +1259,21 @@ export function App() {
         memoryContext: buildLiveMemorySnippet(memoryItemsRef.current),
       });
 
+      // Handle early release if user tapped & released Right Alt + , while connecting
+      if (pttStartedSessionRef.current) {
+        pttStartedSessionRef.current = false;
+        if (!pttActiveRef.current) {
+          setMicMuted(true);
+          audioRef.current?.setMuted(true);
+          geminiRef.current?.sendAudioStreamEnd();
+        }
+      }
+
       appendSystemNotice(`${model} · ${reasoningLevel === 'minimal' ? 'fast' : reasoningLevel} · ${vadSpeed}`);
     } catch (err) {
+      pttActiveRef.current = false;
+      pttStartedSessionRef.current = false;
+      setPttActive(false);
       await audioRef.current?.stop();
       setConnectionError(err instanceof Error ? err.message : String(err));
       setConnectionState('error');
@@ -1195,6 +1286,9 @@ export function App() {
     // Phase 1: Stopping voice also cleanly stops any active Computer Use run!
     bridgeRef.current?.cancelComputerUse({ reason: 'session_stopped' });
     setComputerUseActive(false);
+    pttActiveRef.current = false;
+    pttStartedSessionRef.current = false;
+    setPttActive(false);
     if (screenStreamActive) {
       bridgeRef.current?.stopScreenStream();
       setScreenStreamActive(false);
@@ -1211,6 +1305,9 @@ export function App() {
     if (connectionState === 'live' || connectionState === 'resuming') handleStopSession();
     else void handleStartSession();
   };
+
+  handleStartSessionRef.current = handleStartSession;
+  handleStartStopRef.current = handleStartStop;
 
   const handleToggleVision = () => {
     if (!bridgeConnected) return;
@@ -1415,6 +1512,8 @@ export function App() {
         bridgeConnected={bridgeConnected}
         hasApiKey={Boolean(apiKey.trim() || credentialId)}
         micMuted={micMuted}
+        triggerMode={triggerMode}
+        pttActive={pttActive}
         isSpeakingRef={isSpeakingRef}
         micRmsRef={micRmsRef}
         speakerRmsRef={speakerRmsRef}
@@ -1425,6 +1524,8 @@ export function App() {
         emergencyStopped={emergencyStopped}
         onStartStop={handleStartStop}
         onToggleMute={handleToggleMute}
+        onPttDown={handlePttDown}
+        onPttUp={handlePttUp}
         onToggleVision={handleToggleVision}
         onToggleExpand={() => setExpanded((e) => !e)}
         onOpenSetup={() => {
