@@ -4,6 +4,10 @@
 
 export interface PillBridgeAPI {
   isElectron: boolean;
+  openDashboard: () => Promise<void>;
+  publishDashboardState: (state: DashboardState) => void;
+  onDashboardRequest: (callback: () => void) => () => void;
+  onDashboardAction: (callback: (action: DashboardAction) => void) => () => void;
   voiceApproval: (id: string, prompt: string, listen: boolean) => Promise<{ id: string; decision: 'approve' | 'deny' | 'unavailable' }>;
   cancelVoiceApproval: (id: string) => Promise<void>;
   setExpanded: (expanded: boolean) => Promise<{ expanded: boolean }>;
@@ -26,9 +30,27 @@ export interface PillBridgeAPI {
   onBackendStatus?: (cb: (status: { status: 'running' | 'restarting' | 'crashed'; detail?: string; attempt?: number }) => void) => () => void;
 }
 
+export interface DashboardState {
+  connectionState: string;
+  bridgeConnected: boolean;
+  computerUseActive: boolean;
+  messages: Array<{ id: string; kind: string; text: string; timestamp: string }>;
+  approval: { label: string } | null;
+}
+
+export type DashboardAction =
+  | { type: 'send'; text: string }
+  | { type: 'focus'; focused: boolean }
+  | { type: 'setup' | 'toggle-session' | 'close' };
+
 declare global {
   interface Window {
     pillBridge?: PillBridgeAPI;
+    dashboardBridge?: {
+      send: (action: DashboardAction) => void;
+      requestState: () => void;
+      onState: (callback: (state: DashboardState) => void) => () => void;
+    };
   }
 }
 

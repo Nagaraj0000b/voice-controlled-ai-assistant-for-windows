@@ -19,6 +19,7 @@ const http = require('node:http');
 const path = require('node:path');
 const fs = require('node:fs');
 const zlib = require('node:zlib');
+const { z } = require('zod');
 
 const net = require('node:net');
 const crypto = require('node:crypto');
@@ -32,11 +33,11 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 const MIN_BRIDGE_MAJOR = 1;
-const MIN_BRIDGE_MINOR = 0;
+const MIN_BRIDGE_MINOR = 7;
 
 /**
  * Return true when the running backend bridge reports a compatible 1.x version
- * (`>= 1.0.0`), preventing false 15s startup stalls on patch/minor releases.
+ * (`>= 1.7.0`), preventing the dashboard from loading an older UI bundle.
  */
 function isCompatibleBridgeVersion(version) {
   if (typeof version !== 'string') return false;
@@ -64,6 +65,7 @@ const ALERT_SIZE = { width: 428, height: 128 };      // compact hands-free voice
 const EXPANDED_SIZE = { width: 484, height: 648 };   // full 5-tab Command Sheet with clean shadow margin
 
 let mainWindow = null;
+let dashboardWindow = null;
 let tray = null;
 let backendProc = null;
 let backendRestartTimer = null;
@@ -559,7 +561,7 @@ function createWindow() {
       const isAudioOnly =
         permission === 'media' &&
         (!Array.isArray(details.mediaTypes) || details.mediaTypes.every((t) => t === 'audio'));
-      if (reqOrigin === allowedOrigin && (isAudioOnly || permission === 'clipboard-sanitized-write')) {
+      if (wc === mainWindow?.webContents && reqOrigin === allowedOrigin && (isAudioOnly || permission === 'clipboard-sanitized-write')) {
         return callback(true);
       }
     } catch {}
@@ -618,9 +620,70 @@ function createWindow() {
   mainWindow.loadURL(targetUrl);
 }
 
+function positionDashboard() {
+  if (!dashboardWindow || dashboardWindow.isDestroyed()) return;
+  const anchor = tray?.getBounds();
+  const point = anchor && (anchor.width || anchor.height)
+    ? { x: anchor.x, y: anchor.y }
+    : screen.getCursorScreenPoint();
+  const work = screen.getDisplayNearestPoint(point).workArea;
+  const bounds = dashboardWindow.getBounds();
+  const width = Math.min(bounds.width, work.width);
+  const height = Math.min(bounds.height, work.height);
+  const x = Math.max(work.x, Math.min(point.x + (anchor?.width || 0) - width, work.x + work.width - width));
+  const y = Math.max(work.y, Math.min(point.y - height, work.y + work.height - height));
+  dashboardWindow.setBounds({ x, y, width, height });
+}
+
+function toggleDashboard() {
+  if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+    if (dashboardWindow.isVisible()) {
+      dashboardWindow.hide();
+      sendToRenderer('dashboard:action', { type: 'focus', focused: false });
+    } else {
+      positionDashboard();
+      dashboardWindow.show();
+      dashboardWindow.focus();
+      sendToRenderer('dashboard:request-state');
+    }
+    return;
+  }
+  dashboardWindow = new BrowserWindow({
+    width: 460, height: 620, minWidth: 340, minHeight: 400,
+    frame: false, show: false, skipTaskbar: false, resizable: true,
+    backgroundColor: '#182126', title: 'Gemini Live Dashboard',
+    webPreferences: {
+      preload: path.join(__dirname, 'dashboard-preload.cjs'),
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+    },
+  });
+  if (process.env.PILL_ALLOW_CAPTURE !== '1') {
+    try { dashboardWindow.setContentProtection(true); } catch {}
+  }
+  const origin = new URL(IS_DEV ? DEV_URL : bridgeUrl).origin;
+  dashboardWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  dashboardWindow.webContents.on('will-navigate', (event, url) => {
+    try { if (new URL(url).origin !== origin) event.preventDefault(); }
+    catch { event.preventDefault(); }
+  });
+  dashboardWindow.on('blur', () => sendToRenderer('dashboard:action', { type: 'focus', focused: false }));
+  dashboardWindow.on('close', (event) => {
+    if (!quitting) { event.preventDefault(); dashboardWindow.hide(); }
+    sendToRenderer('dashboard:action', { type: 'focus', focused: false });
+  });
+  dashboardWindow.on('closed', () => { dashboardWindow = null; });
+  dashboardWindow.once('ready-to-show', () => {
+    positionDashboard();
+    dashboardWindow?.show();
+    sendToRenderer('dashboard:request-state');
+  });
+  dashboardWindow.loadURL(`${IS_DEV ? DEV_URL : bridgeUrl}/#dashboard`);
+}
+
 function refreshTrayMenu() {
   if (!tray) return;
   const menu = Menu.buildFromTemplate([
+    { label: 'Open Dashboard', click: () => toggleDashboard() },
     { label: 'Show / Hide Pill  (Ctrl+Shift+L)', click: () => toggleVisibility() },
     { label: 'Toggle Expand', click: () => { isExpanded = !isExpanded; applyWindowSize(); sendToRenderer('pill:state', { expanded: isExpanded }); } },
     { label: 'Reset Position', click: () => resetPillPosition() },
@@ -645,7 +708,7 @@ function createTray() {
   tray = new Tray(buildTrayIcon());
   tray.setToolTip('Gemini Live — Windows Control Pill');
   refreshTrayMenu();
-  tray.on('click', () => toggleVisibility());
+  tray.on('click', () => toggleDashboard());
 }
 
 function toggleVisibility() {
@@ -689,7 +752,7 @@ function isTrustedIpcSender(event) {
   try {
     const allowedOrigin = new URL(IS_DEV ? DEV_URL : bridgeUrl).origin;
     const senderUrl = event.senderFrame?.url || event.sender?.getURL() || '';
-    return new URL(senderUrl).origin === allowedOrigin;
+    return event.sender === mainWindow?.webContents && event.senderFrame === mainWindow.webContents.mainFrame && new URL(senderUrl).origin === allowedOrigin;
   } catch {
     return false;
   }
@@ -737,6 +800,50 @@ function listenForApproval(id, prompt, listen) {
 }
 
 function registerIpc() {
+  ipcMain.handle('dashboard:open', (event) => {
+    if (isTrustedIpcSender(event)) toggleDashboard();
+  });
+  const actionSchema = z.discriminatedUnion('type', [
+    z.object({ type: z.literal('send'), text: z.string().trim().min(1).max(10000) }),
+    z.object({ type: z.literal('focus'), focused: z.boolean() }),
+    ...['setup', 'toggle-session', 'close'].map((type) => z.object({ type: z.literal(type) })),
+  ]);
+  const stateSchema = z.object({
+    connectionState: z.enum(['idle', 'connecting', 'live', 'resuming', 'error']),
+    bridgeConnected: z.boolean(),
+    computerUseActive: z.boolean(),
+    messages: z.array(z.object({
+      id: z.string().max(200), kind: z.enum(['user', 'model', 'system']),
+      text: z.string().max(50000), timestamp: z.string().max(100),
+    })).max(120),
+    approval: z.object({ label: z.string().max(500) }).nullable(),
+  });
+  ipcMain.on('dashboard:state', (event, state) => {
+    const result = stateSchema.safeParse(state);
+    if (isTrustedIpcSender(event) && result.success && dashboardWindow && !dashboardWindow.isDestroyed()) {
+      dashboardWindow.webContents.send('dashboard:state', result.data);
+    }
+  });
+  ipcMain.on('dashboard:request-state', (event) => {
+    if (event.sender === dashboardWindow?.webContents && event.senderFrame === dashboardWindow.webContents.mainFrame) sendToRenderer('dashboard:request-state');
+  });
+  ipcMain.on('dashboard:action', (event, action) => {
+    if (event.sender !== dashboardWindow?.webContents || event.senderFrame !== dashboardWindow.webContents.mainFrame) return;
+    const result = actionSchema.safeParse(action);
+    if (!result.success) return;
+    action = result.data;
+    if (action.type === 'send' && typeof action.text === 'string' && action.text.trim() && action.text.length <= 10000) {
+      sendToRenderer('dashboard:action', { type: 'send', text: action.text });
+    } else if (action.type === 'focus' && typeof action.focused === 'boolean') {
+      sendToRenderer('dashboard:action', { type: 'focus', focused: action.focused });
+    } else if (['setup', 'toggle-session'].includes(action.type)) {
+      sendToRenderer('dashboard:action', { type: action.type });
+      if (action.type === 'setup') { mainWindow?.show(); mainWindow?.focus(); }
+    } else if (action.type === 'close') {
+      dashboardWindow.hide();
+      sendToRenderer('dashboard:action', { type: 'focus', focused: false });
+    }
+  });
   ipcMain.handle('pill:voice-approval', (event, id, prompt, listen) => {
     if (!isTrustedIpcSender(event) || typeof id !== 'string' || id.length > 100 ||
         typeof prompt !== 'string' || prompt.length > 500) return { id, decision: 'unavailable' };

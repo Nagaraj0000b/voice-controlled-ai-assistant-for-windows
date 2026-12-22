@@ -6,6 +6,18 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('pillBridge', {
   isElectron: true,
+  openDashboard: () => ipcRenderer.invoke('dashboard:open'),
+  publishDashboardState: (state) => ipcRenderer.send('dashboard:state', state),
+  onDashboardRequest: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('dashboard:request-state', listener);
+    return () => ipcRenderer.removeListener('dashboard:request-state', listener);
+  },
+  onDashboardAction: (callback) => {
+    const listener = (_event, action) => callback(action);
+    ipcRenderer.on('dashboard:action', listener);
+    return () => ipcRenderer.removeListener('dashboard:action', listener);
+  },
   voiceApproval: (id, prompt, listen) => ipcRenderer.invoke('pill:voice-approval', id, prompt, Boolean(listen)),
   cancelVoiceApproval: (id) => ipcRenderer.invoke('pill:cancel-voice-approval', id),
   setExpanded: (expanded) => ipcRenderer.invoke('pill:set-expanded', Boolean(expanded)),

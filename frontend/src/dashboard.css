@@ -1,0 +1,25 @@
+.dashboard { height: 100%; display: flex; flex-direction: column; background: #182126; color: #eef5f4; font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; }
+.dashboard button { cursor: pointer; color: inherit; }
+.dashboard button:focus-visible, .dashboard textarea:focus-visible { outline: 2px solid #9bd4d0; outline-offset: 2px; }
+.dashboard-header { -webkit-app-region: drag; display: flex; justify-content: space-between; align-items: center; padding: 19px 20px 14px; }
+.dashboard-header strong { display: block; font-size: 16px; font-weight: 600; }
+.dashboard-subtitle { display: block; color: #9eb1b4; font-size: 12px; margin-top: 2px; text-transform: capitalize; }
+.dashboard-icon { -webkit-app-region: no-drag; font-size: 24px; line-height: 1; background: none; border: 0; padding: 3px 7px; }
+.dashboard-nav { display: flex; gap: 24px; margin: 0 20px; border-bottom: 1px solid #3a484b; color: #aababc; font-size: 13px; }
+.dashboard-nav span, .dashboard-nav button { padding: 10px 0; background: none; border: 0; }
+.dashboard-nav span { color: #ecf8f5; border-bottom: 2px solid #a7d8d1; }
+.dashboard-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 18px 20px 10px; font-size: 13px; }
+.dashboard-heading p, .dashboard-approval p { color: #9fb3b5; margin: 3px 0 0; font-size: 12px; }
+.dashboard-session, .dashboard-approval button { background: #30474b; border: 1px solid #4b6266; border-radius: 8px; padding: 7px 10px; white-space: nowrap; }
+.dashboard-messages { flex: 1; overflow-y: auto; padding: 10px 20px; user-select: text; }
+.dashboard-empty { color: #9fb3b5; text-align: center; margin-top: 20vh; font-size: 13px; }
+.dashboard-message { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; margin: 0 0 16px; padding: 10px 12px; background: #243337; border-radius: 12px 12px 12px 3px; max-width: 90%; }
+.dashboard-user { margin-left: auto; background: #34535a; border-radius: 12px 12px 3px 12px; }
+.dashboard-message-meta { font-size: 11px; color: #b2c8c7; margin-bottom: 5px; }
+.dashboard-message-meta time { float: right; margin-left: 12px; }
+.dashboard-approval { display: flex; align-items: center; gap: 8px; padding: 12px 20px; border-top: 1px solid #405154; font-size: 13px; }
+.dashboard-approval div { flex: 1; }
+.dashboard-composer { display: flex; gap: 8px; align-items: flex-end; margin: 12px 20px 20px; padding: 9px; background: #223338; border: 1px solid #50686c; border-radius: 12px; }
+.dashboard-composer textarea { flex: 1; min-width: 0; height: 58px; resize: none; border: 0; background: none; color: inherit; padding: 4px; font: inherit; font-size: 13px; }
+.dashboard-composer button { background: #a7d8d1; border: 0; border-radius: 7px; color: #173235; font-weight: 600; padding: 8px 12px; }
+.dashboard-composer button:disabled { opacity: .45; cursor: default; }
