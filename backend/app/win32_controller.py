@@ -1788,6 +1788,22 @@ class Win32Controller:
         ok = self._force_foreground(hwnd, maximize=True)
         return bool(ok and not self._is_minimized_hwnd(hwnd) and self._get_active_hwnd() == hwnd)
 
+    @classmethod
+    def _is_placeholder_browser_title(cls, title: str) -> bool:
+        """Return True when ``title`` is a cold-boot or blank-tab browser placeholder."""
+        base = cls._strip_browser_title_suffix(title)
+        return base in {
+            "",
+            "untitled",
+            "new tab",
+            "about:blank",
+            "chrome",
+            "google chrome",
+            "microsoft edge",
+            "brave",
+            "firefox",
+        }
+
     def _wait_for_browser_window(
         self,
         browser: str,
@@ -1797,12 +1813,21 @@ class Win32Controller:
         title_hint: str | None = None,
         allow_any_fallback: bool = False,
     ) -> WindowInfo | None:
-        """Poll until the target browser window is restored and confirmed in the foreground."""
+        """Poll until the target browser window is restored and confirmed in the foreground.
+
+        When ``url_hint`` is provided, waits past transient cold-start placeholder titles
+        (e.g. ``Untitled - Google Chrome``) for up to ``min(1.8, timeout_s)`` seconds so
+        ``open_url`` does not report ``window_ready=True`` before navigation commits.
+        """
         started = time.monotonic()
         deadline = started + timeout_s
+        placeholder_grace_s = min(1.8, timeout_s)
+        placeholder_win: WindowInfo | None = None
+        has_url_target = bool(self._extract_url_hint_tokens(url_hint))
         while time.monotonic() < deadline:
             self._assert_input_fence()
-            use_fallback = allow_any_fallback and (time.monotonic() - started >= 0.35)
+            elapsed = time.monotonic() - started
+            use_fallback = allow_any_fallback and (elapsed >= 0.35)
             win = self._focus_open_browser(
                 browser,
                 url_hint=url_hint,
@@ -1810,9 +1835,13 @@ class Win32Controller:
                 allow_any_fallback=use_fallback,
             )
             if win is not None:
+                if has_url_target and self._is_placeholder_browser_title(win.title) and elapsed < placeholder_grace_s:
+                    placeholder_win = win
+                    time.sleep(0.12)
+                    continue
                 return win
             time.sleep(0.08)
-        return None
+        return placeholder_win
 
     def open_url(self, args: OpenUrlArgs) -> dict[str, Any]:
         """Open an HTTP(S) URL in a browser OR dispatch an allowlisted Windows app protocol URI.
@@ -1901,8 +1930,9 @@ class Win32Controller:
                 raise RuntimeError(
                     f"Could not open URL '{url}' in default browser ({_describe_shell_execute_error(code)})."
                 )
-            win = self._wait_for_browser_window(chosen, timeout_s=2.5, url_hint=url, allow_any_fallback=True)
+            win = self._wait_for_browser_window(chosen, timeout_s=3.5, url_hint=url, allow_any_fallback=True)
             if win is not None:
+                nav_state = "loading" if self._is_placeholder_browser_title(win.title) else "loaded"
                 return {
                     "opened": True,
                     "url": url,
@@ -1911,7 +1941,7 @@ class Win32Controller:
                     "window_ready": True,
                     "focus_acquired": True,
                     "focused_window": win.title,
-                    "navigation_state": "requested",
+                    "navigation_state": nav_state,
                 }
             # Windows 11 Foreground Lock can block focus stealing even after ShellExecuteW succeeded.
             existing = self._find_open_browser_window(chosen, url_hint=url, allow_any_fallback=True)
@@ -1955,8 +1985,9 @@ class Win32Controller:
         subprocess.Popen(cmd, shell=False, close_fds=True)
 
         # Bring that specific browser window to foreground smoothly
-        win = self._wait_for_browser_window(chosen, timeout_s=2.5, url_hint=url, allow_any_fallback=False)
+        win = self._wait_for_browser_window(chosen, timeout_s=3.5, url_hint=url, allow_any_fallback=False)
         if win is not None:
+            nav_state = "loading" if self._is_placeholder_browser_title(win.title) else "loaded"
             return {
                 "opened": True,
                 "url": url,
@@ -1966,7 +1997,7 @@ class Win32Controller:
                 "focused_window": win.title,
                 "window_ready": True,
                 "focus_acquired": True,
-                "navigation_state": "requested",
+                "navigation_state": nav_state,
             }
         existing = self._find_open_browser_window(chosen, url_hint=url, allow_any_fallback=False)
         if existing is not None:

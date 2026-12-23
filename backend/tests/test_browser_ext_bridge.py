@@ -429,3 +429,149 @@ def test_open_url_cleans_up_orphaned_hidden_tab_when_no_visible_window_appears()
     assert res.data["window_ready"] is False
     assert res.data["orphan_tab_cleaned"] is True
     mock_close.assert_called_once_with(tab_id=1859136795)
+
+
+def test_wait_for_browser_window_skips_placeholder_title_until_navigation_commits() -> None:
+    """`_wait_for_browser_window` does not immediately accept cold-boot `Untitled - Google Chrome` when a URL hint is present."""
+    from app.schemas import WindowInfo
+
+    blank_win = WindowInfo(
+        hwnd=601,
+        title="Untitled - Google Chrome",
+        process_name="chrome.exe",
+        pid=300,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=False,
+        left=0,
+        top=0,
+        width=1280,
+        height=800,
+    )
+    loaded_win = WindowInfo(
+        hwnd=601,
+        title="YouTube Music - Google Chrome",
+        process_name="chrome.exe",
+        pid=300,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=False,
+        left=0,
+        top=0,
+        width=1280,
+        height=800,
+    )
+
+    with (
+        patch.object(
+            runtime.controller,
+            "_find_open_browser_window",
+            side_effect=[blank_win, blank_win, loaded_win],
+        ),
+        patch("app.win32_controller.time.sleep", return_value=None),
+    ):
+        found = runtime.controller._wait_for_browser_window(
+            "chrome",
+            timeout_s=2.0,
+            url_hint="https://music.youtube.com/",
+        )
+
+    assert found is not None
+    assert found.title == "YouTube Music - Google Chrome"
+
+
+def test_open_url_forces_new_window_when_no_visible_desktop_browser_exists() -> None:
+    """`open_url` passes `force_new_window=True` to the extension when no visible desktop browser window exists."""
+    import uuid
+    from app.schemas import ToolExecutionRequest, WindowInfo
+
+    runtime.controller.clear_emergency_stop()
+    runtime.run_manager.rearm_emergency_stop()
+    new_win = WindowInfo(
+        hwnd=602,
+        title="YouTube Music - Google Chrome",
+        process_name="chrome.exe",
+        pid=301,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=False,
+        left=40,
+        top=40,
+        width=1280,
+        height=800,
+    )
+
+    with (
+        patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
+        patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 2}),
+        patch.object(
+            runtime.browser_ext,
+            "navigate_tab_sync",
+            return_value={
+                "ok": True,
+                "tab_id": 2001,
+                "window_id": 901,
+                "title": "YouTube Music",
+                "load_status": "complete",
+                "via": "extension",
+            },
+        ) as mock_nav,
+        patch.object(runtime.controller, "_find_open_browser_window", return_value=None),
+        patch.object(runtime.controller, "_focus_open_browser", return_value=new_win),
+    ):
+        res = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_open_force_win_{uuid.uuid4().hex[:8]}",
+                tool_name="open_url",
+                args={"url": "https://music.youtube.com/", "same_tab": False},
+            )
+        )
+
+    assert res.ok is True
+    assert res.data["window_ready"] is True
+    assert mock_nav.call_args.kwargs.get("force_new_window") is True
+
+
+def test_browser_tabs_list_annotates_missing_visible_desktop_window() -> None:
+    """`browser_tabs(action='list')` sets `visible_desktop_window=False` and `visibility_note` when only hidden/ghost tabs exist."""
+    import uuid
+    from app.schemas import ToolExecutionRequest
+
+    runtime.controller.clear_emergency_stop()
+    runtime.run_manager.rearm_emergency_stop()
+
+    with (
+        patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
+        patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 1}),
+        patch.object(
+            runtime.browser_ext,
+            "list_tabs_sync",
+            return_value={
+                "ok": True,
+                "tabs": [
+                    {
+                        "id": 101,
+                        "window_id": 50,
+                        "title": "YouTube Music",
+                        "url": "https://music.youtube.com/",
+                        "window_state": "normal",
+                        "window_focused": False,
+                    }
+                ],
+                "count": 1,
+                "via": "extension",
+            },
+        ),
+        patch.object(runtime.controller, "_find_open_browser_window", return_value=None),
+    ):
+        res = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_list_hidden_{uuid.uuid4().hex[:8]}",
+                tool_name="browser_tabs",
+                args={"action": "list"},
+            )
+        )
+
+    assert res.ok is True
+    assert res.data["visible_desktop_window"] is False
+    assert "No visible desktop browser window" in res.data["visibility_note"]

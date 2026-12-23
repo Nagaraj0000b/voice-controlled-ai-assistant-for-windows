@@ -737,6 +737,19 @@ class BridgeRuntime:
         except Exception:
             return None
 
+    def _has_visible_desktop_browser(self, preferred_browser: str | None = None) -> bool:
+        """Return True when at least one visible, uncloaked browser window exists on the active desktop."""
+        try:
+            ext_browser = str(self.browser_ext.status().get("browser") or "").strip().lower()
+            target_browser = (
+                preferred_browser
+                if preferred_browser and preferred_browser != "default"
+                else (ext_browser if ext_browser in ("chrome", "edge", "brave", "firefox") else "default")
+            )
+            return self.controller._find_open_browser_window(target_browser, allow_any_fallback=True) is not None
+        except Exception:
+            return False
+
     def _window_matches_tab_hint(
         self,
         window_title: str,
@@ -2568,7 +2581,10 @@ class BridgeRuntime:
                     and parsed_url.browser in ("default", self.browser_ext.status().get("browser"))
                 ):
                     try:
-                        ext_nav = self.browser_ext.navigate_tab_sync(parsed_url.url, same_tab=parsed_url.same_tab)
+                        nav_kwargs: dict[str, Any] = {"same_tab": parsed_url.same_tab}
+                        if not self._has_visible_desktop_browser(parsed_url.browser):
+                            nav_kwargs["force_new_window"] = True
+                        ext_nav = self.browser_ext.navigate_tab_sync(parsed_url.url, **nav_kwargs)
                         if ext_nav.get("ok"):
                             nav_tab_id = ext_nav.get("tab_id")
                             focus_meta = self._ensure_extension_tab_visible(
@@ -2623,7 +2639,10 @@ class BridgeRuntime:
                     }
                     target_url = search_urls.get(parsed_ws.engine, search_urls["google"])
                     try:
-                        ext_nav = self.browser_ext.navigate_tab_sync(target_url, same_tab=parsed_ws.same_tab)
+                        ws_nav_kwargs: dict[str, Any] = {"same_tab": parsed_ws.same_tab}
+                        if not self._has_visible_desktop_browser(parsed_ws.browser):
+                            ws_nav_kwargs["force_new_window"] = True
+                        ext_nav = self.browser_ext.navigate_tab_sync(target_url, **ws_nav_kwargs)
                         if ext_nav.get("ok"):
                             nav_tab_id = ext_nav.get("tab_id")
                             focus_meta = self._ensure_extension_tab_visible(
@@ -2667,6 +2686,15 @@ class BridgeRuntime:
                 parsed_btabs = BrowserTabsArgs.model_validate(raw_args)
                 if parsed_btabs.action == "list":
                     data = self.browser_ext.list_tabs_sync()
+                    if isinstance(data, dict) and data.get("ok"):
+                        has_visible_win = self._has_visible_desktop_browser()
+                        data = {**data, "visible_desktop_window": has_visible_win}
+                        if not has_visible_win and data.get("tabs"):
+                            data["visibility_note"] = (
+                                "No visible desktop browser window is currently open on this desktop. "
+                                "These tabs belong to a hidden, background, or other-Virtual-Desktop window; "
+                                "switching to one or opening a URL will adopt or create a visible window."
+                            )
                 elif parsed_btabs.action == "switch":
                     data = self.browser_ext.switch_tab_sync(tab_id=parsed_btabs.tab_id, query=parsed_btabs.query)
                     if data.get("ok"):
