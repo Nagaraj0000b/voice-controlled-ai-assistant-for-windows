@@ -17,7 +17,6 @@ export type GlassSurfaceState = { native: boolean; pillTone: GlassTone; approval
 export type GlassClientRect = { x: number; y: number; width: number; height: number };
 export type GlassRectsPayload = { pill: GlassClientRect | null; approval: GlassClientRect | null };
 export type WindowVisibility = { dashboard: boolean; pill: boolean };
-export type AudioDuckingState = { supported: boolean; value: number; label: string; isDefault: boolean };
 export type PillAction =
   | { type: 'start-stop' | 'mute' | 'ptt-down' | 'ptt-up' | 'vision' | 'cancel' | 'resume' | 'rearm' }
   | { type: 'approve'; callId: string }
@@ -60,9 +59,6 @@ export interface PillBridgeAPI {
   readBackendLogTail?: () => Promise<{ ok: boolean; lines: string[]; path?: string }>;
   getElectronEvents?: () => Promise<Array<{ ts_utc: string; level: string; event: string; detail?: string }>>;
   saveCrashSnapshot?: (content: string) => Promise<{ ok: boolean; path?: string }>;
-  getAudioDucking?: () => Promise<AudioDuckingState>;
-  setAudioDuckingDoNothing?: () => Promise<{ ok: boolean; value: number; label: string; error?: string }>;
-  openSoundCommunications?: () => Promise<{ ok: boolean }>;
   onHotkey: (
     cb: (action: 'toggle_mic' | 'emergency_stop' | 'toggle_voice_text' | 'ptt_down' | 'ptt_up' | 'toggle_session') => void
   ) => () => void;
