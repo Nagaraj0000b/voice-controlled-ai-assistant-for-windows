@@ -2653,12 +2653,20 @@ async def lifespan(_app: FastAPI):
             "desktop_mode": bool(os.environ.get("PILL_DESKTOP_MODE")),
         },
     )
+    startup_sync_stop = threading.Event()
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         def _startup_brain_sync() -> None:
+            # Delay background discovery/log mining so cold startup stays snappy.
+            if startup_sync_stop.wait(20.0):
+                return
             try:
-                runtime.rescan_installed_apps(force_refresh=False)
+                has_cached_apps = runtime.memory.stats().get("installed_app", 0) > 0
+                if not has_cached_apps:
+                    runtime.rescan_installed_apps(force_refresh=False)
             except Exception:
                 pass
+            if startup_sync_stop.is_set():
+                return
             try:
                 runtime.analyze_error_logs()
             except Exception:
@@ -2668,6 +2676,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        startup_sync_stop.set()
         runtime.session_log.record(source="backend", level="info", event="bridge_stopping")
         if runtime.demo_recorder.is_recording:
             runtime.demo_recorder.cancel()
