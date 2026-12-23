@@ -239,6 +239,54 @@ function scoreTab(query, tab) {
 }
 
 /**
+ * Wait briefly for a newly created or navigated tab to settle with a real title or `complete` status.
+ * @param {number} tabId
+ * @param {number} [timeoutMs=1500]
+ * @returns {Promise<{ title: string; status: string }>}
+ */
+async function waitForTabReady(tabId, timeoutMs = 1500) {
+  const isRealTitle = (title) => {
+    const t = String(title || '').trim().toLowerCase();
+    return Boolean(t && t !== 'untitled' && t !== 'new tab' && !t.startsWith('http://') && !t.startsWith('https://'));
+  };
+  try {
+    const current = await chrome.tabs.get(tabId);
+    if (current && (current.status === 'complete' || isRealTitle(current.title))) {
+      return { title: current.title || '', status: current.status || 'complete' };
+    }
+  } catch {
+    return { title: '', status: 'unknown' };
+  }
+  return await new Promise((resolve) => {
+    let done = false;
+    const finish = (title, status) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve({ title: String(title || ''), status: String(status || 'loading') });
+    };
+    const onUpdated = (updatedId, changeInfo, tab) => {
+      if (updatedId !== tabId) return;
+      const title = changeInfo.title || tab?.title || '';
+      const status = changeInfo.status || tab?.status || 'loading';
+      if (status === 'complete' || isRealTitle(title)) {
+        finish(title, status);
+      }
+    };
+    const timer = setTimeout(async () => {
+      try {
+        const latest = await chrome.tabs.get(tabId);
+        finish(latest?.title || '', latest?.status || 'loading');
+      } catch {
+        finish('', 'loading');
+      }
+    }, Math.max(200, timeoutMs));
+    chrome.tabs.onUpdated.addListener(onUpdated);
+  });
+}
+
+/**
  * Handle one RPC request from the Python bridge and return a JSON-serializable result.
  * @param {{ id: string; op: string; params?: Record<string, any> }} msg
  */
@@ -247,17 +295,31 @@ async function handleRpc(msg) {
   const params = msg.params || {};
 
   if (op === 'list_tabs') {
-    const tabs = await chrome.tabs.query({});
+    const [tabs, wins] = await Promise.all([
+      chrome.tabs.query({}),
+      chrome.windows.getAll({}).catch(() => []),
+    ]);
+    const winMap = new Map();
+    for (const w of wins) {
+      if (typeof w.id === 'number') {
+        winMap.set(w.id, w);
+      }
+    }
     const safeTabs = tabs
       .filter((t) => !t.incognito)
-      .map((t) => ({
-        tab_id: t.id,
-        window_id: t.windowId,
-        title: t.title || '',
-        url: t.url || '',
-        active: Boolean(t.active),
-        audible: Boolean(t.audible),
-      }));
+      .map((t) => {
+        const win = winMap.get(t.windowId);
+        return {
+          tab_id: t.id,
+          window_id: t.windowId,
+          title: t.title || '',
+          url: t.url || '',
+          active: Boolean(t.active),
+          audible: Boolean(t.audible),
+          window_state: win?.state || 'unknown',
+          window_focused: Boolean(win?.focused),
+        };
+      });
     return { ok: true, tabs: safeTabs, count: safeTabs.length };
   }
 
@@ -343,22 +405,40 @@ async function handleRpc(msg) {
     if (!url || !/^https?:\/\//i.test(url)) {
       return { ok: false, error: 'Only http:// and https:// URLs are permitted.' };
     }
+    const forceNewWindow = params.force_new_window === true;
     // Match backend OpenUrlArgs default (false) so omitting same_tab never overwrites a playing tab.
-    const sameTab = params.same_tab === true;
+    const sameTab = params.same_tab === true && !forceNewWindow;
     if (sameTab) {
       const tab = await resolveTab(params.tab_id);
       if (tab && typeof tab.id === 'number' && !tab.incognito) {
         const updated = await chrome.tabs.update(tab.id, { url, active: true });
         await focusBrowserWindow(updated.windowId);
+        const ready = await waitForTabReady(updated.id, 1500);
         return {
           ok: true,
           tab_id: updated.id,
           window_id: updated.windowId,
-          title: updated.title || '',
+          title: ready.title || updated.title || '',
           url,
           same_tab: true,
+          load_status: ready.status,
         };
       }
+    }
+    if (forceNewWindow) {
+      const win = await chrome.windows.create({ url, focused: true });
+      const createdTab = Array.isArray(win?.tabs) ? win.tabs[0] : null;
+      const ready = typeof createdTab?.id === 'number' ? await waitForTabReady(createdTab.id, 1500) : { title: '', status: 'loading' };
+      return {
+        ok: true,
+        tab_id: createdTab?.id ?? null,
+        window_id: win?.id ?? null,
+        title: ready.title || createdTab?.title || '',
+        url,
+        same_tab: false,
+        created_window: true,
+        load_status: ready.status,
+      };
     }
     const createOpts = { url, active: true };
     if (typeof params.window_id === 'number' && params.window_id > 0) {
@@ -372,14 +452,16 @@ async function handleRpc(msg) {
       if (normalWins.length === 0) {
         const win = await chrome.windows.create({ url, focused: true });
         const createdTab = Array.isArray(win?.tabs) ? win.tabs[0] : null;
+        const ready = typeof createdTab?.id === 'number' ? await waitForTabReady(createdTab.id, 1500) : { title: '', status: 'loading' };
         return {
           ok: true,
           tab_id: createdTab?.id ?? null,
           window_id: win?.id ?? null,
-          title: createdTab?.title || '',
+          title: ready.title || createdTab?.title || '',
           url,
           same_tab: false,
           created_window: true,
+          load_status: ready.status,
         };
       }
       const preferred =
@@ -392,13 +474,15 @@ async function handleRpc(msg) {
     }
     const created = await chrome.tabs.create(createOpts);
     await focusBrowserWindow(created.windowId);
+    const ready = typeof created?.id === 'number' ? await waitForTabReady(created.id, 1500) : { title: '', status: 'loading' };
     return {
       ok: true,
       tab_id: created.id,
       window_id: created.windowId,
-      title: created.title || '',
+      title: ready.title || created.title || '',
       url,
       same_tab: false,
+      load_status: ready.status,
     };
   }
 
