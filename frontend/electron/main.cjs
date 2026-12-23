@@ -14,7 +14,7 @@
  */
 
 const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, session, nativeImage, clipboard } = require('electron');
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 const http = require('node:http');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -1256,6 +1256,111 @@ function listenForApproval(id, prompt, listen) {
   });
 }
 
+const DUCKING_LABELS = {
+  0: 'Mute all other sounds',
+  1: 'Reduce by 80%',
+  2: 'Reduce by 50%',
+  3: 'Do nothing',
+};
+
+/**
+ * Parse `reg.exe query` output for `UserDuckingPreference` (DWORD 0..3).
+ * Windows defaults to `1` (Reduce by 80%) when the registry value does not exist yet.
+ * @param {string} stdout Raw stdout from `reg.exe query`.
+ * @param {boolean} found Whether the query succeeded with a value entry.
+ * @returns {{ supported: boolean, value: number, label: string, isDefault: boolean }}
+ */
+function parseUserDuckingPreference(stdout, found) {
+  if (!found) {
+    return { supported: true, value: 1, label: DUCKING_LABELS[1], isDefault: true };
+  }
+  const match = String(stdout || '').match(/UserDuckingPreference\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i);
+  if (!match) {
+    return { supported: true, value: 1, label: DUCKING_LABELS[1], isDefault: true };
+  }
+  const raw = Number.parseInt(match[1], 16);
+  const value = raw >= 0 && raw <= 3 ? raw : 1;
+  return {
+    supported: true,
+    value,
+    label: DUCKING_LABELS[value] || DUCKING_LABELS[1],
+    isDefault: false,
+  };
+}
+
+/**
+ * Read the current Windows Communications audio ducking preference (`UserDuckingPreference`).
+ * @returns {Promise<{ supported: boolean, value: number, label: string, isDefault: boolean }>}
+ */
+function getWindowsDuckingPreference() {
+  if (process.platform !== 'win32') {
+    return Promise.resolve({ supported: false, value: 3, label: 'Not applicable', isDefault: true });
+  }
+  return new Promise((resolve) => {
+    execFile(
+      'reg.exe',
+      ['query', 'HKCU\\Software\\Microsoft\\Multimedia\\Audio', '/v', 'UserDuckingPreference'],
+      { windowsHide: true, timeout: 4000 },
+      (err, stdout) => {
+        if (err) {
+          resolve(parseUserDuckingPreference('', false));
+          return;
+        }
+        resolve(parseUserDuckingPreference(stdout, true));
+      }
+    );
+  });
+}
+
+/**
+ * Explicitly set Windows Communications ducking to "Do nothing" (`REG_DWORD 3`).
+ * Only ever invoked in response to an explicit user button click.
+ * @returns {Promise<{ ok: boolean, value: number, label: string, error?: string }>}
+ */
+function setWindowsDuckingDoNothing() {
+  if (process.platform !== 'win32') {
+    return Promise.resolve({ ok: false, value: 3, label: 'Not applicable', error: 'Windows only.' });
+  }
+  return new Promise((resolve) => {
+    execFile(
+      'reg.exe',
+      ['add', 'HKCU\\Software\\Microsoft\\Multimedia\\Audio', '/v', 'UserDuckingPreference', '/t', 'REG_DWORD', '/d', '3', '/f'],
+      { windowsHide: true, timeout: 4000 },
+      (err) => {
+        if (err) {
+          recordElectronEvent('warn', 'set_ducking_failed', String(err));
+          resolve({ ok: false, value: 1, label: DUCKING_LABELS[1], error: 'Could not update Windows sound preference.' });
+          return;
+        }
+        recordElectronEvent('info', 'set_ducking_do_nothing', 'UserDuckingPreference=3');
+        resolve({ ok: true, value: 3, label: DUCKING_LABELS[3] });
+      }
+    );
+  });
+}
+
+/**
+ * Open the classic Windows Sound Control Panel directly to the Communications tab (`mmsys.cpl,,3`).
+ * @returns {{ ok: boolean }}
+ */
+function openWindowsSoundCommunications() {
+  if (process.platform !== 'win32') {
+    return { ok: false };
+  }
+  try {
+    const child = spawn('control.exe', ['mmsys.cpl,,3'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    });
+    child.unref();
+    return { ok: true };
+  } catch (err) {
+    recordElectronEvent('warn', 'open_sound_cpl_failed', String(err));
+    return { ok: false };
+  }
+}
+
 function registerIpc() {
   ipcMain.handle('windows:get-visibility', (event) => {
     return isTrustedIpcSender(event) ? windowVisibility() : { dashboard: false, pill: false };
@@ -1474,6 +1579,25 @@ function registerIpc() {
     const parsed = z.string().max(262144).safeParse(content);
     if (!parsed.success) return { ok: false };
     return { ok: writeLastCrashSnapshot(parsed.data), path: LAST_CRASH_PATH };
+  });
+
+  ipcMain.handle('audio:get-ducking-preference', (event) => {
+    if (!isTrustedIpcSender(event)) {
+      return { supported: false, value: 1, label: DUCKING_LABELS[1], isDefault: true };
+    }
+    return getWindowsDuckingPreference();
+  });
+
+  ipcMain.handle('audio:set-ducking-do-nothing', (event) => {
+    if (!isTrustedIpcSender(event)) {
+      return { ok: false, value: 1, label: DUCKING_LABELS[1], error: 'Untrusted origin.' };
+    }
+    return setWindowsDuckingDoNothing();
+  });
+
+  ipcMain.handle('audio:open-sound-communications', (event) => {
+    if (!isTrustedIpcSender(event)) return { ok: false };
+    return openWindowsSoundCommunications();
   });
 }
 
