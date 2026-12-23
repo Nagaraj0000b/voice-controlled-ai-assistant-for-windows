@@ -13,7 +13,7 @@
  * - Native globalShortcut + System Tray + clean child process tree teardown.
  */
 
-const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, session, nativeImage } = require('electron');
+const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, session, nativeImage, clipboard } = require('electron');
 const { spawn } = require('node:child_process');
 const http = require('node:http');
 const path = require('node:path');
@@ -64,7 +64,178 @@ const FRONTEND_DIR = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const BACKEND_LOG_DIR = path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'GeminiLiveWindows', 'logs');
 const BACKEND_LOG_PATH = path.join(BACKEND_LOG_DIR, 'backend.log');
+const LAST_CRASH_PATH = path.join(BACKEND_LOG_DIR, 'last_crash.md');
 const MAX_BACKEND_LOG_BYTES = 2 * 1024 * 1024;
+const MAX_ELECTRON_EVENTS = 100;
+const electronEvents = [];
+
+/**
+ * Scrub credentials, tokens, JWTs, capability secrets, and URL query strings from Electron logs.
+ * @param {string} raw Raw diagnostic string.
+ * @param {number} [maxLen=360] Maximum output length.
+ * @returns {string} Sanitized string safe for clipboard export or crash snapshots.
+ */
+function scrubElectronText(raw, maxLen = 360) {
+  let text = String(raw ?? '');
+  if (LAUNCH_CAPABILITY) {
+    text = text.split(LAUNCH_CAPABILITY).join('[REDACTED_CAPABILITY]');
+  }
+  text = text
+    .replace(/AIza[0-9A-Za-z\-_]{16,}/g, '[REDACTED_KEY]')
+    .replace(/\bsk-[A-Za-z0-9\-_]{16,}/g, '[REDACTED_KEY]')
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g, '[REDACTED_TOKEN]')
+    .replace(/\bxox[baprs]-[A-Za-z0-9\-]{16,}/g, '[REDACTED_TOKEN]')
+    .replace(/eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED_JWT]')
+    .replace(/(bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi, '$1[REDACTED_TOKEN]')
+    .replace(/(x-goog-api-key|x-pill-capability|authorization|api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;"'&]+/gi, '$1=[REDACTED]')
+    .replace(/([?&](?:key|api_key|token|auth|sig|signature|access_token)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (text.length > maxLen) return `${text.slice(0, maxLen - 1)}…`;
+  return text;
+}
+
+/**
+ * Append a sanitized Electron main-process event to the bounded diagnostic ring buffer.
+ * @param {'info'|'warn'|'error'} level Event severity.
+ * @param {string} event Short event identifier.
+ * @param {string} [detail] Optional sanitized detail message.
+ */
+function recordElectronEvent(level, event, detail = '') {
+  electronEvents.push({
+    ts_utc: new Date().toISOString(),
+    level,
+    event: scrubElectronText(event, 80),
+    ...(detail ? { detail: scrubElectronText(detail, 240) } : {}),
+  });
+  if (electronEvents.length > MAX_ELECTRON_EVENTS) {
+    electronEvents.splice(0, electronEvents.length - MAX_ELECTRON_EVENTS);
+  }
+}
+
+/**
+ * Read and scrub the trailing lines of the rotating Python `backend.log` file.
+ * @param {number} [maxLines=80] Maximum lines to return.
+ * @returns {{ ok: boolean, lines: string[], path: string }} Scrubbed log tail payload.
+ */
+function readBackendLogTail(maxLines = 80) {
+  try {
+    if (!fs.existsSync(BACKEND_LOG_PATH)) {
+      return { ok: true, lines: [], path: BACKEND_LOG_PATH };
+    }
+    const stat = fs.statSync(BACKEND_LOG_PATH);
+    const readSize = Math.min(stat.size, 65536);
+    const fd = fs.openSync(BACKEND_LOG_PATH, 'r');
+    let text = '';
+    try {
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, Math.max(0, stat.size - readSize));
+      text = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = text
+      .split(/\r?\n/)
+      .slice(-Math.max(1, Math.min(300, maxLines)))
+      .map((line) => scrubElectronText(line, 360))
+      .filter(Boolean);
+    return { ok: true, lines, path: BACKEND_LOG_PATH };
+  } catch (err) {
+    recordElectronEvent('warn', 'backend_log_read_failed', String(err));
+    return { ok: false, lines: [], path: BACKEND_LOG_PATH };
+  }
+}
+
+/**
+ * Build a standalone scrubbed Markdown report from Electron events and `backend.log`.
+ * @param {string} [headerNote] Context note explaining why offline fallback was used.
+ * @returns {string} Paste-ready Markdown debug log.
+ */
+function buildElectronFallbackDebugMarkdown(headerNote = 'Local Python bridge unreachable — offline Electron fallback bundle.') {
+  const tail = readBackendLogTail(80);
+  const lines = [
+    '# Gemini Live Windows Pill — Offline Crash / Debug Log',
+    '',
+    `> ${scrubElectronText(headerNote, 240)}`,
+    '',
+    `- **Generated UTC:** \`${new Date().toISOString()}\``,
+    `- **Platform:** \`${process.platform} ${process.arch}\``,
+    `- **Electron:** \`${process.versions.electron}\` · **Node:** \`${process.versions.node}\``,
+    `- **Bridge URL:** \`${bridgeUrl}\``,
+    '',
+    '## Electron Main Process Events',
+    '```text',
+    ...(electronEvents.length
+      ? electronEvents.map((e) => `[${e.ts_utc}] [${e.level.toUpperCase()}] ${e.event}${e.detail ? ` — ${e.detail}` : ''}`)
+      : ['(no Electron events recorded)']),
+    '```',
+    '',
+    '## Bridge stderr Tail (`backend.log`)',
+    '```text',
+    ...(tail.lines.length ? tail.lines : ['(backend.log empty or missing)']),
+    '```',
+    '',
+  ];
+  return lines.join('\n');
+}
+
+/**
+ * Persist a scrubbed crash snapshot to `%LOCALAPPDATA%\GeminiLiveWindows\logs\last_crash.md`.
+ * @param {string} content Markdown debug report (scrubbed before write).
+ * @returns {boolean} True if persisted cleanly.
+ */
+function writeLastCrashSnapshot(content) {
+  try {
+    fs.mkdirSync(BACKEND_LOG_DIR, { recursive: true });
+    const bounded = String(content || '').slice(0, 262144);
+    fs.writeFileSync(LAST_CRASH_PATH, bounded, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fetch the full session debug bundle from the local bridge (or fall back offline)
+ * and write it directly to the Windows clipboard from the System Tray menu.
+ */
+async function copyDebugLogFromTray() {
+  let content = null;
+  let modeLabel = 'full session';
+  try {
+    const res = await httpCheckJson(
+      bridgePort,
+      '/api/debug/session-log?format=markdown&include_transcripts=true&include_backend_log=true&max_events=300&session_only=true',
+      'GET',
+      3000
+    );
+    if (res && typeof res.content === 'string' && res.content.length > 0) {
+      content = res.content;
+    }
+  } catch {}
+  if (!content) {
+    content = buildElectronFallbackDebugMarkdown('Copied from System Tray while bridge was unreachable.');
+    modeLabel = 'offline fallback';
+  }
+  clipboard.writeText(content);
+  recordElectronEvent('info', 'tray_copied_debug_log', `${modeLabel} (${Buffer.byteLength(content, 'utf8')} bytes)`);
+  try {
+    if (tray && typeof tray.displayBalloon === 'function') {
+      tray.displayBalloon({
+        title: 'Gemini Live Debug Log Copied',
+        content: `Copied ${modeLabel} debug log (${Math.max(1, Math.round(Buffer.byteLength(content, 'utf8') / 1024))} KB) — paste straight into your debugging agent.`,
+      });
+    }
+  } catch {}
+}
+
+process.on('uncaughtException', (err) => {
+  recordElectronEvent('error', 'uncaught_exception', err && err.stack ? err.stack : String(err));
+  writeLastCrashSnapshot(buildElectronFallbackDebugMarkdown(`Electron uncaughtException: ${String(err)}`));
+});
+process.on('unhandledRejection', (reason) => {
+  recordElectronEvent('error', 'unhandled_rejection', String(reason));
+});
 const WATCHDOG_WINDOW_MS = 5 * 60 * 1000;
 const WATCHDOG_MAX_RESTARTS = 5;
 const WATCHDOG_BACKOFF_MS = [1000, 2000, 5000, 5000, 5000];
@@ -261,7 +432,7 @@ function buildTrayIcon() {
   return nativeImage.createFromBuffer(png);
 }
 
-function httpCheckJson(port, urlPath, method = 'GET') {
+function httpCheckJson(port, urlPath, method = 'GET', timeoutMs = 1000) {
   return new Promise((resolve) => {
     const req = http.request(
       {
@@ -269,7 +440,7 @@ function httpCheckJson(port, urlPath, method = 'GET') {
         port,
         path: urlPath,
         method,
-        timeout: 1000,
+        timeout: timeoutMs,
         headers: {
           'X-Pill-Capability': LAUNCH_CAPABILITY,
           Origin: `http://127.0.0.1:${port}`,
@@ -398,20 +569,25 @@ function scheduleBackendRestart(exitCode) {
   const now = Date.now();
   backendRestartTimestamps = backendRestartTimestamps.filter((ts) => now - ts < WATCHDOG_WINDOW_MS);
   if (backendRestartTimestamps.length >= WATCHDOG_MAX_RESTARTS) {
+    const detail = `Bridge exited (${exitCode}) and exceeded auto-restart limit. Click Restart Bridge in Tray.`;
+    recordElectronEvent('error', 'backend_crash_limit', detail);
+    writeLastCrashSnapshot(buildElectronFallbackDebugMarkdown(detail));
     sendToRenderer('pill:backend-status', {
       status: 'crashed',
-      detail: `Bridge exited (${exitCode}) and exceeded auto-restart limit. Click Restart Bridge in Tray.`,
+      detail,
     });
     return;
   }
   const attemptIdx = backendRestartTimestamps.length;
   const delayMs = WATCHDOG_BACKOFF_MS[Math.min(attemptIdx, WATCHDOG_BACKOFF_MS.length - 1)];
   backendRestartTimestamps.push(now);
+  const retryDetail = `Bridge exited unexpectedly (${exitCode}). Restarting in ${Math.round(delayMs / 1000)}s…`;
+  recordElectronEvent('warn', 'backend_restarting', `attempt=${attemptIdx + 1} exitCode=${exitCode}`);
   sendToRenderer('pill:backend-status', {
     status: 'restarting',
     attempt: attemptIdx + 1,
     delayMs,
-    detail: `Bridge exited unexpectedly (${exitCode}). Restarting in ${Math.round(delayMs / 1000)}s…`,
+    detail: retryDetail,
   });
   if (backendRestartTimer) clearTimeout(backendRestartTimer);
   backendRestartTimer = setTimeout(async () => {
@@ -419,6 +595,10 @@ function scheduleBackendRestart(exitCode) {
     if (quitting || manualBackendStop) return;
     startBackendIfNeeded();
     const ok = await waitForBackend(12000);
+    recordElectronEvent(ok ? 'info' : 'error', ok ? 'backend_recovered' : 'backend_recovery_failed', `exitCode=${exitCode}`);
+    if (!ok) {
+      writeLastCrashSnapshot(buildElectronFallbackDebugMarkdown(`Bridge failed to recover after exit code ${exitCode}.`));
+    }
     sendToRenderer('pill:backend-status', {
       status: ok ? 'running' : 'crashed',
       detail: ok ? 'Bridge recovered cleanly.' : 'Bridge failed to recover.',
@@ -430,11 +610,13 @@ function startBackendIfNeeded() {
   const backendDir = path.resolve(__dirname, '..', '..', 'backend');
   const pythonExe = path.join(backendDir, '.venv', 'Scripts', 'python.exe');
   if (!fs.existsSync(pythonExe)) {
+    recordElectronEvent('error', 'backend_python_missing', pythonExe);
     console.error('[Pill] Backend venv python not found:', pythonExe);
     return;
   }
 
   manualBackendStop = false;
+  recordElectronEvent('info', 'backend_spawn', `port=${bridgePort}`);
   const logFd = openRotatingBackendLog();
   const proc = spawn(
     pythonExe,
@@ -979,6 +1161,7 @@ function refreshTrayMenu() {
       click: (item) => setAutostartEnabled(item.checked),
     },
     { label: 'Install Start Menu & Desktop Shortcuts', click: () => { void installDesktopShortcuts(); } },
+    { label: 'Copy Session Debug Log', click: () => { void copyDebugLogFromTray(); } },
     { label: 'Restart Local Bridge', click: () => { void restartBackendManually(); } },
     { type: 'separator' },
     { label: 'Emergency Stop  (Ctrl+Alt+Bksp)', click: () => triggerEmergencyStop() },
@@ -1017,6 +1200,7 @@ function registerGlobalHotkeys() {
   });
   const panelOk = globalShortcut.register('CommandOrControl+Shift+L', toggleDashboard);
   if (!micOk || !panelOk) {
+    recordElectronEvent('warn', 'global_hotkey_partial', JSON.stringify({ micOk, panelOk }));
     console.warn('[Pill] Global hotkey registration partial:', { micOk, panelOk });
   }
 }
@@ -1261,6 +1445,35 @@ function registerIpc() {
   ipcMain.handle('pill:install-shortcuts', (event) => {
     if (!isTrustedIpcSender(event)) return { ok: false, message: 'Untrusted origin.' };
     return installDesktopShortcuts();
+  });
+
+  ipcMain.handle('debug:write-clipboard', (event, text) => {
+    if (!isTrustedIpcSender(event)) return { ok: false };
+    const parsed = z.string().max(524288).safeParse(text);
+    if (!parsed.success) return { ok: false };
+    try {
+      clipboard.writeText(parsed.data);
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  });
+
+  ipcMain.handle('debug:read-backend-log', (event) => {
+    if (!isTrustedIpcSender(event)) return { ok: false, lines: [] };
+    return readBackendLogTail(80);
+  });
+
+  ipcMain.handle('debug:get-electron-events', (event) => {
+    if (!isTrustedIpcSender(event)) return [];
+    return electronEvents.slice(-MAX_ELECTRON_EVENTS);
+  });
+
+  ipcMain.handle('debug:save-crash-snapshot', (event, content) => {
+    if (!isTrustedIpcSender(event)) return { ok: false };
+    const parsed = z.string().max(262144).safeParse(content);
+    if (!parsed.success) return { ok: false };
+    return { ok: writeLastCrashSnapshot(parsed.data), path: LAST_CRASH_PATH };
   });
 }
 

@@ -33,6 +33,12 @@ import {
 import { RunStore } from './lib/runStore';
 import { CursorStore, type SurfaceBindingState, type VirtualCursorState } from './lib/cursorStore';
 import {
+  copyTextWithFallback,
+  downloadDebugReport,
+  sessionDebugLog,
+  type DebugBundleOptions,
+} from './lib/sessionDebugLog';
+import {
   VoiceApprovalController,
   classifyTypedApprovalText,
   formatSpokenApprovalPrompt,
@@ -270,6 +276,19 @@ export function App() {
   const [browserExtStatus, setBrowserExtStatus] = useState<BrowserExtStatus | null>(null);
   const [routines, setRoutines] = useState<Routine[]>([]);
   const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [debugMeta, setDebugMeta] = useState<{
+    sessionId: string | null;
+    eventCount: number;
+    errorCount: number;
+    warnCount: number;
+    loggingHealthy: boolean;
+  }>({
+    sessionId: null,
+    eventCount: 0,
+    errorCount: 0,
+    warnCount: 0,
+    loggingHealthy: true,
+  });
   const [preemptState, setPreemptState] = useState<UserPreemptState>({
     preempted: false,
     trigger: null,
@@ -285,6 +304,25 @@ export function App() {
   preferencesRef.current = preferences;
   const memoryItemsRef = useRef(memoryItems);
   memoryItemsRef.current = memoryItems;
+  const feedRef = useRef(feed);
+  feedRef.current = feed;
+  const modelRef = useRef(model);
+  modelRef.current = model;
+  const connectionErrorRef = useRef(connectionError);
+  connectionErrorRef.current = connectionError;
+  const telemetryRef = useRef(telemetry);
+  telemetryRef.current = telemetry;
+  const metricsRef = useRef(metrics);
+  metricsRef.current = metrics;
+  const triggerModeRef = useRef(triggerMode);
+  triggerModeRef.current = triggerMode;
+  const bridgeConnectedRef = useRef(bridgeConnected);
+  bridgeConnectedRef.current = bridgeConnected;
+  const emergencyStoppedRef = useRef(emergencyStopped);
+  emergencyStoppedRef.current = emergencyStopped;
+  const preemptStateRef = useRef(preemptState);
+  preemptStateRef.current = preemptState;
+  const lastTranscriptTurnRef = useRef<{ kind: 'user' | 'model'; text: string } | null>(null);
 
   const micRmsRef = useRef(0);
   const micPreBufferRef = useRef(new MicPreBuffer(3));
@@ -432,6 +470,18 @@ export function App() {
   }, [rememberKey, apiKey, bridgeConnected]);
 
   const appendTranscriptChunk = useCallback((kind: 'user' | 'model', chunk: string) => {
+    const activeTurn = lastTranscriptTurnRef.current;
+    if (activeTurn && activeTurn.kind === kind) {
+      activeTurn.text = `${activeTurn.text}${chunk}`;
+    } else {
+      if (activeTurn && activeTurn.text.trim()) {
+        sessionDebugLog.record('live', 'info', 'transcript', {
+          role: activeTurn.kind,
+          text: activeTurn.text,
+        });
+      }
+      lastTranscriptTurnRef.current = { kind, text: chunk };
+    }
     setFeed((prev) => {
       const last = prev[prev.length - 1];
       if (last && last.kind === kind) {
@@ -446,7 +496,19 @@ export function App() {
     });
   }, []);
 
+  const flushActiveTranscriptTurn = useCallback(() => {
+    const pending = lastTranscriptTurnRef.current;
+    if (pending && pending.text.trim()) {
+      sessionDebugLog.record('live', 'info', 'transcript', {
+        role: pending.kind,
+        text: pending.text,
+      });
+    }
+    lastTranscriptTurnRef.current = null;
+  }, []);
+
   const appendSystemNotice = useCallback((text: string) => {
+    sessionDebugLog.record('frontend', 'info', 'system_notice', { text });
     setFeed((prev) => [
       ...prev.slice(-120),
       { id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, kind: 'system', text, timestamp: nowTimeLabel() },
@@ -772,6 +834,13 @@ export function App() {
       const isComputerUse = call.name === 'computer_use';
       const isInteractiveAutomation = isComputerUse || call.name === 'browser_task';
       const requestId = `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      sessionDebugLog.record(
+        'live',
+        'info',
+        'tool_dispatch',
+        { tool: call.name, risk, monitor: selectedMonitorRef.current },
+        { requestId }
+      );
       runStoreRef.current.registerCall(requestId, call.id);
       liveCallByRequestIdRef.current.set(requestId, call.id);
       requestIdByLiveCallRef.current.set(call.id, requestId);
@@ -888,6 +957,21 @@ export function App() {
           summary: cardSummary,
           trace: canonicalTrace,
         });
+        sessionDebugLog.record(
+          'live',
+          canonicalOk ? 'info' : 'error',
+          'tool_response',
+          {
+            tool: call.name,
+            ok: canonicalOk,
+            status: cardStatus,
+            execution_ms: res.execution_ms,
+            summary: cardSummary,
+            ...(res.error ? { error: res.error } : {}),
+            ...(canonicalTrace?.diagnostic ? { diagnostic: canonicalTrace.diagnostic } : {}),
+          },
+          { requestId, runId: canonicalTrace?.runId }
+        );
 
         if (term.shouldNotifyLive) {
           if (isComputerUse && canonicalTrace) {
@@ -968,6 +1052,13 @@ export function App() {
           ? runStoreRef.current.applyTerminal(requestId, errTrace)
           : { shouldNotifyLive: true };
         updateToolCard(call.id, { status: 'error', summary: errMsg, trace: errTrace });
+        sessionDebugLog.record(
+          'live',
+          'error',
+          'tool_dispatch_error',
+          { tool: call.name, error: errMsg },
+          { requestId }
+        );
         if (term.shouldNotifyLive) {
           geminiRef.current?.sendToolResponse(call.id, call.name, { ok: false, error: errMsg });
         }
@@ -998,6 +1089,12 @@ export function App() {
       if (res && typeof res.enabled === 'boolean') setAutostartEnabled(res.enabled);
     });
     const unsubBackend = window.pillBridge.onBackendStatus?.((st) => {
+      sessionDebugLog.record(
+        'electron',
+        st.status === 'crashed' ? 'error' : st.status === 'restarting' ? 'warn' : 'info',
+        'backend_status',
+        { status: st.status, attempt: st.attempt, detail: st.detail }
+      );
       if (st.detail) appendSystemNotice(st.detail);
     });
     return () => {
@@ -1232,9 +1329,18 @@ export function App() {
         requestIdByConfirmIdRef.current.delete(id);
         setPendingApprovals((prev) => prev.filter((p) => p.callId !== id));
       },
-      onError: (msg) => appendSystemNotice(msg),
+      onError: (msg) => {
+        sessionDebugLog.record('ws', 'error', 'bridge_error', { message: msg });
+        appendSystemNotice(msg);
+      },
+      onDebugEvent: (level, event, data) => {
+        sessionDebugLog.record('ws', level, event, data);
+      },
     });
     bridgeRef.current = bridge;
+    sessionDebugLog.setFlushHandler((batch) => bridge.postDebugEvents(batch));
+    sessionDebugLog.startAutoFlush(2000);
+    const uninstallErrHooks = sessionDebugLog.installGlobalErrorHooks();
     bridge.connect();
 
     const audio = new LiveAudioEngine({
@@ -1285,9 +1391,38 @@ export function App() {
       onStateChange: (state, detail) => {
         setConnectionState(state);
         setConnectionError(state === 'error' ? detail ?? 'Session error' : null);
+        sessionDebugLog.record(
+          'live',
+          state === 'error' ? 'error' : 'info',
+          'live_state_change',
+          { state, ...(detail ? { detail } : {}) }
+        );
         if (state === 'idle' || state === 'error') {
+          flushActiveTranscriptTurn();
           setInteractionStatus('IDLE');
           setActiveToolVerb(null);
+        }
+        if (state === 'error' && window.pillBridge?.saveCrashSnapshot) {
+          const snapshotMd = sessionDebugLog.buildOfflineMarkdownBundle({
+            reason: `Fatal Gemini Live session error: ${detail ?? 'Session error'}`,
+            model: modelRef.current,
+            computerUseModel: computerUseModelRef.current,
+            cuProvider: cuProviderRef.current,
+            cuSpeedMode: cuSpeedModeRef.current,
+            safetyMode: safetyModeRef.current,
+            triggerMode: triggerModeRef.current,
+            connectionState: state,
+            connectionError: detail ?? 'Session error',
+            bridgeConnected: bridgeConnectedRef.current,
+            emergencyStopped: emergencyStoppedRef.current,
+            preemptState: preemptStateRef.current,
+            telemetry: telemetryRef.current,
+            metrics: metricsRef.current,
+            feed: feedRef.current,
+            includeTranscripts: true,
+            includeBackendLog: true,
+          });
+          void window.pillBridge.saveCrashSnapshot(snapshotMd);
         }
       },
       onAudioOutput: (b64) => audioRef.current?.enqueuePlayback(b64),
@@ -1358,8 +1493,41 @@ export function App() {
     const winTimer = window.setInterval(() => {
       if (bridge.isConnected()) bridge.requestWindowsSnapshot();
     }, 3500);
+    const debugStatusTimer = window.setInterval(() => {
+      const local = sessionDebugLog.getStats();
+      if (bridge.isConnected()) {
+        void bridge.getSessionDebugStatus().then((st) => {
+          if (st) {
+            setDebugMeta({
+              sessionId: st.session_id,
+              eventCount: st.event_count,
+              errorCount: Math.max(st.error_count, local.errorCount),
+              warnCount: Math.max(st.warn_count, local.warnCount),
+              loggingHealthy: st.logging_healthy,
+            });
+          } else {
+            setDebugMeta((prev) => ({
+              ...prev,
+              eventCount: local.eventCount,
+              errorCount: local.errorCount,
+              warnCount: local.warnCount,
+            }));
+          }
+        });
+      } else {
+        setDebugMeta((prev) => ({
+          ...prev,
+          sessionId: null,
+          eventCount: local.eventCount,
+          errorCount: local.errorCount,
+          warnCount: local.warnCount,
+        }));
+      }
+    }, 2500);
 
     const onUnload = () => {
+      flushActiveTranscriptTurn();
+      void sessionDebugLog.flushNow();
       gemini.disconnect();
       bridge.disconnect();
     };
@@ -1368,11 +1536,15 @@ export function App() {
     return () => {
       window.removeEventListener('beforeunload', onUnload);
       window.clearInterval(winTimer);
+      window.clearInterval(debugStatusTimer);
+      uninstallErrHooks();
+      sessionDebugLog.stopAutoFlush();
+      sessionDebugLog.setFlushHandler(null);
       gemini.disconnect();
       void audio.stop();
       bridge.disconnect();
     };
-  }, [appendSystemNotice, appendTranscriptChunk, dispatchSingleToolCall, handleEmergencyStop, handlePttDown, handlePttUp, handleToggleMute, updateScreenPreview, updateToolCard]);
+  }, [appendSystemNotice, appendTranscriptChunk, dispatchSingleToolCall, flushActiveTranscriptTurn, handleEmergencyStop, handlePttDown, handlePttUp, handleToggleMute, updateScreenPreview, updateToolCard]);
 
   const handleVerifyKey = async () => {
     if (!apiKey.trim() && !credentialIdRef.current) return;
@@ -1405,6 +1577,16 @@ export function App() {
     // Phase 1: Do NOT silently clear emergency stop on Play — require explicit Re-Arm!
     setConnectionError(null);
     runStoreRef.current.bumpSessionEpoch();
+    sessionDebugLog.record('live', 'info', 'session_connect_start', {
+      model,
+      computer_use_model: computerUseModelRef.current,
+      cu_provider: cuProviderRef.current,
+      cu_speed_mode: cuSpeedModeRef.current,
+      safety_mode: safetyModeRef.current,
+      trigger_mode: triggerMode,
+      use_ephemeral_tokens: useEphemeralTokens,
+      monitor_index: selectedMonitor,
+    });
 
     const startMuted = typeof opts?.startMuted === 'boolean' ? opts.startMuted : triggerMode === 'ptt';
     setMicMuted(startMuted);
@@ -1500,6 +1682,8 @@ export function App() {
   };
 
   const handleStopSession = () => {
+    flushActiveTranscriptTurn();
+    sessionDebugLog.record('live', 'info', 'session_stop_requested');
     // Phase 1: Stopping voice also cleanly stops any active Computer Use run!
     bridgeRef.current?.cancelComputerUse({ reason: 'session_stopped' });
     setComputerUseActive(false);
@@ -2254,6 +2438,169 @@ export function App() {
         void window.pillBridge?.installShortcuts?.().then((res) => {
           appendSystemNotice(res?.ok ? 'Installed Start Menu & Desktop shortcuts.' : (res?.message || 'Shortcut install failed.'));
         });
+      }}
+      debugSessionId={debugMeta.sessionId}
+      debugEventCount={debugMeta.eventCount}
+      debugErrorCount={debugMeta.errorCount}
+      debugWarnCount={debugMeta.warnCount}
+      debugLoggingHealthy={debugMeta.loggingHealthy}
+      onCopyDebugLog={async (opts?: DebugBundleOptions) => {
+        flushActiveTranscriptTurn();
+        await sessionDebugLog.flushNow();
+        const includeTranscripts = opts?.includeTranscripts ?? true;
+        const includeBackendLog = opts?.includeBackendLog ?? true;
+        const format = opts?.format ?? 'markdown';
+        const sessionOnly = opts?.sessionOnly ?? true;
+        let content = '';
+        let mode: 'online' | 'offline' = 'online';
+        try {
+          if (!bridgeRef.current?.isConnected()) throw new Error('Bridge offline');
+          const bundle = await bridgeRef.current.getSessionDebugLog({
+            format,
+            includeTranscripts,
+            includeBackendLog,
+            sessionOnly,
+            maxEvents: opts?.maxEvents ?? 300,
+          });
+          content = bundle.content;
+        } catch {
+          mode = 'offline';
+          const [backendTail, electronEvs] = await Promise.all([
+            includeBackendLog ? window.pillBridge?.readBackendLogTail?.().catch(() => null) : Promise.resolve(null),
+            window.pillBridge?.getElectronEvents?.().catch(() => []),
+          ]);
+          content = sessionDebugLog.buildOfflineMarkdownBundle({
+            reason: bridgeRef.current?.isConnected()
+              ? 'Backend debug endpoint unavailable — offline client snapshot.'
+              : 'Local Python bridge offline — offline client & backend.log fallback bundle.',
+            model: modelRef.current,
+            computerUseModel: computerUseModelRef.current,
+            cuProvider: cuProviderRef.current,
+            cuSpeedMode: cuSpeedModeRef.current,
+            safetyMode: safetyModeRef.current,
+            triggerMode: triggerModeRef.current,
+            connectionState: connectionStateRef.current,
+            connectionError: connectionErrorRef.current,
+            bridgeConnected: bridgeConnectedRef.current,
+            emergencyStopped: emergencyStoppedRef.current,
+            preemptState: preemptStateRef.current,
+            telemetry: telemetryRef.current,
+            metrics: metricsRef.current,
+            feed: feedRef.current,
+            includeTranscripts,
+            includeBackendLog,
+            backendLogLines: backendTail?.lines ?? [],
+            electronEvents: electronEvs ?? [],
+          });
+        }
+        const ok = await copyTextWithFallback(content);
+        const byteSize = new TextEncoder().encode(content).length;
+        if (ok) {
+          appendSystemNotice(`Copied debug log (${Math.max(1, Math.round(byteSize / 1024))} KB${mode === 'offline' ? ', offline fallback' : ''}).`);
+        }
+        return { ok, byteSize, mode };
+      }}
+      onDownloadDebugLog={async (opts?: DebugBundleOptions) => {
+        flushActiveTranscriptTurn();
+        await sessionDebugLog.flushNow();
+        const format = opts?.format ?? 'markdown';
+        try {
+          const bundle = await bridgeRef.current!.getSessionDebugLog(opts);
+          downloadDebugReport(
+            bundle.content,
+            `gemini-live-debug-${bundle.session_id}.${format === 'json' ? 'json' : 'md'}`,
+            format === 'json' ? 'application/json' : 'text/markdown'
+          );
+        } catch {
+          const backendTail = opts?.includeBackendLog
+            ? await window.pillBridge?.readBackendLogTail?.().catch(() => null)
+            : null;
+          const electronEvs = await window.pillBridge?.getElectronEvents?.().catch(() => []);
+          const content = sessionDebugLog.buildOfflineMarkdownBundle({
+            reason: 'Bridge offline during download.',
+            model: modelRef.current,
+            computerUseModel: computerUseModelRef.current,
+            cuProvider: cuProviderRef.current,
+            cuSpeedMode: cuSpeedModeRef.current,
+            safetyMode: safetyModeRef.current,
+            triggerMode: triggerModeRef.current,
+            connectionState: connectionStateRef.current,
+            connectionError: connectionErrorRef.current,
+            bridgeConnected: bridgeConnectedRef.current,
+            emergencyStopped: emergencyStoppedRef.current,
+            preemptState: preemptStateRef.current,
+            telemetry: telemetryRef.current,
+            metrics: metricsRef.current,
+            feed: feedRef.current,
+            includeTranscripts: opts?.includeTranscripts ?? true,
+            includeBackendLog: opts?.includeBackendLog ?? true,
+            backendLogLines: backendTail?.lines ?? [],
+            electronEvents: electronEvs ?? [],
+          });
+          downloadDebugReport(content, `gemini-live-debug-offline.md`, 'text/markdown');
+        }
+      }}
+      onFetchDebugLogPreview={async (opts: DebugBundleOptions) => {
+        flushActiveTranscriptTurn();
+        await sessionDebugLog.flushNow();
+        try {
+          if (!bridgeRef.current?.isConnected()) throw new Error('Bridge offline');
+          const bundle = await bridgeRef.current.getSessionDebugLog(opts);
+          return bundle.content;
+        } catch {
+          const [backendTail, electronEvs] = await Promise.all([
+            opts.includeBackendLog ? window.pillBridge?.readBackendLogTail?.().catch(() => null) : Promise.resolve(null),
+            window.pillBridge?.getElectronEvents?.().catch(() => []),
+          ]);
+          return sessionDebugLog.buildOfflineMarkdownBundle({
+            reason: 'Preview generated from local offline buffer.',
+            model: modelRef.current,
+            computerUseModel: computerUseModelRef.current,
+            cuProvider: cuProviderRef.current,
+            cuSpeedMode: cuSpeedModeRef.current,
+            safetyMode: safetyModeRef.current,
+            triggerMode: triggerModeRef.current,
+            connectionState: connectionStateRef.current,
+            connectionError: connectionErrorRef.current,
+            bridgeConnected: bridgeConnectedRef.current,
+            emergencyStopped: emergencyStoppedRef.current,
+            preemptState: preemptStateRef.current,
+            telemetry: telemetryRef.current,
+            metrics: metricsRef.current,
+            feed: feedRef.current,
+            includeTranscripts: opts.includeTranscripts ?? true,
+            includeBackendLog: opts.includeBackendLog ?? true,
+            backendLogLines: backendTail?.lines ?? [],
+            electronEvents: electronEvs ?? [],
+          });
+        }
+      }}
+      onNewDebugSession={async () => {
+        sessionDebugLog.clear();
+        const st = await bridgeRef.current?.startNewDebugSession('manual');
+        if (st) {
+          setDebugMeta({
+            sessionId: st.session_id,
+            eventCount: st.event_count,
+            errorCount: st.error_count,
+            warnCount: st.warn_count,
+            loggingHealthy: st.logging_healthy,
+          });
+        } else {
+          setDebugMeta((prev) => ({ ...prev, eventCount: 0, errorCount: 0, warnCount: 0 }));
+        }
+      }}
+      onClearDebugLog={async () => {
+        sessionDebugLog.clear();
+        const st = await bridgeRef.current?.clearSessionDebugLog();
+        setDebugMeta((prev) => ({
+          ...prev,
+          sessionId: st?.session_id ?? prev.sessionId,
+          eventCount: 0,
+          errorCount: 0,
+          warnCount: 0,
+          loggingHealthy: st?.logging_healthy ?? prev.loggingHealthy,
+        }));
       }}
       onEmergencyStop={handleEmergencyStop}
       onQuit={() => void window.pillBridge?.quit()}

@@ -55,6 +55,10 @@ export interface PillBridgeAPI {
   getAutostart?: () => Promise<{ enabled: boolean }>;
   setAutostart?: (enabled: boolean) => Promise<{ enabled: boolean }>;
   installShortcuts?: () => Promise<{ ok: boolean; message: string }>;
+  writeClipboardText?: (text: string) => Promise<{ ok: boolean }>;
+  readBackendLogTail?: () => Promise<{ ok: boolean; lines: string[]; path?: string }>;
+  getElectronEvents?: () => Promise<Array<{ ts_utc: string; level: string; event: string; detail?: string }>>;
+  saveCrashSnapshot?: (content: string) => Promise<{ ok: boolean; path?: string }>;
   onHotkey: (
     cb: (action: 'toggle_mic' | 'emergency_stop' | 'toggle_voice_text' | 'ptt_down' | 'ptt_up' | 'toggle_session') => void
   ) => () => void;

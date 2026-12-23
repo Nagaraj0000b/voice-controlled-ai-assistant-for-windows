@@ -70,6 +70,7 @@ from .experience_learner import (
     extract_domain,
     extract_midrun_recovery_lessons,
     mine_recent_trace_errors,
+    sanitize_args_for_memory,
 )
 from .app_catalog import (
     detect_ambiguous_candidates,
@@ -164,12 +165,17 @@ from .schemas import (
 from .schemas import is_safe_app_uri
 from .screen_capture import ScreenCaptureService
 from .screen_overlay import ScreenOverlayService
+from .session_logger import (
+    ClientDebugEventBatch,
+    MAX_CLIENT_BODY_BYTES,
+    SessionDebugRecorder,
+)
 from .strokes import MouseDrawStrokesArgs, execute_stroke_batch
 from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller, resolve_app_executable
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.10.0"
+BRIDGE_VERSION = "1.11.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -184,6 +190,9 @@ class BridgeRuntime:
         self.memory = MemoryStore()
         self.rea_bridge = ReaBridge()
         self.privacy_shield = PrivacyShield()
+        self.session_log = SessionDebugRecorder(
+            blocked_url_checker=lambda url: self.privacy_shield.is_url_blocked(url)[0]
+        )
         self.screen = ScreenCaptureService(privacy_shield=self.privacy_shield)
         self.browser_ext = BrowserExtensionBridge(privacy_shield=self.privacy_shield)
         self.overlay = ScreenOverlayService()
@@ -265,6 +274,56 @@ class BridgeRuntime:
                 fh.write(_json.dumps(entry, ensure_ascii=False) + "\n")
         except Exception:
             pass
+        self.session_log.record(
+            source="tool",
+            level="error",
+            event="tool_error",
+            data={"tool": tool_name, "execution_ms": round(execution_ms, 1), "error": entry["error"]},
+        )
+
+    def build_debug_runtime_snapshot(self) -> dict[str, Any]:
+        """Collect non-sensitive live runtime metadata for debug bundle headers.
+
+        Returns
+        -------
+        dict[str, Any]
+            Sanitized snapshot containing version, monitors, model/route defaults,
+            Privacy Shield status, browser extension status, arbiter/emergency state,
+            and recent error counts — never credentials or raw media.
+        """
+        prefs = self.memory.get_preferences()
+        try:
+            monitors = [m.model_dump() for m in self.screen.list_monitors()]
+        except Exception:
+            monitors = []
+        try:
+            browser_ok, browser_msg = probe_playwright_available()
+        except Exception:
+            browser_ok, browser_msg = False, "probe_error"
+        return {
+            "bridge_version": BRIDGE_VERSION,
+            "protocol_version": 2,
+            "monitors": monitors,
+            "connected_ws_clients": len(self.clients),
+            "emergency_stopped": self.run_manager.input_guard.is_emergency_stopped,
+            "input_arbiter": {
+                "hooks_installed": self.arbiter.get_state().hooks_installed,
+                "preempted": self.arbiter.is_preempted,
+            },
+            "agent_browser_available": browser_ok,
+            "agent_browser_note": browser_msg,
+            "browser_ext": {
+                "connected": bool(self.browser_ext.status().get("connected")),
+                "browser": self.browser_ext.status().get("browser"),
+                "tab_count": self.browser_ext.status().get("tab_count"),
+            },
+            "privacy_shield": self.privacy_shield.status(),
+            "action_speed": prefs.action_speed,
+            "keep_focus_mode": prefs.keep_focus_mode,
+            "preferred_browser": prefs.preferred_browser,
+            "memory_stats": self.memory.stats(),
+            "session_debug": self.session_log.status(),
+        }
 
     def apply_preferences(self, prefs: UserPreferences) -> None:
         """Apply persisted user preferences to the live controller and overlay services."""
@@ -288,6 +347,15 @@ class BridgeRuntime:
         )
 
     def _handle_user_preempt(self, trigger: PreemptTrigger) -> None:
+        self.session_log.record(
+            source="hotkey",
+            level="info",
+            event="user_preempted",
+            data={
+                "trigger": trigger,
+                "requires_explicit_resume": self.arbiter.get_state().requires_explicit_resume,
+            },
+        )
         self._emit_async_event(
             {
                 "v": 2,
@@ -298,11 +366,18 @@ class BridgeRuntime:
         )
 
     def _handle_user_resume(self, reason: str) -> None:
+        self.session_log.record(source="hotkey", level="info", event="user_resumed", data={"reason": reason})
         self._emit_async_event({"v": 2, "type": "user_resumed", "reason": reason})
 
     def _handle_double_esc(self) -> None:
         """Skydive Double-Esc soft stop: cancels the active task immediately without latching emergency stop."""
         act = self.run_manager.get_active()
+        self.session_log.record(
+            source="hotkey",
+            level="warn",
+            event="double_esc_stop",
+            run_id=act.run_id if act else None,
+        )
         if act and not act.finalized:
             self.run_manager.cancel_run(act.owner_id, run_id=act.run_id)
         if self.controller.input_guard is not None:
@@ -317,6 +392,16 @@ class BridgeRuntime:
         )
 
     def _handle_demo_update(self, payload: dict[str, Any]) -> None:
+        self.session_log.record(
+            source="teach",
+            level="info",
+            event="teach_status",
+            data={
+                "recording": bool(payload.get("recording")),
+                "step_count": payload.get("step_count"),
+                "task_name": payload.get("task_name"),
+            },
+        )
         self._emit_async_event({"v": 2, "type": "teach_status", **payload})
 
     def rescan_installed_apps(self, *, force_refresh: bool = False) -> dict[str, Any]:
@@ -666,6 +751,12 @@ class BridgeRuntime:
             asyncio.run_coroutine_threadsafe(self.broadcast(payload), self.loop)
 
     def _handle_global_hotkey(self, action: str) -> None:
+        self.session_log.record(
+            source="hotkey",
+            level="warn" if action == "emergency_stop" else "debug",
+            event="global_hotkey",
+            data={"action": action},
+        )
         if action == "emergency_stop":
             self.cancel_direct_requests()
             self.run_manager.emergency_stop_global()
@@ -832,6 +923,13 @@ class BridgeRuntime:
         with self._steer_lock:
             self._steer_queue.setdefault(run_id, []).append(instruction)
             self._steer_hints.setdefault(run_id, []).append(scrub_sensitive_text(instruction, max_len=200))
+        self.session_log.record(
+            source="cu",
+            level="info",
+            event="steer_queued",
+            run_id=run_id,
+            data={"instruction_len": len(instruction)},
+        )
 
     def pop_steer(self, run_id: str) -> str | None:
         with self._steer_lock:
@@ -946,6 +1044,22 @@ class BridgeRuntime:
             },
             state="accepted",
         )
+        self.session_log.record(
+            source="cu",
+            level="info",
+            event="cu_accepted",
+            run_id=lease.run_id,
+            request_id=req.request_id,
+            data={
+                "task_id": checkpoint.task_id,
+                "goal": scrub_sensitive_text(parsed.goal, max_len=160),
+                "model": parsed.model or DEFAULT_COMPUTER_USE_MODEL,
+                "provider": parsed.provider,
+                "speed_mode": parsed.speed_mode,
+                "safety_mode": req.safety_mode,
+                "max_steps": parsed.max_steps,
+            },
+        )
         _send_ws(accepted_ev)
 
         # Heartbeat daemon emitting every 3s while run is active
@@ -1008,6 +1122,21 @@ class BridgeRuntime:
                 state=str(info.get("phase", "observing")),
             )
             _send_ws(stamped)
+            self.session_log.record(
+                source="cu",
+                level="debug",
+                event="cu_step",
+                run_id=lease.run_id,
+                request_id=req.request_id,
+                data={
+                    "phase": str(info.get("phase", "thinking")),
+                    "turn": int(info.get("turn", 1)),
+                    "step": int(info.get("step", 0)),
+                    "action": info.get("action"),
+                    "effect": str(info.get("effect", "none")),
+                    "intent": scrub_sensitive_text(str(info.get("intent", "")), max_len=120),
+                },
+            )
 
         def _on_confirm(explanation: str, action: str, args: dict[str, Any]) -> bool:
             if not websocket or not self.loop or self.loop.is_closed():
@@ -1034,7 +1163,23 @@ class BridgeRuntime:
             }
             stamped = self.events.append(lease.run_id, ev_payload, state="awaiting_approval", pending_approval=ev_payload)
             _send_ws(stamped)
+            self.session_log.record(
+                source="cu",
+                level="info",
+                event="cu_confirm_requested",
+                run_id=lease.run_id,
+                request_id=req.request_id,
+                data={"action": action, "confirm_id": conf.confirm_id},
+            )
             approved, _reason = self.run_manager.wait_for_confirmation(conf, lease.cancel_event)
+            self.session_log.record(
+                source="cu",
+                level="info" if approved else "warn",
+                event="cu_confirm_resolved",
+                run_id=lease.run_id,
+                request_id=req.request_id,
+                data={"action": action, "confirm_id": conf.confirm_id, "approved": approved},
+            )
             done_ev = self.events.append(lease.run_id, {"type": "computer_use_confirm_done", "request_id": req.request_id, "confirm_id": conf.confirm_id, "approved": approved}, clear_approval=True)
             _send_ws(done_ev)
             return approved
@@ -1261,6 +1406,41 @@ class BridgeRuntime:
             )
             self.events.append(lease.run_id, result.model_dump(), state=cu_res.state, clear_approval=True, terminal_result=result.model_dump())
             self.run_manager.finalize_lease(lease.run_id, status=cu_res.state, terminal_result=result.model_dump())
+            self.session_log.record(
+                source="cu",
+                level="info" if cu_res.ok else ("warn" if cu_res.state in ("needs_user", "cancelled", "partial") else "error"),
+                event="cu_terminal",
+                run_id=lease.run_id,
+                request_id=req.request_id,
+                data={
+                    "state": cu_res.state,
+                    "ok": cu_res.ok,
+                    "stopped_reason": None if cu_res.ok else cu_res.stopped_reason,
+                    "model": cu_res.model,
+                    "mode": cu_res.mode,
+                    "turns": cu_res.turns,
+                    "issued_mutations": cu_res.issued_mutations,
+                    "verified_actions": cu_res.verified_actions,
+                    "execution_ms": elapsed,
+                    "summary": scrub_sensitive_text(cu_res.summary, max_len=200),
+                },
+            )
+            if not cu_res.ok:
+                self.session_log.record_failed_run_detail(
+                    {
+                        "run_id": lease.run_id,
+                        "request_id": req.request_id,
+                        "tool": "computer_use",
+                        "state": cu_res.state,
+                        "stopped_reason": cu_res.stopped_reason,
+                        "summary": cu_res.summary,
+                        "execution_ms": elapsed,
+                        "diagnostic": out_dict.get("diagnostic"),
+                        "phase_timings_ms": out_dict.get("phase_timings_ms"),
+                        "truth_gate": out_dict.get("truth_gate"),
+                        "actions": out_dict.get("actions"),
+                    }
+                )
             return result
         except Exception as exc:
             elapsed = round((time.perf_counter() - started) * 1000.0, 2)
@@ -1285,6 +1465,26 @@ class BridgeRuntime:
             )
             self.events.append(lease.run_id, result.model_dump(), state="failed", clear_approval=True, terminal_result=result.model_dump())
             self.run_manager.finalize_lease(lease.run_id, status="failed", terminal_result=result.model_dump())
+            self.session_log.record(
+                source="cu",
+                level="error",
+                event="cu_exception",
+                run_id=lease.run_id,
+                request_id=req.request_id,
+                data={"error_code": diag.error_code, "message": diag.safe_message, "execution_ms": elapsed},
+            )
+            self.session_log.record_failed_run_detail(
+                {
+                    "run_id": lease.run_id,
+                    "request_id": req.request_id,
+                    "tool": "computer_use",
+                    "state": "failed",
+                    "stopped_reason": diag.error_code,
+                    "summary": diag.safe_message,
+                    "execution_ms": elapsed,
+                    "diagnostic": diag.to_dict(),
+                }
+            )
             return result
         finally:
             self.controller.set_active_generation(None)
@@ -1482,6 +1682,13 @@ class BridgeRuntime:
         name = req.tool_name
         raw_args = req.args
         image_b64: str | None = None
+        self.session_log.record(
+            source="tool",
+            level="debug",
+            event="tool_start",
+            request_id=req.request_id,
+            data={"tool": name, "args": sanitize_args_for_memory(raw_args)},
+        )
 
         # Pre-execution Phase 1 unified EffectBroker check (block > confirm > allow, fail-closed)!
         active_hwnd = self.controller._get_active_hwnd()
@@ -1563,6 +1770,17 @@ class BridgeRuntime:
             on_confirm=_direct_on_confirm if websocket else None,
         )
         if not decision.allowed:
+            self.session_log.record(
+                source="tool",
+                level="warn",
+                event="tool_policy_blocked",
+                request_id=req.request_id,
+                data={
+                    "tool": name,
+                    "status": decision.status,
+                    "reason_code": decision.reason_code,
+                },
+            )
             return ToolExecutionResult(
                 request_id=req.request_id,
                 tool_name=name,
@@ -2380,6 +2598,20 @@ class BridgeRuntime:
                     status="succeeded" if ok_tool else "failed",
                     terminal_result={"ok": ok_tool, "error": err_tool},
                 )
+            self.session_log.record(
+                source="tool",
+                level="info" if ok_tool else "error",
+                event="tool_result",
+                run_id=lease.run_id if lease else None,
+                request_id=req.request_id,
+                data={
+                    "tool": name,
+                    "ok": ok_tool,
+                    "execution_ms": elapsed,
+                    **({"error": scrub_sensitive_text(err_tool, max_len=200)} if err_tool else {}),
+                    **({"learned_hint": scrub_sensitive_text(str(data.get("learned_hint")), max_len=140)} if isinstance(data, dict) and data.get("learned_hint") else {}),
+                },
+            )
             return res
         except ValidationError as exc:
             elapsed = round((time.perf_counter() - started) * 1000.0, 2)
@@ -2412,6 +2644,15 @@ async def lifespan(_app: FastAPI):
     runtime.loop = asyncio.get_running_loop()
     runtime.hotkeys.start()
     runtime.arbiter.start()
+    runtime.session_log.record(
+        source="backend",
+        level="info",
+        event="bridge_started",
+        data={
+            "version": BRIDGE_VERSION,
+            "desktop_mode": bool(os.environ.get("PILL_DESKTOP_MODE")),
+        },
+    )
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         def _startup_brain_sync() -> None:
             try:
@@ -2427,6 +2668,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        runtime.session_log.record(source="backend", level="info", event="bridge_stopping")
         if runtime.demo_recorder.is_recording:
             runtime.demo_recorder.cancel()
         runtime.run_manager.emergency_stop_global()
@@ -2489,7 +2731,74 @@ async def health(request: Request) -> dict[str, Any]:
         "privacy_shield": runtime.privacy_shield.status(),
         "browser_ext": runtime.browser_ext.status(),
         "rea_tools": probe_re_tools().model_dump(),
+        "session_debug": runtime.session_log.status(),
     }
+
+
+@app.post("/api/debug/events")
+async def ingest_debug_events(request: Request) -> dict[str, Any]:
+    """Ingest a bounded, Zero-Trust validated batch of frontend/Live/Electron debug events."""
+    _require_http_auth(request)
+    raw_body = await request.body()
+    if len(raw_body) > MAX_CLIENT_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Debug event batch exceeds 64 KiB limit.")
+    try:
+        batch = ClientDebugEventBatch.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=scrub_sensitive_text(str(exc), max_len=240)) from exc
+    return runtime.session_log.ingest_client_events(batch)
+
+
+@app.get("/api/debug/status")
+async def get_debug_status(request: Request) -> dict[str, Any]:
+    """Return compact counters for the active session debug flight recorder."""
+    _require_http_auth(request)
+    return runtime.session_log.status()
+
+
+@app.get("/api/debug/session-log")
+async def get_session_debug_log(
+    request: Request,
+    format: str = "markdown",
+    include_transcripts: bool = True,
+    include_backend_log: bool = True,
+    max_events: int = 300,
+    session_only: bool = True,
+) -> dict[str, Any]:
+    """Build and return a sanitized, paste-ready session debug bundle for AI debugging agents."""
+    _require_http_auth(request)
+    bundle_format = "json" if format.strip().lower() == "json" else "markdown"
+    snapshot = await asyncio.to_thread(runtime.build_debug_runtime_snapshot)
+    return await asyncio.to_thread(
+        runtime.session_log.build_bundle,
+        format=bundle_format,
+        include_transcripts=include_transcripts,
+        include_backend_log=include_backend_log,
+        max_events=max_events,
+        session_only=session_only,
+        runtime_snapshot=snapshot,
+    )
+
+
+@app.post("/api/debug/session-log/new")
+async def start_new_debug_session(request: Request) -> dict[str, Any]:
+    """Rotate the in-memory session flight recorder to a fresh logical ``session_id``."""
+    _require_http_auth(request)
+    reason = "manual"
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and isinstance(body.get("reason"), str):
+            reason = scrub_sensitive_text(body["reason"], max_len=64) or "manual"
+    except Exception:
+        pass
+    return runtime.session_log.start_new_session(reason=reason)
+
+
+@app.post("/api/debug/session-log/clear")
+async def clear_debug_session(request: Request) -> dict[str, Any]:
+    """Clear the in-memory session debug buffer without deleting rotating JSONL files."""
+    _require_http_auth(request)
+    return runtime.session_log.clear()
 
 
 @app.get("/api/preferences")
@@ -2982,6 +3291,7 @@ async def ws_browser_ext(websocket: WebSocket) -> None:
             await websocket.close(code=4401)
             return
         if not runtime.browser_ext.verify_token(str(raw_hello.get("token") or "")):
+            runtime.session_log.record(source="browser_ext", level="warn", event="ext_auth_rejected")
             await websocket.send_json({"type": "hello_ack", "ok": False, "error": "Invalid pairing token."})
             await websocket.close(code=4401)
             return
@@ -2991,6 +3301,12 @@ async def ws_browser_ext(websocket: WebSocket) -> None:
             asyncio.get_running_loop(),
             browser=str(raw_hello.get("browser") or "chromium"),
             tab_count=int(raw_hello.get("tab_count") or 0),
+        )
+        runtime.session_log.record(
+            source="browser_ext",
+            level="info",
+            event="ext_connected",
+            data={"browser": str(raw_hello.get("browser") or "chromium"), "tab_count": int(raw_hello.get("tab_count") or 0)},
         )
         await websocket.send_json({"type": "hello_ack", "ok": True, "version": BRIDGE_VERSION})
         await runtime.broadcast({"v": 2, "type": "browser_ext_status", **runtime.browser_ext.status()})
@@ -3008,6 +3324,7 @@ async def ws_browser_ext(websocket: WebSocket) -> None:
     finally:
         if authed:
             runtime.browser_ext.detach(websocket)
+            runtime.session_log.record(source="browser_ext", level="info", event="ext_disconnected")
             await runtime.broadcast({"v": 2, "type": "browser_ext_status", **runtime.browser_ext.status()})
 
 
@@ -3168,6 +3485,7 @@ async def control_websocket(websocket: WebSocket) -> None:
     owner_id = f"ws_{uuid.uuid4().hex[:12]}"
     runtime.clients.add(websocket)
     runtime._ws_owners[websocket] = owner_id
+    runtime.session_log.record(source="ws", level="info", event="ws_connected", data={"owner_id": owner_id, "clients": len(runtime.clients)})
     stream_task: asyncio.Task[None] | None = None
     tool_tasks: set[asyncio.Task[None]] = set()
     # Serialize mutating direct tools per WS owner so multi-tool Gemini turns execute cleanly
@@ -3291,6 +3609,7 @@ async def control_websocket(websocket: WebSocket) -> None:
                 },
                 "overlay_capture_excluded": runtime.overlay.capture_exclusion_status(),
                 "rea_tools": probe_re_tools().model_dump(),
+                "session_debug": runtime.session_log.status(),
             }
         )
 
@@ -3480,6 +3799,7 @@ async def control_websocket(websocket: WebSocket) -> None:
                     await websocket.send_json({"v": 2, "type": "error", "message": f"Volume error: {scrub_sensitive_text(str(exc))}"})
 
             elif msg_type == "emergency_stop":
+                runtime.session_log.record(source="ws", level="warn", event="emergency_stop", data={"owner_id": owner_id})
                 await _stop_stream()
                 runtime.cancel_direct_requests()
                 fence = runtime.run_manager.emergency_stop_global()
@@ -3487,6 +3807,7 @@ async def control_websocket(websocket: WebSocket) -> None:
                 await websocket.send_json({"v": 2, "type": "emergency_stop_ack", **status, "fence": fence})
 
             elif msg_type == "rearm_emergency_stop" or msg_type == "clear_emergency_stop":
+                runtime.session_log.record(source="ws", level="info", event="rearm_emergency_stop", data={"owner_id": owner_id})
                 runtime.controller.clear_emergency_stop()
                 rearm = runtime.run_manager.rearm_emergency_stop()
                 await websocket.send_json({"v": 2, "type": "emergency_stop_cleared", **rearm})
@@ -3505,6 +3826,7 @@ async def control_websocket(websocket: WebSocket) -> None:
             task.cancel()
         runtime.clients.discard(websocket)
         runtime._ws_owners.pop(websocket, None)
+        runtime.session_log.record(source="ws", level="info", event="ws_disconnected", data={"owner_id": owner_id, "clients": len(runtime.clients)})
         if not runtime.clients:
             runtime.arbiter.release_ptt_if_held()
             runtime.run_manager.input_guard.release_all_owned()

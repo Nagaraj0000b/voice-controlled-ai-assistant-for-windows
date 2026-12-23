@@ -146,6 +146,14 @@ import type {
 } from '../types/app';
 import type { VoiceApprovalClassifyResult } from './voiceApproval';
 import type { CursorPhase, SurfaceIsolation, SurfaceKind } from './cursorStore';
+import {
+  DebugBundleResponseSchema,
+  DebugStatusSchema,
+  type DebugBundleOptions,
+  type DebugBundleResponse,
+  type DebugLogEvent,
+  type DebugStatusResponse,
+} from './sessionDebugLog';
 
 export interface SurfaceBoundEvent {
   run_id: string;
@@ -253,6 +261,7 @@ export interface BridgeListeners {
   onBrowserExtStatus?: (status: BrowserExtStatus) => void;
   onTeachStatus?: (status: TeachTaskStatus) => void;
   onError?: (message: string) => void;
+  onDebugEvent?: (level: 'info' | 'warn' | 'error', event: string, data?: Record<string, unknown>) => void;
 }
 
 export class WindowsBridgeClient {
@@ -530,8 +539,13 @@ export class WindowsBridgeClient {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       this.listeners.onConnectionChange?.(false);
+      this.listeners.onDebugEvent?.('warn', 'ws_closed', {
+        code: ev?.code ?? null,
+        reason: ev?.reason || null,
+        manual: this.closedManually,
+      });
       this.confirmToRequestId.clear();
       for (const [id, entry] of this.pending.entries()) {
         window.clearTimeout(entry.timer);
@@ -1256,5 +1270,79 @@ export class WindowsBridgeClient {
       throw new Error(String((detail as { detail?: string }).detail ?? res.statusText));
     }
     return VoicesResponseSchema.parse(await res.json());
+  }
+
+  /**
+   * Upload a bounded batch of sanitized client/Live/Electron debug events to the local bridge.
+   * Never throws or logs on failure to prevent infinite debug-logging feedback loops.
+   */
+  async postDebugEvents(events: DebugLogEvent[]): Promise<boolean> {
+    if (!events.length) return true;
+    try {
+      const res = await fetch(`${BRIDGE_HTTP_URL}/api/debug/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ events: events.slice(0, 50) }),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Fetch compact live counters for the active backend session debug recorder. */
+  async getSessionDebugStatus(): Promise<DebugStatusResponse | null> {
+    try {
+      const res = await fetch(`${BRIDGE_HTTP_URL}/api/debug/status`);
+      if (!res.ok) return null;
+      return DebugStatusSchema.parse(await res.json());
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Fetch a complete, sanitized, paste-ready session debug bundle from the local bridge.
+   * Throws when the bridge is unreachable so callers can cleanly invoke offline fallback.
+   */
+  async getSessionDebugLog(options: DebugBundleOptions = {}): Promise<DebugBundleResponse> {
+    const params = new URLSearchParams({
+      format: options.format ?? 'markdown',
+      include_transcripts: String(options.includeTranscripts ?? true),
+      include_backend_log: String(options.includeBackendLog ?? true),
+      session_only: String(options.sessionOnly ?? true),
+      max_events: String(options.maxEvents ?? 300),
+    });
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/debug/session-log?${params.toString()}`);
+    if (!res.ok) {
+      throw new Error(`Debug log fetch failed (${res.status})`);
+    }
+    return DebugBundleResponseSchema.parse(await res.json());
+  }
+
+  /** Rotate the backend session flight recorder to a fresh logical session ID. */
+  async startNewDebugSession(reason = 'manual'): Promise<DebugStatusResponse | null> {
+    try {
+      const res = await fetch(`${BRIDGE_HTTP_URL}/api/debug/session-log/new`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
+      });
+      if (!res.ok) return null;
+      return DebugStatusSchema.parse(await res.json());
+    } catch {
+      return null;
+    }
+  }
+
+  /** Clear in-memory events on the backend without deleting rotating JSONL files. */
+  async clearSessionDebugLog(): Promise<DebugStatusResponse | null> {
+    try {
+      const res = await fetch(`${BRIDGE_HTTP_URL}/api/debug/session-log/clear`, { method: 'POST' });
+      if (!res.ok) return null;
+      return DebugStatusSchema.parse(await res.json());
+    } catch {
+      return null;
+    }
   }
 }
