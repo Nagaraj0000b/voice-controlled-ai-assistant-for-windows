@@ -14,6 +14,7 @@ Eliminates every concurrency & authorization race:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -22,7 +23,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 import uuid
 
 from .bridge_auth import default_appdata_dir
@@ -80,15 +81,19 @@ class ActionLedger:
         self._init_schema()
         self.reconcile_interrupted_readonly()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=FULL;")
-        return conn
+        try:
+            conn.execute("PRAGMA synchronous=FULL;")
+            yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._lock:
             with self._connect() as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS requests (
@@ -273,6 +278,10 @@ class ActiveLease:
 class RunManager:
     """Coordinates exclusive desktop mutation leases, scoped cancellation, and bound confirmations."""
 
+    MAX_TRACKED_RUNS = 256
+    MAX_TOMBSTONES = 512
+    TOMBSTONE_TTL_S = 300.0
+
     def __init__(self, *, input_guard: InputGuard | None = None, ledger: ActionLedger | None = None) -> None:
         self.input_guard = input_guard or InputGuard()
         self.ledger = ledger or ActionLedger()
@@ -281,8 +290,29 @@ class RunManager:
         self._runs_by_id: dict[str, ActiveLease] = {}
         self._runs_by_request: dict[tuple[str, str], ActiveLease] = {}
         self._confirmations: dict[str, PendingConfirmation] = {}
-        self._cancelled_tombstones: set[tuple[str, str]] = set()
+        self._cancelled_tombstones: dict[tuple[str, str], float] = {}
         self._revoking_run_id: str | None = None
+
+    def _prune_caches_locked(self) -> None:
+        """Keep tracked finalized runs and cancel tombstones bounded during long sessions."""
+        now = time.monotonic()
+        if self._cancelled_tombstones:
+            expired = [k for k, ts in self._cancelled_tombstones.items() if now - ts > self.TOMBSTONE_TTL_S]
+            for k in expired:
+                self._cancelled_tombstones.pop(k, None)
+            while len(self._cancelled_tombstones) > self.MAX_TOMBSTONES:
+                oldest_k = next(iter(self._cancelled_tombstones))
+                self._cancelled_tombstones.pop(oldest_k, None)
+        if len(self._runs_by_id) > self.MAX_TRACKED_RUNS:
+            to_evict = len(self._runs_by_id) - self.MAX_TRACKED_RUNS
+            for rid in list(self._runs_by_id.keys()):
+                if to_evict <= 0:
+                    break
+                lease = self._runs_by_id.get(rid)
+                if lease is not None and lease.finalized and lease is not self._active:
+                    self._runs_by_id.pop(rid, None)
+                    self._runs_by_request.pop((lease.owner_id, lease.request_id), None)
+                    to_evict -= 1
 
     def get_active(self) -> ActiveLease | None:
         with self._lock:
@@ -336,7 +366,7 @@ class RunManager:
             if self.input_guard.is_emergency_stopped:
                 return None, "emergency_stopped", None
             if (owner_id, request_id) in self._cancelled_tombstones:
-                self._cancelled_tombstones.discard((owner_id, request_id))
+                self._cancelled_tombstones.pop((owner_id, request_id), None)
                 return None, "cancelled_before_accept", None
             if self._revoking_run_id is not None or (self._active is not None and not self._active.finalized):
                 return None, "busy", None
@@ -360,6 +390,7 @@ class RunManager:
             self._active = lease
             self._runs_by_id[run_id] = lease
             self._runs_by_request[(owner_id, request_id)] = lease
+            self._prune_caches_locked()
             return lease, None, None
 
     def bump_revision(self, owner_id: str, run_id: str, *, expected_revision: int | None = None) -> tuple[int | None, str | None]:
@@ -428,7 +459,8 @@ class RunManager:
             lease = self._active
             if not lease or lease.finalized:
                 if request_id and not run_id:
-                    self._cancelled_tombstones.add((owner_id, request_id))
+                    self._cancelled_tombstones[(owner_id, request_id)] = time.monotonic()
+                    self._prune_caches_locked()
                     return True, "tombstone_recorded"
                 return False, "no_active_run"
             if lease.owner_id != owner_id:
@@ -436,7 +468,8 @@ class RunManager:
             if run_id and lease.run_id != run_id:
                 return False, "run_mismatch"
             if request_id and lease.request_id != request_id:
-                self._cancelled_tombstones.add((owner_id, request_id))
+                self._cancelled_tombstones[(owner_id, request_id)] = time.monotonic()
+                self._prune_caches_locked()
                 return True, "tombstone_recorded"
             if revision is not None and lease.revision != revision:
                 return False, "stale_revision"

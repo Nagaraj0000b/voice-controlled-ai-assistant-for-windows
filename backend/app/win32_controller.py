@@ -1550,7 +1550,54 @@ class Win32Controller:
     def close_window(self, args: CloseWindowArgs) -> dict[str, Any]:
         target = self._resolve_window(args.hwnd, args.title_or_process)
         posted = bool(user32.PostMessageW(target.hwnd, WM_CLOSE, 0, 0))
-        return {"closed_requested": posted, "hwnd": target.hwnd, "title": target.title}
+        if not posted:
+            return {
+                "closed_requested": False,
+                "closed": False,
+                "still_open": True,
+                "blocked_by_dialog": False,
+                "hwnd": target.hwnd,
+                "title": target.title,
+                "warning": f"Windows rejected WM_CLOSE for '{target.title}'.",
+            }
+        # Verify the window actually dismissed rather than sitting behind a modal prompt
+        # (e.g. Chrome 'Leave site?' or Notepad 'Save changes?').
+        deadline = time.monotonic() + 1.0
+        closed = False
+        while time.monotonic() < deadline:
+            if not user32.IsWindow(target.hwnd) or not user32.IsWindowVisible(target.hwnd):
+                closed = True
+                break
+            time.sleep(0.05)
+
+        if closed:
+            return {
+                "closed_requested": True,
+                "closed": True,
+                "still_open": False,
+                "blocked_by_dialog": False,
+                "hwnd": target.hwnd,
+                "title": target.title,
+            }
+
+        fg_hwnd = self._get_active_hwnd()
+        fg_title = self._get_window_title(fg_hwnd) if fg_hwnd else ""
+        blocked_by_dialog = bool(fg_hwnd and fg_hwnd != target.hwnd) or bool(
+            fg_title and any(k in fg_title.lower() for k in ("leave", "save", "confirm", "close", "exit"))
+        )
+        return {
+            "closed_requested": True,
+            "closed": False,
+            "still_open": True,
+            "blocked_by_dialog": blocked_by_dialog,
+            "hwnd": target.hwnd,
+            "title": target.title,
+            "foreground_window": fg_title or target.title,
+            "warning": (
+                f"Sent WM_CLOSE to '{target.title}', but the window is still open"
+                + (" (likely blocked by a confirmation/save/leave-site dialog)." if blocked_by_dialog else ".")
+            ),
+        }
 
     # ------------------------------------------------------------------
     # Multi-Browser URL, Web Search & App Launch

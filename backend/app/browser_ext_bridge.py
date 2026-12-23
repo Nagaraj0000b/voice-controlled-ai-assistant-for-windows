@@ -71,8 +71,36 @@ class BrowserExtensionBridge:
         with self._lock:
             return self._token
 
+    @staticmethod
+    def _fail_futures(
+        futures: list[asyncio.Future[dict[str, Any]]],
+        loop: asyncio.AbstractEventLoop | None,
+        message: str,
+    ) -> None:
+        """Fail in-flight RPC futures thread-safely on their owning event loop."""
+        if not futures:
+            return
+        def _apply() -> None:
+            for fut in futures:
+                if not fut.done():
+                    fut.set_exception(RuntimeError(message))
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                _apply()
+            else:
+                try:
+                    loop.call_soon_threadsafe(_apply)
+                except RuntimeError:
+                    _apply()
+        else:
+            _apply()
+
     def rotate_token(self) -> str:
-        """Rotate the pairing token and drop any existing extension socket."""
+        """Rotate the pairing token, drop any existing extension socket, and fail in-flight RPCs."""
         with self._lock:
             self._token = self._generate_and_persist_token()
             tok = self._token
@@ -82,6 +110,9 @@ class BrowserExtensionBridge:
             self._browser = ""
             self._tab_count = 0
             self._ext_version = ""
+            pending = list(self._pending.values())
+            self._pending.clear()
+        self._fail_futures(pending, loop, "Browser Companion Extension token rotated.")
         if ws is not None and loop is not None and not loop.is_closed():
             asyncio.run_coroutine_threadsafe(ws.close(code=4401), loop)
         return tok
@@ -127,28 +158,42 @@ class BrowserExtensionBridge:
         tab_count: int = 0,
         ext_version: str = "",
     ) -> None:
-        """Register an authenticated extension WebSocket connection."""
+        """Register an authenticated extension WebSocket connection, superseding any stale socket."""
+        old_ws: WebSocket | None = None
+        old_loop: asyncio.AbstractEventLoop | None = None
+        orphaned: list[asyncio.Future[dict[str, Any]]] = []
         with self._lock:
+            if self._ws is not None and self._ws is not ws:
+                old_ws = self._ws
+                old_loop = self._loop
+                orphaned = list(self._pending.values())
+                self._pending.clear()
             self._ws = ws
             self._loop = loop
             self._browser = str(browser or "chromium")[:32]
             self._tab_count = max(0, int(tab_count or 0))
             self._ext_version = str(ext_version or "").strip()[:24]
+        if orphaned:
+            self._fail_futures(orphaned, old_loop, "Browser Companion Extension reconnected.")
+        if old_ws is not None and old_loop is not None and not old_loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(old_ws.close(code=4000), old_loop)
+            except Exception:
+                pass
 
     def detach(self, ws: WebSocket) -> None:
-        """Detach socket and fail any in-flight RPC futures cleanly."""
+        """Detach socket and fail any in-flight RPC futures cleanly and thread-safely."""
         with self._lock:
             if self._ws is not ws:
                 return
+            loop = self._loop
             self._ws = None
             self._browser = ""
             self._tab_count = 0
             self._ext_version = ""
             pending = list(self._pending.values())
             self._pending.clear()
-        for fut in pending:
-            if not fut.done():
-                fut.set_exception(RuntimeError("Browser Companion Extension disconnected."))
+        self._fail_futures(pending, loop, "Browser Companion Extension disconnected.")
 
     def resolve_rpc(self, msg: dict[str, Any]) -> None:
         """Complete an awaited RPC future from an incoming `rpc_result` message."""
@@ -266,6 +311,12 @@ class BrowserExtensionBridge:
         press_enter: bool = False,
         clear_first: bool = True,
     ) -> dict[str, Any]:
+        # Pre-check Privacy Shield BEFORE executing any mutating DOM click/type so blocked
+        # domains (password managers, banking, auth) never receive injected input.
+        if self._privacy_shield is not None:
+            pre_info = self.call_rpc_sync("get_tab_info", {"tab_id": tab_id}, timeout_s=2.0)
+            if isinstance(pre_info, dict) and pre_info.get("url"):
+                self._assert_url_allowed(str(pre_info["url"]))
         params: dict[str, Any] = {
             "tab_id": tab_id,
             "ref": ref,

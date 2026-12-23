@@ -20,6 +20,7 @@ let ws = null;
 let connecting = false;
 let failedAttempts = 0;
 let nextRetryAtMs = 0;
+let missedPongs = 0;
 let logBuffer = [];
 let logLoaded = false;
 
@@ -486,6 +487,20 @@ async function handleRpc(msg) {
     };
   }
 
+  if (op === 'get_tab_info') {
+    const tab = await resolveTab(params.tab_id);
+    if (!tab || typeof tab.id !== 'number' || tab.incognito) {
+      return { ok: false, error: 'No non-incognito active tab available.' };
+    }
+    return {
+      ok: true,
+      tab_id: tab.id,
+      window_id: tab.windowId,
+      title: tab.title || '',
+      url: tab.url || '',
+    };
+  }
+
   if (op === 'read_dom' || op === 'dom_click' || op === 'dom_type') {
     const tab = await resolveTab(params.tab_id);
     if (!tab || typeof tab.id !== 'number' || tab.incognito) {
@@ -526,10 +541,12 @@ async function connect(opts = {}) {
     ws = sock;
 
     sock.addEventListener('open', async () => {
+      if (ws !== sock) return;
       connecting = false;
       opened = true;
       failedAttempts = 0;
       nextRetryAtMs = 0;
+      missedPongs = 0;
       await ensureLogLoaded();
       const tabs = await chrome.tabs.query({}).catch(() => []);
       const tabCount = tabs.filter((t) => !t.incognito).length;
@@ -547,6 +564,7 @@ async function connect(opts = {}) {
     });
 
     sock.addEventListener('message', async (event) => {
+      if (ws !== sock) return;
       let msg;
       try {
         msg = JSON.parse(String(event.data));
@@ -554,6 +572,7 @@ async function connect(opts = {}) {
         return;
       }
       if (msg.type === 'pong' || msg.type === 'hello_ack') {
+        missedPongs = 0;
         if (msg.type === 'hello_ack' && msg.ok === false) {
           await chrome.storage.local.set({ connStatus: 'auth_failed', lastError: String(msg.error || 'auth_failed') });
           void recordExtLog('warn', 'ws_auth_failed', { error: String(msg.error || 'invalid_token') });
@@ -646,6 +665,16 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_RECONNECT) {
     void connect();
   } else if (alarm.name === ALARM_PING && ws && ws.readyState === WebSocket.OPEN) {
+    if (missedPongs >= 2) {
+      void recordExtLog('warn', 'ws_ping_timeout', { missed_pongs: missedPongs });
+      const stale = ws;
+      ws = null;
+      missedPongs = 0;
+      try { stale.close(); } catch {}
+      void connect({ force: true });
+      return;
+    }
+    missedPongs += 1;
     sendJson({ type: 'ping', ts: Date.now() });
   }
 });

@@ -232,6 +232,7 @@ class BridgeRuntime:
         )
         self.clients: set[WebSocket] = set()
         self._ws_owners: dict[WebSocket, str] = {}
+        self._ws_send_locks: dict[WebSocket, asyncio.Lock] = {}
         self._direct_cancel_lock = threading.Lock()
         self._direct_cancel_events: dict[tuple[str, str], threading.Event] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -1092,16 +1093,29 @@ class BridgeRuntime:
 
         return _ws_on_confirm
 
+    async def send_ws_json(self, ws: WebSocket, payload: dict[str, Any]) -> bool:
+        """Serialize JSON frames per WebSocket connection so concurrent producers never race."""
+        lock = self._ws_send_locks.get(ws)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._ws_send_locks[ws] = lock
+        async with lock:
+            try:
+                await ws.send_json(payload)
+                return True
+            except Exception:
+                return False
+
     async def broadcast(self, payload: dict[str, Any]) -> None:
         stale: list[WebSocket] = []
         for ws in list(self.clients):
-            try:
-                await ws.send_json(payload)
-            except Exception:
+            ok = await self.send_ws_json(ws, payload)
+            if not ok:
                 stale.append(ws)
         for ws in stale:
             self.clients.discard(ws)
             self._ws_owners.pop(ws, None)
+            self._ws_send_locks.pop(ws, None)
 
     def push_steer(self, run_id: str, instruction: str) -> None:
         with self._steer_lock:
@@ -1216,7 +1230,7 @@ class BridgeRuntime:
         def _send_ws(payload: dict[str, Any]) -> None:
             if not websocket or not self.loop or self.loop.is_closed():
                 return
-            asyncio.run_coroutine_threadsafe(websocket.send_json(payload), self.loop)
+            asyncio.run_coroutine_threadsafe(self.send_ws_json(websocket, payload), self.loop)
 
         accepted_ev = self.events.append(
             lease.run_id,
@@ -3879,7 +3893,8 @@ async def control_websocket(websocket: WebSocket) -> None:
                 )
                 first_frame = False
                 if not frame.unchanged:
-                    await websocket.send_json(
+                    sent = await runtime.send_ws_json(
+                        websocket,
                         {
                             "v": 2,
                             "type": "screen_frame",
@@ -3888,12 +3903,14 @@ async def control_websocket(websocket: WebSocket) -> None:
                             "height": frame.height,
                             "monitor_index": frame.monitor_index,
                             "capture_ms": frame.capture_ms,
-                        }
+                        },
                     )
+                    if not sent:
+                        return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                await websocket.send_json({"v": 2, "type": "error", "message": f"Screen capture error: {scrub_sensitive_text(str(exc))}"})
+                await runtime.send_ws_json(websocket, {"v": 2, "type": "error", "message": f"Screen capture error: {scrub_sensitive_text(str(exc))}"})
                 return
             elapsed = time.perf_counter() - started
             if cfg.adaptive_fps and frame.unchanged:
@@ -3920,27 +3937,25 @@ async def control_websocket(websocket: WebSocket) -> None:
             payload["v"] = 2
             payload["type"] = "tool_result"
             payload["destructive"] = is_destructive_tool(req.tool_name, req.args)
-            await websocket.send_json(payload)
+            await runtime.send_ws_json(websocket, payload)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             safe_err = scrub_sensitive_text(str(exc), max_len=240)
             runtime.record_tool_error(req.tool_name, f"ws_dispatch: {safe_err}")
-            try:
-                await websocket.send_json(
-                    {
-                        "v": 2,
-                        "type": "tool_result",
-                        "request_id": req.request_id,
-                        "tool_name": req.tool_name,
-                        "ok": False,
-                        "execution_ms": 0.0,
-                        "data": {"state": "failed", "ok": False, "completed": False},
-                        "error": safe_err or "Tool execution failed.",
-                    }
-                )
-            except Exception:
-                pass
+            await runtime.send_ws_json(
+                websocket,
+                {
+                    "v": 2,
+                    "type": "tool_result",
+                    "request_id": req.request_id,
+                    "tool_name": req.tool_name,
+                    "ok": False,
+                    "execution_ms": 0.0,
+                    "data": {"state": "failed", "ok": False, "completed": False},
+                    "error": safe_err or "Tool execution failed.",
+                },
+            )
 
     try:
         monitors = await asyncio.to_thread(runtime.screen.list_monitors)
@@ -4186,6 +4201,7 @@ async def control_websocket(websocket: WebSocket) -> None:
             task.cancel()
         runtime.clients.discard(websocket)
         runtime._ws_owners.pop(websocket, None)
+        runtime._ws_send_locks.pop(websocket, None)
         runtime.session_log.record(source="ws", level="info", event="ws_disconnected", data={"owner_id": owner_id, "clients": len(runtime.clients)})
         if not runtime.clients:
             runtime.arbiter.release_ptt_if_held()

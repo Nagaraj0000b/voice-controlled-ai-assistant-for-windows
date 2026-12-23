@@ -280,6 +280,8 @@ let glassRects = { pill: null, approval: null };
 let tray = null;
 let backendProc = null;
 let backendRestartTimer = null;
+let backendHealthTimer = null;
+let backendHealthFailures = 0;
 let backendRestartTimestamps = [];
 let manualBackendStop = false;
 let isExpanded = false;
@@ -634,19 +636,58 @@ function startBackendIfNeeded() {
     }
   );
   backendProc = proc;
+  startBackendHealthWatchdog(proc);
   if (typeof logFd === 'number') {
     try { fs.closeSync(logFd); } catch {}
   }
   proc.on('exit', (code) => {
     if (backendProc === proc) {
       backendProc = null;
+      stopBackendHealthWatchdog();
       scheduleBackendRestart(code ?? -1);
     }
   });
 }
 
+function stopBackendHealthWatchdog() {
+  if (backendHealthTimer) {
+    clearInterval(backendHealthTimer);
+    backendHealthTimer = null;
+  }
+  backendHealthFailures = 0;
+}
+
+function startBackendHealthWatchdog(watchedProc) {
+  stopBackendHealthWatchdog();
+  backendHealthTimer = setInterval(async () => {
+    if (quitting || manualBackendStop || backendProc !== watchedProc) {
+      stopBackendHealthWatchdog();
+      return;
+    }
+    try {
+      const res = await httpCheckJson(bridgePort, '/health', 'GET', 2500);
+      if (res && (res.status === 'ok' || res.ok === true || typeof res.version === 'string')) {
+        backendHealthFailures = 0;
+        return;
+      }
+    } catch {}
+    backendHealthFailures += 1;
+    if (backendHealthFailures >= 3) {
+      recordElectronEvent('error', 'backend_health_hung', `3 consecutive /health probe failures on port ${bridgePort}; restarting.`);
+      stopBackendHealthWatchdog();
+      const pid = watchedProc.pid;
+      if (pid && process.platform === 'win32') {
+        spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      } else if (pid) {
+        try { process.kill(pid, 'SIGTERM'); } catch {}
+      }
+    }
+  }, 15000);
+}
+
 function stopBackend() {
   manualBackendStop = true;
+  stopBackendHealthWatchdog();
   if (backendRestartTimer) {
     clearTimeout(backendRestartTimer);
     backendRestartTimer = null;

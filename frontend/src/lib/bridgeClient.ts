@@ -298,10 +298,41 @@ export class WindowsBridgeClient {
   >();
   private confirmToRequestId = new Map<string, string>();
   private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private reconnectAttempt = 0;
+  private missedPongs = 0;
   private closedManually = false;
 
   constructor(listeners: BridgeListeners) {
     this.listeners = listeners;
+  }
+
+  private stopPingWatchdog(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.missedPongs = 0;
+  }
+
+  private startPingWatchdog(sock: WebSocket): void {
+    this.stopPingWatchdog();
+    this.pingTimer = window.setInterval(() => {
+      if (this.ws !== sock || sock.readyState !== WebSocket.OPEN) {
+        this.stopPingWatchdog();
+        return;
+      }
+      if (this.missedPongs >= 2) {
+        this.listeners.onDebugEvent?.('warn', 'ws_ping_timeout', { missed_pongs: this.missedPongs });
+        this.stopPingWatchdog();
+        try { sock.close(); } catch {}
+        return;
+      }
+      this.missedPongs += 1;
+      try {
+        sock.send(JSON.stringify({ v: 2, type: 'ping', ts: Date.now() }));
+      } catch {}
+    }, 15000);
   }
 
   connect(): void {
@@ -314,11 +345,17 @@ export class WindowsBridgeClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
+      this.reconnectAttempt = 0;
+      this.missedPongs = 0;
+      this.startPingWatchdog(ws);
       this.listeners.onConnectionChange?.(true);
       this.requestWindowsSnapshot();
     };
 
     ws.onmessage = (event: MessageEvent<string>) => {
+      if (this.ws !== ws) return;
+      this.missedPongs = 0;
       try {
         const msg = JSON.parse(event.data) as Record<string, unknown>;
         const type = String(msg.type ?? '');
@@ -560,6 +597,9 @@ export class WindowsBridgeClient {
     };
 
     ws.onclose = (ev) => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.stopPingWatchdog();
       this.listeners.onConnectionChange?.(false);
       this.listeners.onDebugEvent?.('warn', 'ws_closed', {
         code: ev?.code ?? null,
@@ -573,7 +613,13 @@ export class WindowsBridgeClient {
         this.pending.delete(id);
       }
       if (!this.closedManually) {
-        this.reconnectTimer = window.setTimeout(() => this.connect(), 1200);
+        const baseDelay = Math.min(6000, 800 * Math.pow(2, this.reconnectAttempt));
+        const jitter = Math.round(Math.random() * 250);
+        this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 5);
+        this.reconnectTimer = window.setTimeout(() => {
+          this.reconnectTimer = null;
+          this.connect();
+        }, baseDelay + jitter);
       }
     };
 
@@ -584,12 +630,14 @@ export class WindowsBridgeClient {
 
   disconnect(): void {
     this.closedManually = true;
+    this.stopPingWatchdog();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.ws?.close();
+    const current = this.ws;
     this.ws = null;
+    current?.close();
   }
 
   isConnected(): boolean {
