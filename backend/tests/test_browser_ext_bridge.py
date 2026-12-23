@@ -465,7 +465,7 @@ def test_wait_for_browser_window_skips_placeholder_title_until_navigation_commit
     with (
         patch.object(
             runtime.controller,
-            "_find_open_browser_window",
+            "_focus_open_browser",
             side_effect=[blank_win, blank_win, loaded_win],
         ),
         patch("app.win32_controller.time.sleep", return_value=None),
