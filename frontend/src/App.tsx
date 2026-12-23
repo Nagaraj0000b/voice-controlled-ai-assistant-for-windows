@@ -5,15 +5,7 @@
  */
 
 import { Activity, startTransition, useCallback, useEffect, useRef, useState } from 'react';
-import type { AudioDuckingState, PillAction, PillMeter, WindowVisibility } from './types/electron';
-import {
-  listAudioDevices,
-  loadAudioPreferences,
-  probeAudioDeviceLabels,
-  saveAudioPreferences,
-  type AudioDeviceOption,
-  type AudioPreferences,
-} from './lib/audioConfig';
+import type { PillAction, PillMeter, WindowVisibility } from './types/electron';
 import { ApprovalStrip } from './components/ApprovalStrip';
 import { CommandSheet, type SheetTab } from './components/CommandSheet';
 import { PillBar } from './components/PillBar';
@@ -209,49 +201,6 @@ export function App() {
       return 'vad';
     }
   });
-  const [audioPrefs, setAudioPrefs] = useState<AudioPreferences>(() => loadAudioPreferences());
-  const [audioInputs, setAudioInputs] = useState<AudioDeviceOption[]>([]);
-  const [audioOutputs, setAudioOutputs] = useState<AudioDeviceOption[]>([]);
-  const [audioLabelsUnlocked, setAudioLabelsUnlocked] = useState(false);
-  const [audioDucking, setAudioDucking] = useState<AudioDuckingState | null>(null);
-  const audioPrefsRef = useRef<AudioPreferences>(audioPrefs);
-  audioPrefsRef.current = audioPrefs;
-
-  const refreshAudioDevices = useCallback(async (probeLabels = false) => {
-    if (probeLabels) {
-      await probeAudioDeviceLabels();
-    }
-    const { inputs, outputs, labelsUnlocked } = await listAudioDevices();
-    setAudioInputs(inputs);
-    setAudioOutputs(outputs);
-    setAudioLabelsUnlocked(labelsUnlocked);
-  }, []);
-
-  const handleUpdateAudioPrefs = useCallback((patch: Partial<AudioPreferences>) => {
-    setAudioPrefs((prev) => {
-      const merged = { ...prev, ...patch };
-      saveAudioPreferences(merged);
-      void audioRef.current?.setConfig(merged);
-      return merged;
-    });
-  }, []);
-
-  useEffect(() => {
-    void refreshAudioDevices(false);
-    const md = navigator.mediaDevices;
-    const onChange = () => void refreshAudioDevices(false);
-    md?.addEventListener?.('devicechange', onChange);
-    return () => {
-      md?.removeEventListener?.('devicechange', onChange);
-    };
-  }, [refreshAudioDevices]);
-
-  useEffect(() => {
-    if (!isElectron || !window.pillBridge?.getAudioDucking) return;
-    void window.pillBridge.getAudioDucking().then((st) => {
-      setAudioDucking(st);
-    }).catch(() => undefined);
-  }, [isElectron]);
   const [pttActive, setPttActive] = useState(false);
   const [enableGoogleSearch, setEnableGoogleSearch] = useState(false);
 
@@ -1435,8 +1384,7 @@ export function App() {
         speakerRmsRef.current = rms;
         isSpeakingRef.current = speaking;
       },
-      onDeviceFallback: (msg) => appendSystemNotice(msg),
-    }, audioPrefsRef.current);
+    });
     audioRef.current = audio;
 
     const gemini = new GeminiLiveController({
@@ -2275,34 +2223,6 @@ export function App() {
       onVadSpeedChange={setVadSpeed}
       triggerMode={triggerMode}
       onTriggerModeChange={setTriggerMode}
-      audioPrefs={audioPrefs}
-      onUpdateAudioPrefs={handleUpdateAudioPrefs}
-      audioInputs={audioInputs}
-      audioOutputs={audioOutputs}
-      audioLabelsUnlocked={audioLabelsUnlocked}
-      onRefreshAudioDevices={(probe) => void refreshAudioDevices(Boolean(probe))}
-      audioDucking={audioDucking}
-      onFixAudioDucking={
-        window.pillBridge?.setAudioDuckingDoNothing
-          ? () => {
-              void window.pillBridge?.setAudioDuckingDoNothing?.().then((res) => {
-                if (res?.ok) {
-                  setAudioDucking({ supported: true, value: res.value, label: res.label, isDefault: false });
-                  appendSystemNotice('Windows call volume ducking set to "Do nothing".');
-                } else {
-                  appendSystemNotice(res?.error || 'Could not update Windows sound setting.');
-                }
-              });
-            }
-          : undefined
-      }
-      onOpenSoundSettings={
-        window.pillBridge?.openSoundCommunications
-          ? () => {
-              void window.pillBridge?.openSoundCommunications?.();
-            }
-          : undefined
-      }
       safetyMode={safetyMode}
       onSafetyModeChange={setSafetyMode}
       enableGoogleSearch={enableGoogleSearch}

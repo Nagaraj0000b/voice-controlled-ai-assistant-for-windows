@@ -65,10 +65,7 @@ import type {
   UserPreferences,
   WorkflowMacro,
 } from '../types/app';
-import { AudioSettingsCard } from './AudioSettingsCard';
 import { AgentView } from './AgentView';
-import type { AudioDeviceOption, AudioPreferences } from '../lib/audioConfig';
-import type { AudioDuckingState } from '../types/electron';
 import { BrainTab } from './BrainTab';
 import { DebugLogPanel } from './DebugLogPanel';
 import { RunTrace } from './RunTrace';
@@ -164,15 +161,6 @@ export interface CommandSheetProps {
   onVadSpeedChange: (v: VadSpeed) => void;
   triggerMode: 'vad' | 'ptt';
   onTriggerModeChange: (m: 'vad' | 'ptt') => void;
-  audioPrefs: AudioPreferences;
-  onUpdateAudioPrefs: (patch: Partial<AudioPreferences>) => void;
-  audioInputs: AudioDeviceOption[];
-  audioOutputs: AudioDeviceOption[];
-  audioLabelsUnlocked: boolean;
-  onRefreshAudioDevices: (probeLabels?: boolean) => void;
-  audioDucking: AudioDuckingState | null;
-  onFixAudioDucking?: () => void;
-  onOpenSoundSettings?: () => void;
   safetyMode: SafetyMode;
   onSafetyModeChange: (m: SafetyMode) => void;
   enableGoogleSearch: boolean;
@@ -1164,18 +1152,6 @@ export function CommandSheet(props: CommandSheetProps) {
                 </p>
               </div>
             </div>
-
-            <AudioSettingsCard
-              audioPrefs={props.audioPrefs}
-              onUpdateAudioPrefs={props.onUpdateAudioPrefs}
-              audioInputs={props.audioInputs}
-              audioOutputs={props.audioOutputs}
-              audioLabelsUnlocked={props.audioLabelsUnlocked}
-              onRefreshAudioDevices={props.onRefreshAudioDevices}
-              audioDucking={props.audioDucking}
-              onFixDucking={props.onFixAudioDucking}
-              onOpenSoundSettings={props.onOpenSoundSettings}
-            />
 
             <div className="space-y-2.5 border-t border-white/[0.08] pt-2.5">
               <div className="flex items-center justify-between">
