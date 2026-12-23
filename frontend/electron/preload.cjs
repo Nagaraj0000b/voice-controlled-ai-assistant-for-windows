@@ -65,6 +65,9 @@ contextBridge.exposeInMainWorld('pillBridge', {
   readBackendLogTail: () => ipcRenderer.invoke('debug:read-backend-log'),
   getElectronEvents: () => ipcRenderer.invoke('debug:get-electron-events'),
   saveCrashSnapshot: (content) => ipcRenderer.invoke('debug:save-crash-snapshot', content),
+  getAudioDucking: () => ipcRenderer.invoke('audio:get-ducking-preference'),
+  setAudioDuckingDoNothing: () => ipcRenderer.invoke('audio:set-ducking-do-nothing'),
+  openSoundCommunications: () => ipcRenderer.invoke('audio:open-sound-communications'),
   onHotkey: (callback) => {
     const listener = (_event, action) => callback(action);
     ipcRenderer.on('pill:hotkey', listener);
