@@ -20,7 +20,7 @@ from app.uia_worker import UIAWorkerClient
 
 def test_dom_act_sync_prechecks_privacy_shield_before_mutating_dom(tmp_path: Path) -> None:
     """P0-1: `dom_act_sync` must check `get_tab_info` against PrivacyShield BEFORE sending `dom_click`/`dom_type`."""
-    shield = PrivacyShield(storage_path=tmp_path / "privacy.json")
+    shield = PrivacyShield()
     bridge = BrowserExtensionBridge(privacy_shield=shield, token_path=tmp_path / "ext_token.dpapi")
 
     rpc_calls: list[str] = []
