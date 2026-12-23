@@ -216,8 +216,17 @@ class BrowserExtensionBridge:
             return {"ok": True, "tabs": cleaned, "count": len(cleaned), "via": "extension"}
         return res
 
-    def switch_tab_sync(self, *, tab_id: int | None = None, query: str | None = None) -> dict[str, Any]:
-        return {**self.call_rpc_sync("switch_tab", {"tab_id": tab_id, "query": query}), "via": "extension"}
+    def switch_tab_sync(
+        self,
+        *,
+        tab_id: int | None = None,
+        query: str | None = None,
+        adopt_new_window: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"tab_id": tab_id, "query": query}
+        if adopt_new_window:
+            params["adopt_new_window"] = True
+        return {**self.call_rpc_sync("switch_tab", params), "via": "extension"}
 
     def close_tab_sync(self, *, tab_id: int | None = None, query: str | None = None) -> dict[str, Any]:
         return {**self.call_rpc_sync("close_tab", {"tab_id": tab_id, "query": query}), "via": "extension"}

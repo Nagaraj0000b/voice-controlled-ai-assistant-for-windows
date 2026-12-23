@@ -280,14 +280,36 @@ async function handleRpc(msg) {
     if (!target || typeof target.id !== 'number') {
       return { ok: false, error: `No open tab matching '${params.query || params.tab_id}'.` };
     }
+    let windowId = target.windowId;
+    let adoptedWindow = false;
+    if (params.adopt_new_window === true) {
+      try {
+        const adopted = await chrome.windows.create({ tabId: target.id, focused: true });
+        if (adopted && typeof adopted.id === 'number') {
+          windowId = adopted.id;
+          adoptedWindow = true;
+          void recordExtLog('info', 'adopt_tab_window', {
+            tab_id: target.id,
+            prev_window_id: target.windowId ?? null,
+            window_id: adopted.id,
+          });
+        }
+      } catch (err) {
+        void recordExtLog('warn', 'adopt_tab_window_error', {
+          tab_id: target.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     await chrome.tabs.update(target.id, { active: true });
-    await focusBrowserWindow(target.windowId);
+    await focusBrowserWindow(windowId);
     return {
       ok: true,
       tab_id: target.id,
-      window_id: target.windowId,
+      window_id: windowId,
       title: target.title || '',
       url: target.url || '',
+      ...(adoptedWindow ? { adopted_window: true } : {}),
     };
   }
 
@@ -342,14 +364,31 @@ async function handleRpc(msg) {
     if (typeof params.window_id === 'number' && params.window_id > 0) {
       createOpts.windowId = params.window_id;
     } else {
+      let normalWins = [];
       try {
-        const normalWins = (await chrome.windows.getAll({ windowTypes: ['normal'] }))
+        normalWins = (await chrome.windows.getAll({ windowTypes: ['normal'] }))
           .filter((w) => !w.incognito && typeof w.id === 'number');
-        const preferred = normalWins.find((w) => w.focused) || normalWins[0] || null;
-        if (preferred) {
-          createOpts.windowId = preferred.id;
-        }
       } catch {}
+      if (normalWins.length === 0) {
+        const win = await chrome.windows.create({ url, focused: true });
+        const createdTab = Array.isArray(win?.tabs) ? win.tabs[0] : null;
+        return {
+          ok: true,
+          tab_id: createdTab?.id ?? null,
+          window_id: win?.id ?? null,
+          title: createdTab?.title || '',
+          url,
+          same_tab: false,
+          created_window: true,
+        };
+      }
+      const preferred =
+        normalWins.find((w) => w.focused && w.state !== 'minimized') ||
+        normalWins.find((w) => w.state !== 'minimized') ||
+        normalWins[0];
+      if (preferred) {
+        createOpts.windowId = preferred.id;
+      }
     }
     const created = await chrome.tabs.create(createOpts);
     await focusBrowserWindow(created.windowId);
