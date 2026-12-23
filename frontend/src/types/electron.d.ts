@@ -26,6 +26,7 @@ export interface PillBridgeAPI {
   isElectron: boolean;
   role: 'dashboard' | 'pill';
   openDashboard: () => Promise<void>;
+  showPill: () => Promise<{ ok: boolean }>;
   minimizeDashboard: () => Promise<void>;
   publishPillState: (state: PillSnapshot) => void;
   publishPillMeter: (meter: PillMeter) => void;

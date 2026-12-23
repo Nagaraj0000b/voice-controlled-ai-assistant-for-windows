@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -11,10 +12,27 @@ from fastapi.testclient import TestClient
 from app import main as main_mod
 from app.session_logger import (
     ClientDebugEventBatch,
+    LiveReportQuery,
     SessionDebugRecorder,
     sanitize_debug_value,
     scrub_debug_string,
 )
+
+
+def test_live_report_includes_early_records_and_excludes_other_requests(tmp_path: Path) -> None:
+    recorder = SessionDebugRecorder(log_file=tmp_path / "session.jsonl", maxlen=50)
+    started = datetime.now(timezone.utc) - timedelta(seconds=1)
+    recorder.record(source="tool", event="unrelated", request_id="other", data={"summary": "other conversation"})
+    for index in range(1600):
+        recorder.record(source="cu", event="cu_step", request_id="current", run_id="run-current", data={"step": index})
+    cutoff = datetime.now(timezone.utc)
+    recorder.record(source="cu", event="after_cutoff", request_id="current")
+    result = recorder.read_live_report(LiveReportQuery(request_ids=["current"], started_at=started, cutoff=cutoff))
+    assert len(result["records"]) == 1600
+    assert result["records"][0]["data"]["step"] == 0
+    assert result["records"][-1]["data"]["step"] == 1599
+    assert all(record["request_id"] == "current" for record in result["records"])
+    assert result["missing_request_ids"] == []
 
 
 def _auth_headers() -> dict[str, str]:

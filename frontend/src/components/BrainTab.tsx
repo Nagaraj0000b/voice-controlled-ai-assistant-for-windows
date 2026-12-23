@@ -40,6 +40,7 @@ import type {
 export type BrainSubTab = 'teach' | 'apps' | 'memory' | 'logs';
 
 export interface BrainTabProps {
+  section?: 'routines' | 'memory';
   teachStatus: TeachTaskStatus;
   onStartTeach: (taskName: string, narration?: string) => Promise<void> | void;
   onStopTeach: (taskName?: string) => Promise<void> | void;
@@ -90,7 +91,7 @@ export interface BrainTabProps {
  * 4. RunTrace Reliability Metrics + Scored Error Lessons
  */
 export const BrainTab: React.FC<BrainTabProps> = (props) => {
-  const [subTab, setSubTab] = useState<BrainSubTab>('teach');
+  const [subTab, setSubTab] = useState<BrainSubTab>(props.section === 'memory' ? 'memory' : 'teach');
 
   // Teach Mode state
   const [teachName, setTeachName] = useState('');
@@ -191,7 +192,7 @@ export const BrainTab: React.FC<BrainTabProps> = (props) => {
     <div className="space-y-3 text-[11px]">
       {/* Sub-navigation bar */}
       <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.025] p-1">
-        {subTabs.map((t) => (
+        {subTabs.filter(t => !props.section || (props.section === 'routines' ? t.id === 'teach' : t.id !== 'teach')).map((t) => (
           <button
             key={t.id}
             type="button"

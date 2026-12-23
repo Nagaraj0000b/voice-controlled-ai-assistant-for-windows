@@ -1257,6 +1257,12 @@ function listenForApproval(id, prompt, listen) {
 }
 
 function registerIpc() {
+  ipcMain.handle('pill:show', (event, ...args) => {
+    if (args.length || !isTrustedIpcSender(event, dashboardWindow) || !mainWindow || mainWindow.isDestroyed()) return { ok: false };
+    if (!mainWindow.isVisible()) mainWindow.showInactive();
+    publishWindowVisibility();
+    return { ok: mainWindow.isVisible() };
+  });
   ipcMain.handle('windows:get-visibility', (event) => {
     return isTrustedIpcSender(event) ? windowVisibility() : { dashboard: false, pill: false };
   });

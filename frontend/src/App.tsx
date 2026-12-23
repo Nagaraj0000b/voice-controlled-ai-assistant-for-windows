@@ -9,6 +9,9 @@ import type { PillAction, PillMeter, WindowVisibility } from './types/electron';
 import { ApprovalStrip } from './components/ApprovalStrip';
 import { CommandSheet, type SheetTab } from './components/CommandSheet';
 import { PillBar } from './components/PillBar';
+import { SessionSteps } from './components/SessionSteps';
+import { buildLiveReport, copyLiveReport, saveLiveReport, type LiveBackendReport } from './lib/liveReport';
+import { Copy, PanelTop, Minus, Mic, MicOff, Monitor, OctagonAlert } from 'lucide-react';
 import { LiveAudioEngine, MicPreBuffer } from './lib/audioEngine';
 import {
   WindowsBridgeClient,
@@ -138,6 +141,10 @@ export function App() {
 
   const [expanded, setExpanded] = useState(!isElectron);
   const [activeTab, setActiveTab] = useState<SheetTab>('chat');
+  const [selectedStepRun, setSelectedStepRun] = useState<string | null>(null);
+  const [reportNotice, setReportNotice] = useState('');
+  const [reportBusy, setReportBusy] = useState(false);
+  const [pendingReport, setPendingReport] = useState<{content: string; id: string} | null>(null);
   const [visibility, setVisibility] = useState<WindowVisibility>({ dashboard: !isElectron, pill: false });
   const visibleTabRef = useRef<SheetTab | null>(null);
   visibleTabRef.current = visibility.dashboard ? activeTab : null;
@@ -238,6 +245,8 @@ export function App() {
   }, [safetyMode]);
   const [bridgeConnected, setBridgeConnected] = useState(false);
   const [connectionState, setConnectionState] = useState<ConnectionState>('idle');
+  const startingSessionRef = useRef(false);
+  const [credentialsReady, setCredentialsReady] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [interactionStatus, setInteractionStatus] = useState('IDLE');
   const [activeToolVerb, setActiveToolVerb] = useState<string | null>(null);
@@ -522,6 +531,8 @@ export function App() {
   }, []);
 
   const handleEmergencyStop = useCallback(() => {
+    flushActiveTranscriptTurn();
+    sessionDebugLog.record('live', 'warn', 'emergency_stop');
     activeAutomationRequestRef.current = null;
     setEmergencyStopped(true);
     setActiveToolVerb(null);
@@ -549,7 +560,8 @@ export function App() {
     speakerRmsRef.current = 0;
     isSpeakingRef.current = false;
     appendSystemNotice('Emergency stop');
-  }, [appendSystemNotice]);
+    sessionDebugLog.endLiveSession();
+  }, [appendSystemNotice, flushActiveTranscriptTurn]);
 
   const handleToggleMute = useCallback(() => {
     setMicMuted((prev) => {
@@ -838,7 +850,7 @@ export function App() {
         'live',
         'info',
         'tool_dispatch',
-        { tool: call.name, risk, monitor: selectedMonitorRef.current },
+        { tool: call.name, risk, monitor: selectedMonitorRef.current, inputs: safeArgs },
         { requestId }
       );
       runStoreRef.current.registerCall(requestId, call.id);
@@ -924,6 +936,11 @@ export function App() {
         const canonicalTrace: CanonicalRunTrace | undefined = isComputerUse
           ? RunStore.normalizeOutcome(res.ok, res.data, res.error)
           : undefined;
+        for (const action of canonicalTrace?.actions ?? []) {
+          sessionDebugLog.record('cu', action.effect === 'verified' ? 'info' : 'debug', 'cu_action', {
+            ...action,
+          }, { requestId, runId: canonicalTrace?.runId });
+        }
 
         const term = isComputerUse && canonicalTrace
           ? runStoreRef.current.applyTerminal(requestId, canonicalTrace)
@@ -969,6 +986,9 @@ export function App() {
             summary: cardSummary,
             ...(res.error ? { error: res.error } : {}),
             ...(canonicalTrace?.diagnostic ? { diagnostic: canonicalTrace.diagnostic } : {}),
+            ...(canonicalTrace ? { effect: canonicalTrace.effect, stopped_reason: canonicalTrace.stoppedReason,
+              verified_actions: canonicalTrace.verifiedActions, last_verified: canonicalTrace.lastVerified,
+              phase_timings_ms: canonicalTrace.phaseTimingsMs } : {}),
           },
           { requestId, runId: canonicalTrace?.runId }
         );
@@ -1109,11 +1129,13 @@ export function App() {
       onConnectionChange: (connected) => {
         setBridgeConnected(connected);
         if (!connected) {
+          setCredentialsReady(true);
           setScreenStreamActive(false);
           if (pttActiveRef.current) handlePttUp();
         }
       },
       onReady: (mons, _hotkeys, vol, muted, meta) => {
+        setCredentialsReady(true);
         setMonitors(mons);
         if (vol !== null) setVolumePercent(vol);
         if (muted !== null) setIsMuted(muted);
@@ -1282,11 +1304,17 @@ export function App() {
         if (action === 'toggle_mic') handleToggleMute();
       },
       onComputerUseProgress: (progress) => {
+        sessionDebugLog.record('cu', 'debug', 'cu_progress', {
+          seq: progress.seq, revision: progress.revision, turn: progress.turn, step: progress.step,
+          phase: progress.phase, action: progress.action, intent: progress.intent, effect: progress.effect,
+          elapsed_ms: progress.elapsed_ms, model: progress.model, mode: progress.mode,
+        }, { requestId: progress.request_id, runId: progress.run_id });
         const prefix = `CU ${progress.step}/${progress.max_steps}`;
         setActiveToolVerb(`${prefix} · ${progress.intent || progress.action || 'Working…'}`);
       },
       onComputerUseConfirm: (confirm) => {
         const cid = confirm.confirm_id;
+        sessionDebugLog.record('cu', 'info', 'approval_requested', { tool: confirm.action, intent: confirm.explanation }, { requestId: confirm.request_id, runId: confirm.run_id });
         if (safetyModeRef.current === 'auto') {
           bridgeRef.current?.replyComputerUseConfirm(cid, true, confirm.run_id, confirm.revision);
           return;
@@ -1312,6 +1340,7 @@ export function App() {
           },
         ]);
         approvalResolversRef.current.set(cid, (approved) => {
+          sessionDebugLog.record('cu', 'info', 'approval_decision', { tool: confirm.action, approved }, { requestId: confirm.request_id, runId: confirm.run_id });
           requestIdByConfirmIdRef.current.delete(cid);
           setPendingApprovals((prev) => prev.filter((p) => p.callId !== cid));
           const cardId = liveCallByRequestIdRef.current.get(confirm.request_id);
@@ -1399,6 +1428,7 @@ export function App() {
         );
         if (state === 'idle' || state === 'error') {
           flushActiveTranscriptTurn();
+          sessionDebugLog.endLiveSession();
           setInteractionStatus('IDLE');
           setActiveToolVerb(null);
         }
@@ -1571,9 +1601,17 @@ export function App() {
       pttActiveRef.current = false;
       pttStartedSessionRef.current = false;
       setPttActive(false);
-      revealPanel('setup');
+      revealPanel(isElectron ? 'connection' : 'setup');
       return;
     }
+    if (startingSessionRef.current || connectionStateRef.current === 'connecting' || connectionStateRef.current === 'live' || connectionStateRef.current === 'resuming') return;
+    startingSessionRef.current = true;
+    setConnectionState('connecting');
+    flushActiveTranscriptTurn();
+    sessionDebugLog.beginLiveSession();
+    setSelectedStepRun(null);
+    setPendingReport(null);
+    setReportNotice('');
     // Phase 1: Do NOT silently clear emergency stop on Play — require explicit Re-Arm!
     setConnectionError(null);
     runStoreRef.current.bumpSessionEpoch();
@@ -1676,8 +1714,12 @@ export function App() {
       setPttActive(false);
       await audioRef.current?.stop();
       setConnectionError(err instanceof Error ? err.message : String(err));
+      sessionDebugLog.record('live', 'error', 'session_start_error', {message: err instanceof Error ? err.message : String(err)});
+      sessionDebugLog.endLiveSession();
       setConnectionState('error');
       revealPanel('chat');
+    } finally {
+      startingSessionRef.current = false;
     }
   };
 
@@ -1701,6 +1743,7 @@ export function App() {
     micRmsRef.current = 0;
     speakerRmsRef.current = 0;
     isSpeakingRef.current = false;
+    sessionDebugLog.endLiveSession();
   };
 
   const handleStartStop = () => {
@@ -1713,6 +1756,7 @@ export function App() {
 
   const handleToggleVision = () => {
     if (!bridgeConnected) return;
+    sessionDebugLog.record('live', 'info', 'screen_sharing', { enabled: !screenStreamActive, monitor: selectedMonitor });
     if (screenStreamActive) {
       bridgeRef.current?.stopScreenStream();
       setScreenStreamActive(false);
@@ -1941,6 +1985,7 @@ export function App() {
   const alignClass = dockPosition === 'bottom' ? 'flex-col-reverse justify-start' : 'flex-col justify-start';
 
   const cancelActiveTask = () => {
+    sessionDebugLog.record('live', 'warn', 'task_stop_requested', {}, { requestId: activeAutomationRequestRef.current ?? undefined });
     bridgeRef.current?.cancelComputerUse({ requestId: activeAutomationRequestRef.current ?? undefined });
     activeAutomationRequestRef.current = null;
     setComputerUseActive(false);
@@ -1949,10 +1994,12 @@ export function App() {
     setActiveToolVerb(null);
   };
   const resumePreempt = () => {
+    sessionDebugLog.record('live', 'info', 'task_resume_requested');
     bridgeRef.current?.resumePreempt();
     setPreemptState({ preempted: false, trigger: null, requiresExplicitResume: false });
   };
   const rearm = () => {
+    sessionDebugLog.record('live', 'info', 'emergency_rearmed');
     bridgeRef.current?.rearmEmergencyStop();
     setEmergencyStopped(false);
   };
@@ -2020,9 +2067,61 @@ export function App() {
   }, [connectionState, interactionStatus, activeToolVerb, computerUseActive, preemptState, bridgeConnected, apiKey, credentialId,
     micMuted, triggerMode, pttActive, dockPosition, metrics.ttfaMs, metrics.lastToolMs, screenStreamActive, emergencyStopped, activeApproval, voiceApprovalStatus]);
 
+  const prepareSessionReport = async () => {
+    const snapshot = sessionDebugLog.snapshotLiveSession(lastTranscriptTurnRef.current);
+    if (!snapshot) return null;
+    const cutoff = new Date().toISOString();
+    const requestIds = [...new Set(snapshot.events.flatMap(event => event.request_id ? [event.request_id] : []))];
+    let backend: LiveBackendReport | null = null;
+    try {
+      if (bridgeRef.current?.isConnected()) {
+        if (requestIds.length === 0) backend = { records: [], missing_request_ids: [], incomplete: false };
+        else {
+          backend = { records: [], missing_request_ids: [], incomplete: false };
+          for (let i = 0; i < requestIds.length; i += 2000) {
+            const page = await bridgeRef.current.getLiveReport(requestIds.slice(i, i+2000), snapshot.startedAt, cutoff);
+            backend.records.push(...page.records);
+            backend.missing_request_ids.push(...page.missing_request_ids);
+            backend.incomplete ||= page.incomplete;
+          }
+        }
+      }
+    } catch { backend = null; }
+    return { ...buildLiveReport(snapshot, backend, cutoff), id: snapshot.id, eventCount: snapshot.events.length };
+  };
+
+  const copySession = async () => {
+    if (reportBusy) return;
+    setReportBusy(true);
+    setReportNotice('Preparing session report…');
+    setPendingReport(null);
+    try {
+      const report = await prepareSessionReport();
+      if (!report) {
+        setActiveTab('setup');
+        setReportNotice('No Live session yet. Use Settings → Diagnostics for the broader debug log.');
+        return;
+      }
+      const result = await copyLiveReport(report.content);
+      setReportNotice(result === 'copied'
+        ? `${report.partial ? 'Partial report' : 'Session report'} copied · ${report.eventCount} client events`
+        : result === 'oversize' ? 'Report exceeds clipboard capacity. Save the report below.' : 'Clipboard unavailable. Save the report below.');
+      if (result !== 'copied' || report.partial) setPendingReport(report);
+    } catch {
+      setReportNotice('Could not prepare session report. Retry or open Diagnostics.');
+    } finally { setReportBusy(false); }
+  };
+
   const commandSheet = (
     <CommandSheet
       dashboard={isElectron}
+      hasApiKey={Boolean(apiKey.trim() || credentialId)}
+      credentialsReady={credentialsReady}
+      onStartStop={handleStartStop}
+      activeToolVerb={activeToolVerb}
+      onCancelTask={cancelActiveTask}
+      onSelectStepRun={setSelectedStepRun}
+      sessionSteps={<SessionSteps selectedRun={selectedStepRun} onSelectRun={setSelectedStepRun} onPreview={async () => (await prepareSessionReport())?.content ?? 'No Live session yet.'}/>}
       activeTab={activeTab}
       onTabChange={setActiveTab}
       connectionState={connectionState}
@@ -2611,19 +2710,35 @@ export function App() {
     const isLive = connectionState === 'live' || connectionState === 'resuming';
     return (
       <Activity mode={visibility.dashboard ? 'visible' : 'hidden'}>
-      <main className="flex h-full w-full flex-col gap-2 bg-[#182126] p-2.5">
-        <header className="flex items-center justify-between gap-3 px-2 pb-1 text-[#eef5f4]">
-          <div className="min-w-0">
-            <strong className="block text-[15px]">Gemini Live</strong>
-            <span className="text-xs text-[#a8bcbf]">{bridgeConnected ? connectionState : 'Bridge disconnected'}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <button type="button" onClick={handleStartStop} disabled={connectionState === 'connecting'} className="rounded-md border border-white/15 px-2.5 py-1.5 text-xs hover:bg-white/10 disabled:opacity-50">{isLive ? 'End session' : 'Start session'}</button>
-            <button type="button" aria-label="Minimize dashboard" title="Minimize dashboard" onClick={() => void window.pillBridge?.minimizeDashboard()} className="rounded-md px-3 py-1 text-lg leading-none hover:bg-white/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-300">−</button>
-          </div>
+      <main className="dash-app">
+        <header className="dash-header">
+          <strong className="dash-brand"><span aria-hidden="true" className="dash-spark">✦</span> Gemini Live</strong>
+          <button type="button" className="dash-header-button" disabled={reportBusy} onClick={() => void copySession()} title="Copy complete session report"><Copy size={14}/> Copy session</button>
+          <button type="button" className={'dash-header-button ' + (visibility.pill ? 'text-emerald-300' : '')} onClick={async () => {
+            try { if (!(await window.pillBridge?.showPill())?.ok) setReportNotice('Pill unavailable. Try again.'); }
+            catch { setReportNotice('Pill unavailable. Try again.'); }
+          }}><PanelTop size={14}/> {visibility.pill ? 'Pill visible' : 'Show pill'}</button>
+          <button type="button" aria-label="Minimize dashboard" title="Minimize dashboard" onClick={() => void window.pillBridge?.minimizeDashboard()}><Minus size={16}/></button>
         </header>
+        {reportNotice && <div className="dash-report-notice" role="status"><span>{reportNotice}</span>{pendingReport && <button type="button" onClick={() => saveLiveReport(pendingReport.content, pendingReport.id)}>Save report</button>}<button aria-label="Dismiss report notice" type="button" onClick={() => {setReportNotice('');setPendingReport(null);}}>×</button></div>}
         {activeApproval && <ApprovalStrip approval={activeApproval} voiceStatus={voiceApprovalStatus} micRmsRef={micRmsRef} onApprove={handleApproveAction} onDeny={handleDenyAction} />}
+        {!bridgeConnected && <div className="dash-alert">Local bridge disconnected</div>}
         <div className="min-h-0 flex-1">{commandSheet}</div>
+        <footer className="dash-status">
+          <button type="button" onClick={triggerMode === 'ptt' ? undefined : handleToggleMute} disabled={!isLive}
+            onPointerDown={triggerMode === 'ptt' ? (event) => {event.currentTarget.setPointerCapture(event.pointerId);handlePttDown();} : undefined}
+            onPointerUp={triggerMode === 'ptt' ? handlePttUp : undefined}
+            onPointerCancel={triggerMode === 'ptt' ? handlePttUp : undefined}
+            onLostPointerCapture={triggerMode === 'ptt' ? handlePttUp : undefined}
+            aria-label={triggerMode === 'ptt' ? 'Push to talk' : 'Toggle microphone'}>
+            {micMuted || !isLive ? <MicOff size={15}/> : <Mic size={15}/>}
+            {activeApproval ? 'Approval pending' : !isLive ? 'Mic off' : pttActive ? 'Listening' : micMuted ? 'Muted' : 'Mic on'}
+          </button>
+          <button type="button" onClick={handleToggleVision} aria-label="Toggle screen sharing" className={screenStreamActive ? 'text-emerald-300' : ''}><Monitor size={15}/>{screenStreamActive ? 'Sharing' : 'Screen idle'}</button>
+          {preemptState.preempted && <button type="button" onClick={resumePreempt}>Resume</button>}
+          {computerUseActive && <button type="button" onClick={cancelActiveTask}>Stop task</button>}
+          <button type="button" className="dash-emergency" onClick={emergencyStopped ? rearm : handleEmergencyStop}><OctagonAlert size={15}/>{emergencyStopped ? 'Re-arm' : 'Emergency stop'}</button>
+        </footer>
       </main>
       </Activity>
     );

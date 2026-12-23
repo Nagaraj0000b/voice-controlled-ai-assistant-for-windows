@@ -76,6 +76,9 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "audio_b64",
     "pcm",
     "thought_signature",
+    "thoughts",
+    "raw_audio",
+    "raw_image",
 )
 
 _SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset(
@@ -129,6 +132,18 @@ class ClientDebugEventBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     events: list[ClientDebugEvent] = Field(min_length=1, max_length=MAX_CLIENT_BATCH_EVENTS)
+
+
+class LiveReportQuery(BaseModel):
+    """Select only records correlated to the requesting Live session's tools."""
+
+    model_config = ConfigDict(extra="forbid")
+    request_ids: list[str] = Field(max_length=2000)
+    started_at: datetime
+    cutoff: datetime
+
+    def validated_ids(self) -> set[str]:
+        return {item for item in self.request_ids if 0 < len(item) <= 80}
 
 
 def _strip_url_query_and_fragment(raw_url: str) -> str:
@@ -782,6 +797,66 @@ class SessionDebugRecorder:
             if safe_line:
                 cleaned.append(safe_line)
         return cleaned
+
+    def read_live_report(self, query: LiveReportQuery) -> dict[str, Any]:
+        """Read retained correlated records beyond the diagnostic bundle's ring/byte limits."""
+        ids = query.validated_ids()
+        records: dict[tuple[str, int, str], dict[str, Any]] = {}
+        incomplete = not self._sink.healthy
+        earliest: datetime | None = None
+        matched_ids: set[str] = set()
+        sources = {"backend", "cu", "tool", "privacy", "browser_ext", "teach"}
+
+        def include(record: dict[str, Any]) -> None:
+            nonlocal earliest, incomplete
+            try:
+                stamp = datetime.fromisoformat(str(record["ts_utc"]).replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    return
+                if earliest is None or stamp < earliest:
+                    earliest = stamp
+                if not query.started_at <= stamp <= query.cutoff:
+                    return
+                if record.get("source") not in sources or record.get("request_id") not in ids:
+                    return
+                key = (str(record["session_id"]), int(record["seq"]), str(record["ts_utc"]))
+                cleaned, _ = sanitize_debug_value(record, blocked_url_checker=self._blocked_url_checker, max_str_len=480)
+                if isinstance(cleaned, dict):
+                    records[key] = cleaned
+                    matched_ids.add(str(record["request_id"]))
+            except (KeyError, ValueError, TypeError):
+                incomplete = True
+
+        # Copy the recent ring first, then read under the sink lock so a
+        # concurrent rotation cannot skip a retained file. Overlap is deduped.
+        with self._lock:
+            recent = list(self._events)
+        with self._sink._lock:
+            path = self._sink.path
+            paths = [path.with_name(f"{path.name}.{idx}") for idx in range(MAX_LOG_BACKUPS, 0, -1)] + [path]
+            for candidate in paths:
+                if not candidate.exists():
+                    continue
+                try:
+                    with candidate.open(encoding="utf-8") as reader:
+                        for line in reader:
+                            try:
+                                value = json.loads(line)
+                                if isinstance(value, dict):
+                                    include(value)
+                            except (ValueError, TypeError):
+                                incomplete = True
+                except OSError:
+                    incomplete = True
+        for record in recent:
+            include(record)
+        missing = sorted(ids - matched_ids)
+        incomplete = incomplete or bool(missing) or bool(ids and (earliest is None or earliest > query.started_at))
+        return {
+            "records": sorted(records.values(), key=lambda row: (str(row["ts_utc"]), str(row["session_id"]), int(row["seq"]))),
+            "missing_request_ids": missing,
+            "incomplete": incomplete,
+        }
 
     def build_bundle(
         self,

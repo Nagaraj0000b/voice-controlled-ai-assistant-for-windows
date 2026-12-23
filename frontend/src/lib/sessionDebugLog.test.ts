@@ -7,6 +7,31 @@ import {
 } from './sessionDebugLog';
 
 describe('sessionDebugLog', () => {
+  it('retains a long scoped session independently of the diagnostic ring and excludes late prior runs', () => {
+    const logger = new SessionDebugLog();
+    logger.beginLiveSession();
+    logger.record('live', 'info', 'tool_dispatch', { tool: 'computer_use' }, { requestId: 'old-request' });
+    logger.endLiveSession();
+    logger.beginLiveSession();
+    logger.record('live', 'info', 'tool_dispatch', { tool: 'computer_use' }, { requestId: 'new-request' });
+    logger.record('cu', 'info', 'cu_progress', { seq: 2 }, { requestId: 'old-request', runId: 'old-run' });
+    for (let index = 0; index < 1700; index++) {
+      logger.record('cu', 'info', 'cu_progress', { seq: index, phase: 'observing' }, { requestId: 'new-request', runId: 'new-run' });
+    }
+    logger.record('cu', 'info', 'cu_progress', { seq: 1699 }, { requestId: 'new-request', runId: 'new-run' });
+    const transcript = 'A sentence. '.repeat(70) + 'end marker';
+    logger.record('live', 'info', 'transcript', { role: 'user', text: transcript });
+    logger.endLiveSession();
+    logger.record('live', 'info', 'system_notice', { text: 'unrelated' });
+    const session = logger.snapshotLiveSession()!;
+    expect(session.events).toHaveLength(1702);
+    expect(session.events.at(-1)?.data.text).toContain('end marker');
+    expect(session.events.some(e => e.request_id === 'old-request')).toBe(false);
+    expect(logger.getEvents()).toHaveLength(500);
+    logger.clear();
+    expect(logger.getLiveSession()).toBeNull();
+    expect(session.events).toHaveLength(1702);
+  });
   it('scrubs API keys, tokens, JWTs, query strings, data URIs, and Luhn PANs', () => {
     const raw =
       'AIzaSyDummyKey123456789012345 sk-abcdefghijklmnopqrstuvwx ' +

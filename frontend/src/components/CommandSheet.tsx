@@ -3,7 +3,12 @@
  */
 
 import {
-  Brain,
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  ListTree,
+  MessageSquare,
+  Repeat2,
   Bug,
   Camera,
   Check,
@@ -72,10 +77,17 @@ import { RunTrace } from './RunTrace';
 import { TelemetryHud } from './TelemetryHud';
 import type { DebugBundleOptions } from '../lib/sessionDebugLog';
 
-export type SheetTab = 'chat' | 'agent' | 'brain' | 'windows' | 'vision' | 'setup';
+export type SheetTab = 'chat' | 'agent' | 'brain' | 'windows' | 'vision' | 'setup' | 'steps' | 'tools' | 'shortcuts' | 'routines' | 'memory' | 'connection';
 
 export interface CommandSheetProps {
   dashboard?: boolean;
+  hasApiKey?: boolean;
+  credentialsReady?: boolean;
+  onStartStop?: () => void;
+  activeToolVerb?: string | null;
+  onCancelTask?: () => void;
+  sessionSteps?: React.ReactNode;
+  onSelectStepRun?: (runId: string | null) => void;
   activeTab: SheetTab;
   onTabChange: (tab: SheetTab) => void;
   connectionState: ConnectionState;
@@ -271,8 +283,16 @@ function renderWorkflowIcon(icon: WorkflowMacro['icon']) {
   }
 }
 
-const ConversationRow = memo(function ConversationRow({ item }: { item: FeedItem }) {
-  if (item.kind === 'tool') return <RunTrace item={item} />;
+const ConversationRow = memo(function ConversationRow({ item, dashboard, onSteps }: { item: FeedItem; dashboard?: boolean; onSteps?: (runId?: string) => void }) {
+  if (item.kind === 'tool') return <div><RunTrace item={item} />{dashboard && <button type="button" className="dash-text-link" onClick={() => onSteps?.(item.trace?.runId)}>
+    {item.trace?.actions?.length ? `${item.trace.actions.length} recorded actions` : 'View steps'} <ChevronRight size={13}/>
+  </button>}</div>;
+  if (dashboard && item.kind !== 'system') return (
+    <div className={'dash-message ' + (item.kind === 'user' ? 'dash-user' : 'dash-model')}>
+      {item.kind === 'model' && <span className="dash-spark" aria-hidden="true">✦</span>}
+      <p className="whitespace-pre-wrap break-words">{item.text}</p>
+    </div>
+  );
   if (item.kind === 'system') {
     return <div className="py-1 text-center font-mono text-[10px] text-zinc-500">{item.text}</div>;
   }
@@ -318,10 +338,10 @@ export function CommandSheet(props: CommandSheetProps) {
   }, [props.textInputFocusNonce, activeTab]);
 
   useEffect(() => {
-    followChatRef.current = true;
+    if (!props.dashboard) followChatRef.current = true;
     const body = bodyRef.current;
-    if (body && activeTab !== 'chat') body.scrollTop = 0;
-  }, [activeTab]);
+    if (body && activeTab !== 'chat' && !props.dashboard) body.scrollTop = 0;
+  }, [activeTab, props.dashboard]);
 
   useEffect(() => {
     const body = bodyRef.current;
@@ -343,12 +363,53 @@ export function CommandSheet(props: CommandSheetProps) {
     props.onTextDraftChange('');
   };
 
+  const [settingsSection, setSettingsSection] = useState<string | null>(null);
+  const scrollPositions = useRef(new Map<SheetTab, number>());
+  useEffect(() => {
+    if (activeTab === 'connection') setSettingsSection('connection');
+    if (activeTab === 'setup') setSettingsSection(null);
+    if (bodyRef.current) bodyRef.current.scrollTop = scrollPositions.current.get(activeTab) ?? 0;
+  }, [activeTab]);
+  const settingsOpen = activeTab === 'connection' ? 'connection' : settingsSection;
+  const settingsGroup = (id: string, children: React.ReactNode) =>
+    !props.dashboard || (activeTab === 'memory' ? id === 'memory' : activeTab === 'routines' ? id === 'routines' : settingsOpen === id) ? children : null;
+  const dashboardNav = [
+    { id: 'chat', label: 'Chat', icon: MessageSquare, tabs: ['chat'] },
+    { id: 'steps', label: 'Steps', icon: ListTree, tabs: ['steps'] },
+    { id: 'tools', label: 'Tools', icon: LayoutGrid, tabs: ['tools', 'agent', 'windows', 'vision', 'shortcuts'] },
+    { id: 'routines', label: 'Routines', icon: Repeat2, tabs: ['routines', 'brain'] },
+    { id: 'memory', label: 'Memory', icon: BookOpen, tabs: ['memory'] },
+    { id: 'setup', label: 'Settings', icon: Settings, tabs: ['setup', 'connection'] },
+  ] as const;
+  const toolLinks: Array<{id: SheetTab; label: string; description: string; icon: typeof Zap}> = [
+    {id:'shortcuts', label:'Quick actions', description:'Shortcuts and custom workflows', icon:Zap},
+    {id:'vision', label:'Screen', description:'Share, capture or scan', icon:Eye},
+    {id:'windows', label:'Windows & sound', description:'Arrange windows and adjust volume', icon:LayoutGrid},
+    {id:'agent', label:'Agent browser', description:'View and control browser tasks', icon:Globe},
+  ];
+  const settingsLinks = [
+    ['connection', 'Gemini connection', 'API key and verification'],
+    ['voice', 'Voice & language', 'Voice, microphone and turn detection'],
+    ['privacy', 'Privacy & safety', 'Screen protection and permissions'],
+    ['preferences', 'Preferences', 'Browser, language and startup'],
+    ['advanced', 'Advanced', 'Model, reasoning and control speed'],
+    ['diagnostics', 'Diagnostics', 'Performance, errors and debug logs'],
+  ] as const;
   const currentLangPresetId = `${props.preferences.language_mode}:${props.preferences.preferred_language_code}`;
 
   return (
-    <div className={`sheet-surface pill-no-drag flex flex-col overflow-hidden rounded-2xl ${props.dashboard ? 'h-full w-full' : 'h-[540px] w-[456px]'}`}>
+    <div className={`sheet-surface pill-no-drag flex flex-col overflow-hidden rounded-2xl ${props.dashboard ? 'dash-sheet h-full w-full flex-row rounded-none' : 'h-[540px] w-[456px]'}`}>
+      {props.dashboard && <nav className="dash-rail" aria-label="Dashboard">
+        {dashboardNav.map(({id, label, icon: Icon, tabs}) => <button key={id} type="button"
+          aria-current={(tabs as readonly string[]).includes(activeTab) ? 'page' : undefined}
+          onClick={() => { if (id === 'setup') setSettingsSection(null); if (id === 'steps') props.onSelectStepRun?.(null); onTabChange(id); }}>
+          <Icon size={21} /><span>{label}</span>
+          {((id === 'routines' && props.teachStatus.recording) || (id === 'tools' && !!props.surfaceState)) && <span className="dash-nav-indicator" aria-label="Active" />}
+        </button>)}
+      </nav>}
+      <div className="dash-content flex min-h-0 min-w-0 flex-1 flex-col">
       {/* Header (empty space is draggable; interactive tabs & buttons stay clickable) */}
-      <div
+      {!props.dashboard && <div
         className={`flex items-center justify-between border-b border-white/[0.08] px-3 py-2 ${props.dashboard ? 'pill-no-drag' : 'pill-drag cursor-grab active:cursor-grabbing'}`}
         title={props.dashboard ? undefined : 'Drag header to move window'}
       >
@@ -422,19 +483,31 @@ export function CommandSheet(props: CommandSheetProps) {
             <OctagonAlert className="h-3.5 w-3.5" />
           </button>
         </div>
-      </div>
+      </div>}
 
       {/* Body */}
       <div ref={bodyRef} onScroll={(event) => {
-        if (activeTab !== 'chat') return;
         const body = event.currentTarget;
+        scrollPositions.current.set(activeTab, body.scrollTop);
+        if (activeTab !== 'chat') return;
         followChatRef.current = body.scrollHeight - body.scrollTop - body.clientHeight < 48;
       }} className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+        {props.dashboard && activeTab === 'steps' && props.sessionSteps}
+        {props.dashboard && activeTab === 'tools' && <div className="dash-directory"><h2>Tools</h2>{toolLinks.map(({id,label,description,icon: Icon}) =>
+          <button key={id} type="button" className="dash-directory-row" onClick={() => onTabChange(id)}><Icon size={18}/><span><strong>{label}</strong><small>{description}</small></span><ChevronRight size={15}/></button>
+        )}</div>}
+        {props.dashboard && toolLinks.some(link => link.id === activeTab) && <button type="button" className="dash-back" onClick={() => onTabChange('tools')}><ChevronLeft size={16}/> Tools</button>}
+        {props.dashboard && activeTab === 'chat' && <div className="dash-session-bar">
+          <span className={isLive ? 'text-emerald-300' : 'text-zinc-400'}>{isLive ? '● Live session' : connectionState === 'connecting' ? 'Connecting…' : 'Session idle'}</span>
+          {(isLive || feed.length > 0) && <button type="button" disabled={connectionState === 'connecting'} onClick={props.onStartStop}>{isLive ? 'End session' : props.hasApiKey ? 'Start session' : 'Set up Gemini'}</button>}
+        </div>}
+        {props.dashboard && props.budgetToast && activeTab !== 'chat' && <div className="dash-alert">Session budget: {props.budgetToast.pct}% {props.budgetToast.needsConfirm ? '· Say Continue or Pause' : <button type="button" onClick={props.onDismissBudgetToast}>OK</button>}</div>}
         {/* SESSION TAB */}
-        {activeTab === 'chat' && (
+        {(activeTab === 'chat' || activeTab === 'shortcuts') && (
           <div className="flex min-h-full flex-col">
-            <TelemetryHud telemetry={props.telemetry} />
-
+            {!props.dashboard && <TelemetryHud telemetry={props.telemetry} />}
+            {(!props.dashboard || activeTab === 'shortcuts') && <>
+            {props.dashboard && <h2 className="dash-heading">Quick actions</h2>}
             {/* Quick-Action Chips & Custom Voice Workflows */}
             <div className="mb-2 flex flex-wrap items-center gap-1">
               {props.workflows.map((wf) => (
@@ -449,7 +522,7 @@ export function CommandSheet(props: CommandSheetProps) {
                     title={wf.prompt}
                   >
                     {renderWorkflowIcon(wf.icon)}
-                    <span>{wf.label}</span>
+                    <span>{wf.id === 'builtin_settings' ? 'Open Windows Settings' : wf.label}</span>
                   </button>
                   {!wf.builtin && (
                     <button
@@ -520,6 +593,8 @@ export function CommandSheet(props: CommandSheetProps) {
                 </div>
               </div>
             )}
+            </>}
+            {activeTab === 'chat' && <>
             {props.budgetToast && (
               <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-100">
                 <span>
@@ -573,7 +648,15 @@ export function CommandSheet(props: CommandSheetProps) {
               </div>
             )}
 
-            {displayedFeed.length === 0 ? (
+            {props.dashboard && props.computerUseActive && <div className="dash-alert flex items-center justify-between gap-2"><span>{props.activeToolVerb || 'Working…'}</span><button type="button" onClick={props.onCancelTask}>Stop task</button></div>}
+            {props.dashboard && displayedFeed.length === 0 ? (
+              <div className="dash-welcome">
+                <h2>{isLive ? 'How can I help?' : props.credentialsReady === false && !props.hasApiKey ? 'Checking connection…' : props.hasApiKey ? 'Start a conversation' : 'Connect Gemini'}</h2>
+                <p>{isLive ? 'Speak or type a message.' : props.hasApiKey ? 'Uses your microphone and desktop context.' : 'Add your Gemini API key to get started.'}</p>
+                {!isLive && <button type="button" className="dash-primary" disabled={connectionState === 'connecting' || (props.credentialsReady === false && !props.hasApiKey)} onClick={props.onStartStop}>{connectionState === 'connecting' ? 'Connecting…' : props.hasApiKey ? 'Start session' : 'Set up Gemini'}</button>}
+                <button type="button" className="dash-text-link" onClick={() => onTabChange('tools')}>Browse tools <ChevronRight size={14}/></button>
+              </div>
+            ) : displayedFeed.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center text-center text-[11px] text-zinc-500">
                 <span>Ready · {props.model}</span>
                 <span className="mt-1 font-mono text-[10px] text-zinc-600">
@@ -582,9 +665,10 @@ export function CommandSheet(props: CommandSheetProps) {
               </div>
             ) : (
               <div className="space-y-1.5">
-                {displayedFeed.map((item) => <ConversationRow key={item.id} item={item} />)}
+                {displayedFeed.map((item) => <ConversationRow key={item.id} item={item} dashboard={props.dashboard} onSteps={(runId) => {props.onSelectStepRun?.(runId ?? null); onTabChange('steps');}} />)}
               </div>
             )}
+            </>}
           </div>
         )}
 
@@ -623,8 +707,8 @@ export function CommandSheet(props: CommandSheetProps) {
         )}
 
         {/* WINDOWS TAB */}
-        {activeTab === 'brain' && (
-          <BrainTab
+        {(activeTab === 'brain' || activeTab === 'routines' || activeTab === 'memory') && (
+          <BrainTab key={activeTab} section={activeTab === 'memory' ? 'memory' : activeTab === 'routines' ? 'routines' : undefined}
             teachStatus={props.teachStatus}
             onStartTeach={props.onStartTeach}
             onStopTeach={props.onStopTeach}
@@ -886,8 +970,13 @@ export function CommandSheet(props: CommandSheetProps) {
         )}
 
         {/* SETUP TAB */}
-        {activeTab === 'setup' && (
+        {(activeTab === 'setup' || activeTab === 'connection' || (props.dashboard && (activeTab === 'memory' || activeTab === 'routines'))) && (
           <div className="space-y-3 text-[11px]">
+            {props.dashboard && (activeTab === 'setup' || activeTab === 'connection') && (!settingsOpen ? <div className="dash-directory"><h2>Settings</h2>{settingsLinks.map(([id,label,description]) =>
+              <button key={id} type="button" className="dash-directory-row" onClick={() => {setSettingsSection(id); if (bodyRef.current) bodyRef.current.scrollTop=0;}}><Settings size={18}/><span><strong>{label}</strong><small>{description}</small></span><ChevronRight size={15}/></button>
+            )}</div> : <><button type="button" className="dash-back" onClick={() => {setSettingsSection(null); onTabChange('setup');}}><ChevronLeft size={16}/> Settings</button><h2 className="dash-heading">{settingsLinks.find(([id]) => id === settingsOpen)?.[1]}</h2></>)}
+            {props.dashboard && activeTab === 'setup' && settingsOpen === 'diagnostics' && <TelemetryHud telemetry={props.telemetry}/>}
+            {settingsGroup('connection', <>
             <div className="space-y-1.5">
               <label className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                 AI Studio API Key
@@ -949,7 +1038,8 @@ export function CommandSheet(props: CommandSheetProps) {
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            </>)}
+            {settingsGroup('advanced', <>
               <div className="space-y-1">
                 <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                   Model
@@ -967,6 +1057,9 @@ export function CommandSheet(props: CommandSheetProps) {
                   ))}
                 </select>
               </div>
+            </>)}
+            {settingsGroup('voice', <>
+            <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
                 <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                   Voice
@@ -995,6 +1088,8 @@ export function CommandSheet(props: CommandSheetProps) {
               />
             )}
 
+            </>)}
+            {settingsGroup('advanced', <>
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
                 <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
@@ -1032,6 +1127,8 @@ export function CommandSheet(props: CommandSheetProps) {
                 </select>
               </div>
             </div>
+            </>)}
+            {settingsGroup('privacy', <>
             {props.cuProvider === 'interactions' && (
               <label className="flex cursor-pointer items-center justify-between rounded-lg border border-amber-500/25 bg-amber-950/20 px-2.5 py-1.5 text-[10px] text-amber-200">
                 <span>Allow server-managed screen history (store=True)</span>
@@ -1044,6 +1141,8 @@ export function CommandSheet(props: CommandSheetProps) {
               </label>
             )}
 
+            </>)}
+            {settingsGroup('advanced', <>
             <div className="space-y-1">
               <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                 CU Speed Mode
@@ -1072,6 +1171,8 @@ export function CommandSheet(props: CommandSheetProps) {
               </div>
             </div>
 
+            </>)}
+            {settingsGroup('voice', <>
             <div className="space-y-1">
               <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                 Turn Detection Speed
@@ -1094,6 +1195,8 @@ export function CommandSheet(props: CommandSheetProps) {
                 ))}
               </div>
             </div>
+            </>)}
+            {settingsGroup('advanced', <>
 
             <div className="space-y-1">
               <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
@@ -1117,8 +1220,8 @@ export function CommandSheet(props: CommandSheetProps) {
                 ))}
               </div>
             </div>
-
-            <div className="grid grid-cols-2 gap-2">
+            </>)}
+            {settingsGroup('privacy', <>
               <div className="space-y-1">
                 <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                   Safety
@@ -1133,6 +1236,10 @@ export function CommandSheet(props: CommandSheetProps) {
                   <option value="confirm_all">Confirm All</option>
                 </select>
               </div>
+            </>)}
+            {settingsGroup('voice', <>
+
+            <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
                 <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                   Mic Mode
@@ -1152,19 +1259,8 @@ export function CommandSheet(props: CommandSheetProps) {
                 </p>
               </div>
             </div>
-
-            <div className="space-y-2.5 border-t border-white/[0.08] pt-2.5">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-emerald-400">
-                  <Brain className="h-3 w-3" />
-                  Language, Harness &amp; Memory (v1.0)
-                </span>
-                <span className="font-mono text-[9px] text-zinc-500">
-                  {props.memoryStats.total ?? 0} stored
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
+            </>)}
+            {settingsGroup('voice', <>
                 <div className="space-y-1">
                   <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                     Language Policy
@@ -1194,6 +1290,9 @@ export function CommandSheet(props: CommandSheetProps) {
                     ))}
                   </select>
                 </div>
+            </>)}
+            {settingsGroup('preferences', <>
+              <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
                   <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                     Preferred Browser
@@ -1308,6 +1407,8 @@ export function CommandSheet(props: CommandSheetProps) {
                 />
               </div>
 
+            </>)}
+            {settingsGroup('memory', <>
               {/* Persistent Memory & REA App Cards Browser */}
               <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-white/[0.02] p-2">
                 <div className="flex items-center justify-between gap-1">
@@ -1516,6 +1617,8 @@ export function CommandSheet(props: CommandSheetProps) {
                 )}
               </div>
 
+            </>)}
+            {settingsGroup('routines', <>
               {/* v1.3.0 Verified Processes (Playbooks) */}
               <div className="space-y-1.5 rounded-lg border border-cyan-500/20 bg-cyan-950/10 p-2">
                 <div className="flex items-center justify-between">
@@ -1584,10 +1687,8 @@ export function CommandSheet(props: CommandSheetProps) {
                   </div>
                 )}
               </div>
-            </div>
-
-            {/* v1.1.0 Screen Privacy Shield & Real-Browser Companion Extension */}
-            <div className="space-y-2 border-t border-white/[0.08] pt-2.5">
+            </>)}
+            {settingsGroup('privacy', <>
               <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
                 <span className="inline-flex items-center gap-1">
                   <ShieldCheck className="h-3 w-3 text-emerald-400" />
@@ -1643,6 +1744,8 @@ export function CommandSheet(props: CommandSheetProps) {
                 </div>
               </div>
 
+            </>)}
+            {settingsGroup('preferences', <>
               <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/70 p-2 text-[10px]">
                 <div className="flex items-center justify-between">
                   <span className="inline-flex items-center gap-1 font-medium uppercase tracking-wider text-zinc-400">
@@ -1702,6 +1805,8 @@ export function CommandSheet(props: CommandSheetProps) {
                 </div>
               </div>
 
+            </>)}
+            {settingsGroup('routines', <>
               {/* v1.2.0 Deterministic One-Voice Routines */}
               <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/70 p-2 text-[10px]">
                 <div className="flex items-center justify-between">
@@ -1785,8 +1890,8 @@ export function CommandSheet(props: CommandSheetProps) {
                   </div>
                 )}
               </div>
-            </div>
-
+            </>)}
+            {settingsGroup('preferences', <>
             <div className="space-y-1.5 border-t border-white/[0.08] pt-2.5 text-zinc-400">
               <label className="flex cursor-pointer items-center justify-between">
                 <span>Ephemeral token auth (v1beta)</span>
@@ -1850,6 +1955,8 @@ export function CommandSheet(props: CommandSheetProps) {
               </div>
             </div>
 
+            </>)}
+            {settingsGroup('diagnostics', <>
             <DebugLogPanel
               sessionId={props.debugSessionId}
               eventCount={props.debugEventCount}
@@ -1863,7 +1970,8 @@ export function CommandSheet(props: CommandSheetProps) {
               onClear={props.onClearDebugLog}
             />
 
-            <div className="flex items-center justify-between border-t border-white/[0.08] pt-2.5 font-mono text-[10px] text-zinc-500">
+            </>)}
+            {(!props.dashboard || activeTab === 'setup') && <div className="flex items-center justify-between border-t border-white/[0.08] pt-2.5 font-mono text-[10px] text-zinc-500">
               <span>Ctrl+D · Esc×2 · Ctrl+⇧+Space · Ctrl+⇧+L</span>
               {window.pillBridge?.isElectron && (
                 <button
@@ -1875,12 +1983,12 @@ export function CommandSheet(props: CommandSheetProps) {
                   Quit
                 </button>
               )}
-            </div>
+            </div>}
           </div>
         )}
       </div>
 
-      {activeTab === 'chat' && (
+      {activeTab === 'chat' && (!props.dashboard || isLive || props.computerUseActive || feed.length > 0) && (
         <form
           onSubmit={handleSubmit}
           className="flex items-center gap-1.5 border-t border-white/[0.08] px-2.5 py-2"
@@ -1921,6 +2029,7 @@ export function CommandSheet(props: CommandSheetProps) {
           </button>
         </form>
       )}
+      </div>
     </div>
   );
 }

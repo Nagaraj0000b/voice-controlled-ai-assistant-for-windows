@@ -64,8 +64,6 @@ export function PillBar({
   isSpeakingRef,
   micRmsRef,
   speakerRmsRef,
-  ttfaMs,
-  lastToolMs,
   screenStreamActive,
   expanded,
   emergencyStopped,
@@ -163,9 +161,8 @@ export function PillBar({
     if (isLive) {
       if (interactionStatus === 'IN_PROGRESS') return 'Thinking…';
       if (micMuted) return isPttMode ? 'Hold RAlt+,' : 'Muted (Ctrl+D)';
-      if (ttfaMs !== null) return `${ttfaMs}ms`;
-      if (lastToolMs !== null) return `${lastToolMs}ms`;
-      return 'Live';
+      if (screenStreamActive) return 'Sharing';
+      return 'Listening';
     }
     if (!hasApiKey) return compactOnly ? 'Set up via tray' : 'Add API key';
     if (!bridgeConnected) return 'Bridge offline';
@@ -241,7 +238,7 @@ export function PillBar({
     <div
       data-glass-mode={glassMode}
       data-glass-tone={glassTone}
-      className={`group pill-drag pill-surface relative flex h-[48px] w-[364px] items-center justify-between gap-1.5 rounded-full px-2.5 ${
+      className={`group pill-drag pill-surface pill-redesign relative flex h-[48px] w-[364px] items-center justify-between gap-1.5 rounded-full px-2.5 ${
         pttActive
           ? 'ring-1 ring-emerald-400/75'
           : preemptState.preempted
@@ -298,7 +295,7 @@ export function PillBar({
         </span>
       </button>
 
-      <div className="pill-no-drag flex shrink-0 items-center gap-0.5">
+      <div className="pill-no-drag pill-controls flex shrink-0 items-center gap-0.5">
         {emergencyStopped && (
           <button
             type="button"
@@ -364,7 +361,7 @@ export function PillBar({
           title={micTooltip}
           aria-label={isPttMode ? 'Push to talk' : 'Microphone toggle'}
           aria-pressed={pttActive || (isLive && !micMuted)}
-          className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
+          className={`pill-action-button flex h-7 w-7 items-center justify-center rounded-full transition ${
             pttActive
               ? 'bg-emerald-500 text-zinc-950 shadow-[0_0_12px_rgba(16,185,129,0.55)]'
               : isLive && micMuted
@@ -383,7 +380,7 @@ export function PillBar({
           type="button"
           onClick={onToggleVision}
           title={screenStreamActive ? 'Stop screen vision' : 'Stream screen to Gemini'}
-          className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
+          className={`pill-action-button flex h-7 w-7 items-center justify-center rounded-full transition ${
             screenStreamActive
               ? 'pill-btn-primary'
               : 'pill-icon-btn pill-fg-muted'
@@ -397,7 +394,7 @@ export function PillBar({
           onClick={hasApiKey ? onStartStop : onOpenSetup}
           disabled={isConnecting || (compactOnly && !hasApiKey && !isLive)}
           title={isLive ? 'End live session' : hasApiKey ? 'Start live session' : compactOnly ? 'Configure API key in dashboard from the tray' : 'Configure API key'}
-          className={`flex h-7 w-7 items-center justify-center rounded-full transition disabled:opacity-40 ${
+          className={`pill-action-button flex h-7 w-7 items-center justify-center rounded-full transition disabled:opacity-40 ${
             isLive
               ? 'pill-btn-live-end'
               : hasApiKey
@@ -416,23 +413,24 @@ export function PillBar({
           type="button"
           onClick={onToggleExpand}
           title={expanded ? 'Collapse (Ctrl+Shift+L)' : 'Expand (Ctrl+Shift+L)'}
-          className="pill-icon-btn pill-fg-muted flex h-7 w-7 items-center justify-center rounded-full transition"
+          className="pill-icon-btn pill-fg-muted pill-action-button flex h-7 w-7 items-center justify-center rounded-full transition"
         >
           {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
         </button>}
 
         {onOpenDashboard && (
-          <button type="button" onClick={onOpenDashboard} aria-label="Open dashboard" title="Open dashboard (Ctrl+Shift+L)" className="pill-icon-btn pill-fg-muted flex h-7 w-7 items-center justify-center rounded-full transition">
+          <><span className="pill-control-divider pill-fg-muted" aria-hidden="true"/><button type="button" onClick={onOpenDashboard} aria-label="Open dashboard" title="Open dashboard (Ctrl+Shift+L)" className="pill-icon-btn pill-fg-muted pill-action-button flex h-7 w-7 items-center justify-center rounded-full transition">
             <PanelTop className="h-3.5 w-3.5" />
-          </button>
+          </button></>
         )}
 
         {onHidePill && (
           <button
             type="button"
             onClick={onHidePill}
+            aria-label="Hide pill"
             title={compactOnly ? 'Hide Pill (restore from tray menu)' : 'Minimize to tray (Ctrl+Shift+L to restore)'}
-            className="pill-icon-btn pill-fg-subtle flex h-6 w-6 items-center justify-center rounded-full opacity-0 transition group-hover:opacity-100"
+            className="pill-icon-btn pill-fg-subtle flex h-6 w-6 items-center justify-center rounded-full transition hover:opacity-100"
           >
             <X className="h-3 w-3" />
           </button>

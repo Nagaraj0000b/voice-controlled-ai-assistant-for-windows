@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod';
+import { LiveBackendReportSchema } from './liveReport';
 
 const isServedByBridge =
   typeof window !== 'undefined' &&
@@ -113,6 +114,23 @@ export interface ComputerUseProgressEvent {
   mode?: string;
 }
 
+const ComputerUseProgressSchema = z.object({
+  request_id: z.string().min(1).max(80),
+  run_id: z.string().max(80).optional(),
+  seq: z.number().int().nonnegative().optional(),
+  revision: z.number().int().nonnegative().optional(),
+  step: z.number().int().nonnegative(),
+  turn: z.number().int().nonnegative().optional(),
+  max_steps: z.number().int().nonnegative(),
+  phase: z.string().max(256),
+  action: z.string().max(500).optional(),
+  effect: z.enum(['none', 'issued', 'verified', 'unknown']).optional(),
+  elapsed_ms: z.number().nonnegative().optional(),
+  intent: z.string().max(4000),
+  model: z.string().max(256).optional(),
+  mode: z.string().max(256).optional(),
+});
+
 export interface ComputerUseConfirmEvent {
   request_id: string;
   run_id?: string;
@@ -149,6 +167,7 @@ import type { CursorPhase, SurfaceIsolation, SurfaceKind } from './cursorStore';
 import {
   DebugBundleResponseSchema,
   DebugStatusSchema,
+  sessionDebugLog,
   type DebugBundleOptions,
   type DebugBundleResponse,
   type DebugLogEvent,
@@ -390,8 +409,8 @@ export class WindowsBridgeClient {
               : 'toggle_mic';
           this.listeners.onGlobalHotkey?.(action);
         } else if (type === 'computer_use_progress') {
-          this.listeners.onComputerUseProgress?.({
-            request_id: String(msg.request_id ?? ''),
+          const progress = ComputerUseProgressSchema.safeParse({
+            request_id: msg.request_id,
             run_id: msg.run_id ? String(msg.run_id) : undefined,
             seq: typeof msg.seq === 'number' ? msg.seq : undefined,
             revision: typeof msg.revision === 'number' ? msg.revision : undefined,
@@ -402,10 +421,11 @@ export class WindowsBridgeClient {
             action: msg.action ? String(msg.action) : undefined,
             effect: (typeof msg.effect === 'string' ? msg.effect : 'none') as ComputerUseProgressEvent['effect'],
             elapsed_ms: typeof msg.elapsed_ms === 'number' ? msg.elapsed_ms : undefined,
-            intent: String(msg.detail ?? msg.intent ?? ''),
+            intent: String(msg.detail ?? msg.intent ?? '').slice(0, 4000),
             model: msg.model ? String(msg.model) : undefined,
             mode: msg.mode ? String(msg.mode) : undefined,
           });
+          if (progress.success) this.listeners.onComputerUseProgress?.(progress.data);
         } else if (type === 'computer_use_confirm') {
           const confirmId = String(msg.confirm_id ?? '');
           const reqId = String(msg.request_id ?? '');
@@ -604,7 +624,11 @@ export class WindowsBridgeClient {
     const opts = typeof options === 'object' ? options : undefined;
 
     const requestId = opts?.requestId || `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    return new Promise<ToolResultPayload>((resolve, reject) => {
+    const direct = !opts?.liveCallId;
+    if (direct) {
+      sessionDebugLog.record('tool', 'info', 'tool_dispatch', { tool: toolName, inputs: args }, { requestId });
+    }
+    const result = new Promise<ToolResultPayload>((resolve, reject) => {
       const timer = this.scheduleToolTimeout(requestId, toolName, timeoutMs);
 
       this.pending.set(requestId, { resolve, reject, timer, timeoutMs, toolName });
@@ -624,6 +648,17 @@ export class WindowsBridgeClient {
         payload.api_key = opts.apiKey.trim();
       }
       this.ws?.send(JSON.stringify(payload));
+    });
+    if (!direct) return result;
+    return result.then((response) => {
+      sessionDebugLog.record('tool', response.ok ? 'info' : 'error', 'tool_response', {
+        tool: toolName, ok: response.ok, execution_ms: response.execution_ms,
+        error: response.error,
+      }, { requestId });
+      return response;
+    }, (error: unknown) => {
+      sessionDebugLog.record('tool', 'error', 'tool_dispatch_error', { tool: toolName, error: String(error) }, { requestId });
+      throw error;
     });
   }
 
@@ -1318,6 +1353,17 @@ export class WindowsBridgeClient {
       throw new Error(`Debug log fetch failed (${res.status})`);
     }
     return DebugBundleResponseSchema.parse(await res.json());
+  }
+
+  async getLiveReport(requestIds: string[], startedAt: string, cutoff: string) {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/api/debug/live-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_ids: requestIds, started_at: startedAt, cutoff }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error(`Report unavailable (${res.status})`);
+    return LiveBackendReportSchema.parse(await res.json());
   }
 
   /** Rotate the backend session flight recorder to a fresh logical session ID. */

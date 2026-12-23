@@ -72,6 +72,14 @@ export interface DebugLogEvent {
   data: Record<string, unknown>;
 }
 
+export interface LiveSessionSnapshot {
+  id: string;
+  startedAt: string;
+  endedAt: string | null;
+  events: readonly DebugLogEvent[];
+  omitted: number;
+}
+
 export interface DebugBundleOptions {
   format?: 'markdown' | 'json';
   includeTranscripts?: boolean;
@@ -122,6 +130,9 @@ const SENSITIVE_KEY_SUBSTRINGS = [
   'audio_b64',
   'pcm',
   'thought_signature',
+  'thoughts',
+  'raw_audio',
+  'raw_image',
 ];
 const SENSITIVE_EXACT_KEYS = new Set(['pan', 'cvv', 'cvc', 'card', 'otp', 'passcode', 'pin', 'raw_image']);
 const URL_KEY_NAMES = new Set(['url', 'uri', 'href', 'target_url', 'page_url', 'origin_url']);
@@ -344,6 +355,80 @@ export function downloadDebugReport(
  * Bounded client-side session flight recorder with non-looping batched upload to `/api/debug/events`.
  */
 export class SessionDebugLog {
+  private liveSession: LiveSessionSnapshot | null = null;
+  private liveRequests = new Set<string>();
+  private progressKeys = new Set<string>();
+  private liveRevision = 0;
+  private liveListeners = new Set<() => void>();
+
+  subscribeLive = (listener: () => void): (() => void) => {
+    this.liveListeners.add(listener);
+    return () => { this.liveListeners.delete(listener); };
+  };
+
+  getLiveRevision = (): number => this.liveRevision;
+
+  private notifyLive(): void {
+    this.liveRevision += 1;
+    for (const listener of this.liveListeners) listener();
+  }
+
+  beginLiveSession(): void {
+    this.liveRequests.clear();
+    this.progressKeys.clear();
+    this.liveSession = { id: crypto.randomUUID(), startedAt: new Date().toISOString(), endedAt: null, events: [], omitted: 0 };
+    this.notifyLive();
+  }
+
+  endLiveSession(): void {
+    if (!this.liveSession || this.liveSession.endedAt) return;
+    this.liveSession.endedAt = new Date().toISOString();
+    this.notifyLive();
+  }
+
+  getLiveSession(): LiveSessionSnapshot | null {
+    return this.liveSession;
+  }
+
+  snapshotLiveSession(pending?: { kind: string; text: string } | null): LiveSessionSnapshot | null {
+    if (!this.liveSession) return null;
+    const snapshot = { ...this.liveSession, events: [...this.liveSession.events] };
+    if (!snapshot.endedAt && pending?.text.trim()) {
+      snapshot.events.push({
+        source: 'live', level: 'info', event: 'transcript', ts_utc: new Date().toISOString(),
+        data: { role: scrubDebugText(pending.kind, 16), text: scrubDebugText(pending.text, 100_000), partial_turn: true },
+      });
+      if (pending.text.length > 100_000) snapshot.omitted += 1;
+    }
+    return snapshot;
+  }
+
+  private captureLive(entry: DebugLogEvent, raw?: Record<string, unknown>): void {
+    const session = this.liveSession;
+    if (!session) return;
+    if (entry.request_id && entry.event === 'tool_dispatch' && !session.endedAt) this.liveRequests.add(entry.request_id);
+    if (entry.request_id && !this.liveRequests.has(entry.request_id)) return;
+    if (session.endedAt && !entry.request_id) return;
+    if (entry.event === 'cu_progress' && entry.run_id && typeof entry.data.seq === 'number') {
+      const key = entry.run_id + ':' + entry.data.seq;
+      if (this.progressKeys.has(key)) return;
+      this.progressKeys.add(key);
+    }
+    // Retain sanitized transcripts in full for the scoped report. The legacy
+    // diagnostic buffer deliberately uses short strings and a smaller ring.
+    const data = entry.event === 'transcript' && typeof raw?.text === 'string'
+      ? { ...entry.data, text: scrubDebugText(raw.text, 100_000) }
+      : entry.data;
+    const events = session.events as DebugLogEvent[];
+    if (events.length >= 20_000) {
+      session.omitted += 1;
+    } else {
+      events.push({ ...entry, data });
+      if (entry.event === 'transcript' && typeof raw?.text === 'string' && raw.text.length > 100_000) session.omitted += 1;
+    }
+    this.notifyLive();
+  }
+
   private buffer: DebugLogEvent[] = [];
   private pending: DebugLogEvent[] = [];
   private errorCount = 0;
@@ -366,10 +451,11 @@ export class SessionDebugLog {
       level,
       event: scrubDebugText(event, 80) || 'event',
       ts_utc: new Date().toISOString(),
-      ...(refs?.runId ? { run_id: refs.runId.slice(0, 80) } : {}),
-      ...(refs?.requestId ? { request_id: refs.requestId.slice(0, 80) } : {}),
+      ...(refs?.runId ? { run_id: scrubDebugText(refs.runId, 80) } : {}),
+      ...(refs?.requestId ? { request_id: scrubDebugText(refs.requestId, 80) } : {}),
       data: sanitizeDebugData(data),
     };
+    this.captureLive(entry, data);
     this.buffer.push(entry);
     if (this.buffer.length > MAX_BUFFER_EVENTS) {
       this.buffer.splice(0, this.buffer.length - MAX_BUFFER_EVENTS);
@@ -462,6 +548,10 @@ export class SessionDebugLog {
 
   /** Clear local ring buffer and counters (does not touch backend JSONL history). */
   clear(): void {
+    this.liveSession = null;
+    this.liveRequests.clear();
+    this.progressKeys.clear();
+    this.notifyLive();
     this.buffer = [];
     this.pending = [];
     this.errorCount = 0;

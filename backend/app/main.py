@@ -167,6 +167,7 @@ from .screen_capture import ScreenCaptureService
 from .screen_overlay import ScreenOverlayService
 from .session_logger import (
     ClientDebugEventBatch,
+    LiveReportQuery,
     MAX_CLIENT_BODY_BYTES,
     SessionDebugRecorder,
 )
@@ -175,7 +176,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller, resolve_app_executable
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.11.0"
+BRIDGE_VERSION = "1.12.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -2890,6 +2891,23 @@ async def get_debug_status(request: Request) -> dict[str, Any]:
     """Return compact counters for the active session debug flight recorder."""
     _require_http_auth(request)
     return runtime.session_log.status()
+
+
+@app.post("/api/debug/live-report")
+async def get_live_report(request: Request) -> dict[str, Any]:
+    _require_http_auth(request)
+    raw = await request.body()
+    if len(raw) > 256 * 1024:
+        raise HTTPException(status_code=413, detail="Live report query too large")
+    try:
+        query = LiveReportQuery.model_validate_json(raw)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid Live report query") from exc
+    if query.started_at.tzinfo is None or query.cutoff.tzinfo is None or query.cutoff < query.started_at:
+        raise HTTPException(status_code=422, detail="Invalid Live report time range")
+    if any(not item or len(item) > 80 for item in query.request_ids):
+        raise HTTPException(status_code=422, detail="Invalid request identifier")
+    return await asyncio.to_thread(runtime.session_log.read_live_report, query)
 
 
 @app.get("/api/debug/session-log")
