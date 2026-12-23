@@ -221,13 +221,21 @@ const REASONING_TO_ENUM: Record<ReasoningLevel, ThinkingLevel> = {
   high: ThinkingLevel.HIGH,
 };
 
+const RESUME_BACKOFF_MS = [400, 1200, 2500];
+const TOOL_RESPONSE_QUEUE_TTL_MS = 30_000;
+const MAX_QUEUED_TOOL_RESPONSES = 16;
+
 export class GeminiLiveController {
   private session: Session | null = null;
+  private sessionGen = 0;
   private options: LiveSessionOptions | null = null;
   private callbacks: LiveSessionCallbacks;
   private resumptionHandle: string | null = null;
   private manualDisconnect = false;
   private reconnecting = false;
+  private resumeAttempts = 0;
+  private resumeTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingToolResponses: Array<{ id: string; name: string; response: Record<string, unknown>; queuedAt: number }> = [];
   private lastUserTurnTs: number | null = null;
   private awaitingFirstAudio = false;
 
@@ -238,10 +246,17 @@ export class GeminiLiveController {
   async connect(options: LiveSessionOptions, isResume = false): Promise<void> {
     this.options = options;
     this.manualDisconnect = false;
+    if (this.resumeTimer !== null) {
+      clearTimeout(this.resumeTimer);
+      this.resumeTimer = null;
+    }
+    const gen = ++this.sessionGen;
     const spec = getModelSpec(options.model);
 
     if (!isResume) {
       this.resumptionHandle = null;
+      this.resumeAttempts = 0;
+      this.pendingToolResponses = [];
       this.callbacks.onStateChange('connecting');
     } else {
       this.callbacks.onStateChange('resuming', 'Resuming session...');
@@ -335,20 +350,25 @@ export class GeminiLiveController {
         config,
         callbacks: {
           onopen: () => {
+            if (gen !== this.sessionGen) return;
             const connectMs = Math.round(performance.now() - connectStarted);
+            this.resumeAttempts = 0;
             this.callbacks.onLatencyUpdate({ connectMs });
             this.callbacks.onStateChange('live');
           },
           onmessage: (msg: LiveServerMessage) => {
+            if (gen !== this.sessionGen) return;
             this.handleServerMessage(msg);
           },
           onerror: (err: ErrorEvent) => {
+            if (gen !== this.sessionGen) return;
             this.callbacks.onStateChange(
               'error',
               formatLiveError(err?.message || 'WebSocket error', options.model)
             );
           },
           onclose: (event: CloseEvent) => {
+            if (gen !== this.sessionGen) return;
             this.session = null;
             if (this.manualDisconnect) {
               this.callbacks.onStateChange('idle');
@@ -364,9 +384,17 @@ export class GeminiLiveController {
         },
       });
 
+      if (gen !== this.sessionGen || this.manualDisconnect) {
+        try {
+          session.close();
+        } catch {}
+        return;
+      }
       this.session = session;
       this.reconnecting = false;
+      this.flushPendingToolResponses();
     } catch (err) {
+      if (gen !== this.sessionGen) return;
       this.session = null;
       this.reconnecting = false;
       const raw = err instanceof Error ? err.message : String(err);
@@ -378,8 +406,15 @@ export class GeminiLiveController {
 
   disconnect(): void {
     this.manualDisconnect = true;
+    this.sessionGen += 1;
     this.resumptionHandle = null;
     this.reconnecting = false;
+    this.resumeAttempts = 0;
+    this.pendingToolResponses = [];
+    if (this.resumeTimer !== null) {
+      clearTimeout(this.resumeTimer);
+      this.resumeTimer = null;
+    }
     if (this.session) {
       try {
         this.session.close();
@@ -475,12 +510,37 @@ export class GeminiLiveController {
   }
 
   sendToolResponse(id: string, name: string, response: Record<string, unknown>): void {
-    if (!this.session) return;
+    if (!this.session) {
+      if (this.reconnecting && !this.manualDisconnect) {
+        this.pendingToolResponses.push({ id, name, response, queuedAt: Date.now() });
+        if (this.pendingToolResponses.length > MAX_QUEUED_TOOL_RESPONSES) {
+          this.pendingToolResponses.shift();
+        }
+      }
+      return;
+    }
     this.lastUserTurnTs = performance.now();
     this.awaitingFirstAudio = true;
     this.session.sendToolResponse({
       functionResponses: [{ id, name, response }],
     });
+  }
+
+  private flushPendingToolResponses(): void {
+    if (!this.session || this.pendingToolResponses.length === 0) return;
+    const now = Date.now();
+    const queued = this.pendingToolResponses;
+    this.pendingToolResponses = [];
+    for (const item of queued) {
+      if (now - item.queuedAt > TOOL_RESPONSE_QUEUE_TTL_MS) continue;
+      try {
+        this.session.sendToolResponse({
+          functionResponses: [{ id: item.id, name: item.name, response: item.response }],
+        });
+      } catch {
+        break;
+      }
+    }
   }
 
   private handleServerMessage(msg: LiveServerMessage): void {
@@ -531,14 +591,31 @@ export class GeminiLiveController {
 
   private triggerSessionResume(): void {
     if (this.reconnecting || this.manualDisconnect || !this.options) return;
+    if (this.resumeAttempts >= RESUME_BACKOFF_MS.length) {
+      this.callbacks.onStateChange('error', 'Session resume failed after multiple attempts. Press Play to reconnect.');
+      return;
+    }
     this.reconnecting = true;
+    const delayMs = RESUME_BACKOFF_MS[this.resumeAttempts] ?? 2500;
+    this.resumeAttempts += 1;
     const prev = this.session;
     this.session = null;
     try {
       prev?.close();
     } catch {}
-    void this.connect(this.options, true).catch(() => {
-      this.reconnecting = false;
-    });
+    const opts = this.options;
+    this.resumeTimer = setTimeout(() => {
+      this.resumeTimer = null;
+      if (this.manualDisconnect) {
+        this.reconnecting = false;
+        return;
+      }
+      void this.connect(opts, true).catch(() => {
+        this.reconnecting = false;
+        if (!this.manualDisconnect && this.resumptionHandle && this.resumeAttempts < RESUME_BACKOFF_MS.length) {
+          this.triggerSessionResume();
+        }
+      });
+    }, delayMs);
   }
 }

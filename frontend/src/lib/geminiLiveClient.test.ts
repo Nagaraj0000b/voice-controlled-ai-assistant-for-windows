@@ -1,6 +1,7 @@
 import type { LiveServerMessage } from '@google/genai';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  GeminiLiveController,
   LIVE_MODELS,
   formatLiveError,
   getModelSpec,
@@ -59,5 +60,34 @@ describe('geminiLiveClient v1.0.0 models, parser & error formatting', () => {
     expect(parsed.cancelledToolIds).toEqual(['fc_0']);
     expect(parsed.resumptionHandle).toBe('resume_v3');
     expect(parsed.cachedTokens).toBe(512);
+  });
+
+  it('queues tool responses during reconnecting and flushes them when session attaches', () => {
+    const ctrl = new GeminiLiveController({
+      onStateChange: vi.fn(),
+      onAudioOutput: vi.fn(),
+      onInterrupted: vi.fn(),
+      onInputTranscript: vi.fn(),
+      onOutputTranscript: vi.fn(),
+      onInteractionStatus: vi.fn(),
+      onToolCalls: vi.fn(),
+      onToolCallsCancelled: vi.fn(),
+      onLatencyUpdate: vi.fn(),
+      onSystemNotice: vi.fn(),
+    });
+    const internal = ctrl as unknown as {
+      reconnecting: boolean;
+      session: { sendToolResponse: ReturnType<typeof vi.fn> } | null;
+      flushPendingToolResponses: () => void;
+    };
+    internal.reconnecting = true;
+    ctrl.sendToolResponse('call_1', 'open_url', { ok: true });
+    const mockSend = vi.fn();
+    internal.session = { sendToolResponse: mockSend };
+    internal.flushPendingToolResponses();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(mockSend).toHaveBeenCalledWith({
+      functionResponses: [{ id: 'call_1', name: 'open_url', response: { ok: true } }],
+    });
   });
 });

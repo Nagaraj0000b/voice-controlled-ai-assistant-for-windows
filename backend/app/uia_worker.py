@@ -20,14 +20,17 @@ from typing import Any
 class UIAWorkerClient:
     """Bounded-budget client communicating with an isolated UIA discovery subprocess."""
 
-    def __init__(self, *, read_budget_ms: int = 150) -> None:
+    def __init__(self, *, read_budget_ms: int = 150, cold_start_budget_s: float = 2.5) -> None:
         self._budget_s = max(0.05, read_budget_ms / 1000.0)
+        self._cold_start_budget_s = max(self._budget_s, cold_start_budget_s)
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._warm: bool = False
 
-    def _ensure_proc(self) -> subprocess.Popen[str]:
+    def _ensure_proc(self) -> tuple[subprocess.Popen[str], bool]:
         if self._proc is not None and self._proc.poll() is None:
-            return self._proc
+            return self._proc, False
+        self._warm = False
         self._proc = subprocess.Popen(
             [sys.executable, "-m", "app.uia_worker"],
             stdin=subprocess.PIPE,
@@ -37,16 +40,24 @@ class UIAWorkerClient:
             bufsize=1,
             shell=False,
         )
-        return self._proc
+        return self._proc, True
 
     def _kill_proc(self) -> None:
-        if self._proc is not None:
+        proc = self._proc
+        self._proc = None
+        self._warm = False
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             try:
-                self._proc.kill()
-                self._proc.wait(timeout=0.5)
+                proc.kill()
+                proc.wait(timeout=0.5)
             except Exception:
                 pass
-            self._proc = None
 
     def discover(
         self,
@@ -65,7 +76,8 @@ class UIAWorkerClient:
             "max_elements": max_elements,
         }
         with self._lock:
-            proc = self._ensure_proc()
+            proc, freshly_spawned = self._ensure_proc()
+            effective_budget = max(budget, self._cold_start_budget_s) if (freshly_spawned or not self._warm) else budget
             assert proc.stdin is not None and proc.stdout is not None
             try:
                 proc.stdin.write(json.dumps(req) + "\n")
@@ -86,12 +98,13 @@ class UIAWorkerClient:
 
             t = threading.Thread(target=_reader, daemon=True)
             t.start()
-            t.join(timeout=budget)
+            t.join(timeout=effective_budget)
             if t.is_alive():
                 # Watchdog kills hung COM worker cleanly without ever replaying a mutation!
                 self._kill_proc()
                 return {"ok": False, "error": "uia_read_timeout", "elements": []}
             if "data" in result_box:
+                self._warm = True
                 return result_box["data"]
             self._kill_proc()
             return {"ok": False, "error": result_box.get("error", "uia_empty_response"), "elements": []}

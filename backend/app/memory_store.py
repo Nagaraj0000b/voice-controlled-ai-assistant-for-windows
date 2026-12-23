@@ -17,13 +17,14 @@ Design & Security:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -527,16 +528,20 @@ class MemoryStore:
         self._lock = threading.Lock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+        try:
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._lock:
             with self._connect() as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS preferences (
