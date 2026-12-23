@@ -4,6 +4,7 @@
 
 import {
   Brain,
+  Bug,
   Camera,
   Check,
   Eraser,
@@ -66,8 +67,10 @@ import type {
 } from '../types/app';
 import { AgentView } from './AgentView';
 import { BrainTab } from './BrainTab';
+import { DebugLogPanel } from './DebugLogPanel';
 import { RunTrace } from './RunTrace';
 import { TelemetryHud } from './TelemetryHud';
+import type { DebugBundleOptions } from '../lib/sessionDebugLog';
 
 export type SheetTab = 'chat' | 'agent' | 'brain' | 'windows' | 'vision' | 'setup';
 
@@ -208,6 +211,16 @@ export interface CommandSheetProps {
   autostartEnabled: boolean;
   onToggleAutostart: (enabled: boolean) => void;
   onInstallShortcuts: () => void;
+  debugSessionId: string | null;
+  debugEventCount: number;
+  debugErrorCount: number;
+  debugWarnCount: number;
+  debugLoggingHealthy: boolean;
+  onCopyDebugLog: (opts?: DebugBundleOptions) => Promise<{ ok: boolean; byteSize: number; mode: 'online' | 'offline' }>;
+  onDownloadDebugLog: (opts?: DebugBundleOptions) => Promise<void>;
+  onFetchDebugLogPreview: (opts: DebugBundleOptions) => Promise<string>;
+  onNewDebugSession: () => Promise<void> | void;
+  onClearDebugLog: () => Promise<void> | void;
   onEmergencyStop: () => void;
   onQuit: () => void;
 }
@@ -285,6 +298,7 @@ export function CommandSheet(props: CommandSheetProps) {
   const [routineTarget, setRoutineTarget] = useState('');
   const [routineKind, setRoutineKind] = useState<'open_url' | 'launch_app' | 'web_search'>('open_url');
   const [customDraft, setCustomDraft] = useState(props.preferences.custom_instructions);
+  const [headerDebugCopied, setHeaderDebugCopied] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const followChatRef = useRef(true);
   const textInputRef = useRef<HTMLInputElement | null>(null);
@@ -367,6 +381,38 @@ export function CommandSheet(props: CommandSheetProps) {
             {' · '}
             {metrics.lastToolMs !== null ? `${metrics.lastToolMs}ms` : '--'}
           </span>
+          <button
+            type="button"
+            data-testid="header-copy-debug-log"
+            onClick={() => {
+              void props.onCopyDebugLog({ format: 'markdown', includeTranscripts: true, includeBackendLog: true, sessionOnly: true }).then((res) => {
+                if (res.ok) {
+                  setHeaderDebugCopied(true);
+                  window.setTimeout(() => setHeaderDebugCopied(false), 1600);
+                }
+              });
+            }}
+            title={
+              props.debugErrorCount > 0
+                ? `Copy session debug log (${props.debugErrorCount} error${props.debugErrorCount === 1 ? '' : 's'})`
+                : 'Copy session debug log for debugging agent'
+            }
+            aria-label="Copy session debug log"
+            className="relative flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 hover:bg-cyan-500/20 hover:text-cyan-300"
+          >
+            {headerDebugCopied ? (
+              <Check className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <Bug className="h-3.5 w-3.5" />
+            )}
+            {!headerDebugCopied && props.debugErrorCount > 0 && (
+              <span
+                className="absolute -right-0.5 -top-0.5 flex h-3 min-w-3 items-center justify-center rounded-full bg-red-500 px-0.5 font-mono text-[8px] font-bold text-white"
+              >
+                {props.debugErrorCount > 9 ? '9+' : props.debugErrorCount}
+              </span>
+            )}
+          </button>
           <button
             type="button"
             onClick={props.onEmergencyStop}
@@ -1803,6 +1849,19 @@ export function CommandSheet(props: CommandSheetProps) {
                 </div>
               </div>
             </div>
+
+            <DebugLogPanel
+              sessionId={props.debugSessionId}
+              eventCount={props.debugEventCount}
+              errorCount={props.debugErrorCount}
+              warnCount={props.debugWarnCount}
+              loggingHealthy={props.debugLoggingHealthy}
+              onCopy={props.onCopyDebugLog}
+              onDownload={props.onDownloadDebugLog}
+              onFetchPreview={props.onFetchDebugLogPreview}
+              onNewSession={props.onNewDebugSession}
+              onClear={props.onClearDebugLog}
+            />
 
             <div className="flex items-center justify-between border-t border-white/[0.08] pt-2.5 font-mono text-[10px] text-zinc-500">
               <span>Ctrl+D · Esc×2 · Ctrl+⇧+Space · Ctrl+⇧+L</span>

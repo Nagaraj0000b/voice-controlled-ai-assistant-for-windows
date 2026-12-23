@@ -61,6 +61,10 @@ contextBridge.exposeInMainWorld('pillBridge', {
   getAutostart: () => ipcRenderer.invoke('pill:get-autostart'),
   setAutostart: (enabled) => ipcRenderer.invoke('pill:set-autostart', Boolean(enabled)),
   installShortcuts: () => ipcRenderer.invoke('pill:install-shortcuts'),
+  writeClipboardText: (text) => ipcRenderer.invoke('debug:write-clipboard', text),
+  readBackendLogTail: () => ipcRenderer.invoke('debug:read-backend-log'),
+  getElectronEvents: () => ipcRenderer.invoke('debug:get-electron-events'),
+  saveCrashSnapshot: (content) => ipcRenderer.invoke('debug:save-crash-snapshot', content),
   onHotkey: (callback) => {
     const listener = (_event, action) => callback(action);
     ipcRenderer.on('pill:hotkey', listener);

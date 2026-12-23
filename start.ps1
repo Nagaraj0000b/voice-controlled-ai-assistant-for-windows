@@ -83,5 +83,5 @@ Start-Process -FilePath $ElectronExe `
     -RedirectStandardError $NullErr `
     -WindowStyle Hidden
 
-Write-Host "Gemini Live Pill launched (v1.10.0 · Universal App Discovery & Demonstration Binding)." -ForegroundColor Green
+Write-Host "Gemini Live Pill launched (v1.11.0 · Session Debug Recorder & One-Click Agent Copy)." -ForegroundColor Green
 Write-Host "Hotkeys: Right Alt + , (PTT Hold) | Right Alt + . (Session) | Ctrl+Shift+Space (Mic) | Ctrl+Shift+L (Panel) | Ctrl+D (Voice/Text) | Esc x2 (Stop Task) | Ctrl+Alt+Bksp (Kill)" -ForegroundColor DarkGray
