@@ -1551,27 +1551,158 @@ class Win32Controller:
         ]
         return [p for p in parts if len(p) >= 2]
 
+    @staticmethod
+    def _strip_browser_title_suffix(title: str) -> str:
+        """Remove trailing browser brand suffixes (e.g. `` - Google Chrome``) from a window title."""
+        cleaned = (title or "").strip().lower()
+        return re.sub(
+            r"\s*[-—|]\s*(google chrome|microsoft edge|brave|mozilla firefox|edge|chrome|firefox)\s*$",
+            "",
+            cleaned,
+        ).strip()
+
+    @classmethod
+    def _score_title_hint(cls, title_hint: str | None, window_title: str) -> tuple[int, int]:
+        """Score how closely a top-level browser window title matches a switched tab's title.
+
+        Returns
+        -------
+        tuple[int, int]
+            ``(tier, neg_token_hits)`` suitable for ascending sort (lower is better):
+            - ``0``: exact normalized base-title match.
+            - ``1``: substring match or strong token overlap with the tab title.
+            - ``2``: no title hint provided or no match.
+        """
+        hint = cls._strip_browser_title_suffix(title_hint or "")
+        if not hint:
+            return (2, 0)
+        base = cls._strip_browser_title_suffix(window_title)
+        if not base:
+            return (2, 0)
+        if base == hint:
+            return (0, -999)
+        if len(hint) >= 3 and (hint in base or base in hint):
+            return (1, -len(hint))
+        stop = {"the", "and", "for", "with", "tab", "page", "google", "chrome", "microsoft", "edge", "brave", "firefox"}
+        h_tokens = [t for t in re.findall(r"[a-z0-9]{2,}", hint) if t not in stop]
+        if not h_tokens:
+            return (2, 0)
+        b_tokens = set(re.findall(r"[a-z0-9]{2,}", base))
+        hits = sum(1 for t in h_tokens if t in b_tokens)
+        if hits > 0:
+            return (1, -hits)
+        return (2, 0)
+
+    def list_cloaked_browser_windows(self, browser: str | None = None, *, max_results: int = 20) -> list[WindowInfo]:
+        """List non-minimized DWM-cloaked browser windows (e.g. on another Windows 11 Virtual Desktop).
+
+        Why
+        ---
+        ``list_windows`` intentionally excludes shell-cloaked non-minimized windows so normal
+        desktop tools only target the current Virtual Desktop. When an MV3 browser extension
+        is connected and reports open tabs while ``list_windows`` sees zero browser windows,
+        this helper distinguishes "browser is on another Virtual Desktop" from "browser is closed".
+
+        Parameters
+        ----------
+        browser:
+            Optional browser name (``chrome``, ``edge``, ``brave``, ``firefox``) or ``default``/``None``.
+        max_results:
+            Upper bound on returned window entries.
+
+        Returns
+        -------
+        list[WindowInfo]
+            Matching cloaked non-minimized browser windows.
+        """
+        attach_thread_to_input_desktop()
+        browser_procs = {spec["proc"].lower() for spec in BROWSER_SPECS.values()}
+        preferred_proc = (
+            BROWSER_SPECS[browser]["proc"].lower() if (browser and browser in BROWSER_SPECS) else None
+        )
+        allowed_procs = {preferred_proc} if preferred_proc else browser_procs
+        results: list[WindowInfo] = []
+
+        @WNDENUMPROC
+        def _callback(hwnd: int, _lparam: int) -> bool:
+            is_min = self._is_minimized_hwnd(hwnd)
+            if not user32.IsWindowVisible(hwnd) or is_min or not self._is_cloaked(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if (ex_style & WS_EX_TOOLWINDOW) and not (ex_style & WS_EX_APPWINDOW):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            pid_int = int(pid.value)
+            exe_path = get_process_exe_path(pid_int)
+            proc_name = os.path.basename(exe_path) if exe_path else self._get_process_name(pid_int)
+            if proc_name.lower() not in allowed_procs:
+                return True
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title = title_buf.value.strip()
+            if not title:
+                return True
+            rect = RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            results.append(
+                WindowInfo(
+                    hwnd=int(hwnd),
+                    title=title,
+                    process_name=proc_name,
+                    pid=pid_int,
+                    is_active=False,
+                    is_minimized=False,
+                    is_maximized=bool(user32.IsZoomed(hwnd)),
+                    left=int(rect.left),
+                    top=int(rect.top),
+                    width=max(0, rect.right - rect.left),
+                    height=max(0, rect.bottom - rect.top),
+                    executable_path=exe_path,
+                    window_class=get_window_class_name(int(hwnd)),
+                )
+            )
+            return len(results) < max_results
+
+        user32.EnumWindows(_callback, 0)
+        return results
+
     def _rank_browser_candidates(
         self,
         browser: str = "default",
         *,
         url_hint: str | None = None,
+        title_hint: str | None = None,
         allow_any_fallback: bool = False,
     ) -> list[WindowInfo]:
-        """Return visible or minimized browser windows ranked by URL match, active state, and recency."""
+        """Return visible or minimized browser windows ranked by tab title match, URL match, active state, and recency.
+
+        Ranking Priority
+        ----------------
+        1. Exact / token match against ``title_hint`` (prevents generic URL tokens like
+           ``"youtube"`` from stealing focus back to an active home-page window after
+           switching to a specific song/video tab in another window).
+        2. URL/domain token match against ``url_hint``.
+        3. Currently active non-minimized window.
+        4. Main browser brand title marker and non-minimized state.
+        """
         all_wins = self.list_windows(ListWindowsArgs(max_results=50))
         browser_procs = {spec["proc"].lower() for spec in BROWSER_SPECS.values()}
         preferred_proc = BROWSER_SPECS[browser]["proc"].lower() if browser in BROWSER_SPECS else None
         url_tokens = self._extract_url_hint_tokens(url_hint)
         brand_markers = ("google chrome", "microsoft edge", "edge", "chrome", "brave", "firefox")
 
-        def _rank(win: WindowInfo) -> tuple[int, int, int, int]:
+        def _rank(win: WindowInfo) -> tuple[int, int, int, int, int, int]:
             title_low = win.title.lower()
+            title_tier, neg_hits = self._score_title_hint(title_hint, win.title)
             matches_url = 0 if (url_tokens and any(tok in title_low for tok in url_tokens)) else 1
             is_active = 0 if (win.is_active and not win.is_minimized) else 1
             has_brand = 0 if any(b in title_low for b in brand_markers) else 1
             is_min = 0 if not win.is_minimized else 1
-            return (matches_url, is_active, has_brand, is_min)
+            return (title_tier, neg_hits, matches_url, is_active, has_brand, is_min)
 
         candidates: list[WindowInfo] = []
         if preferred_proc:
@@ -1596,11 +1727,12 @@ class Win32Controller:
         browser: str = "default",
         *,
         url_hint: str | None = None,
+        title_hint: str | None = None,
         allow_any_fallback: bool = False,
     ) -> WindowInfo | None:
         """Return the best matching open browser window without forcing foreground focus."""
         candidates = self._rank_browser_candidates(
-            browser, url_hint=url_hint, allow_any_fallback=allow_any_fallback
+            browser, url_hint=url_hint, title_hint=title_hint, allow_any_fallback=allow_any_fallback
         )
         return candidates[0] if candidates else None
 
@@ -1609,6 +1741,7 @@ class Win32Controller:
         browser: str = "default",
         *,
         url_hint: str | None = None,
+        title_hint: str | None = None,
         allow_any_fallback: bool = False,
     ) -> WindowInfo | None:
         """Find, un-minimize, and foreground an open browser window.
@@ -1617,14 +1750,14 @@ class Win32Controller:
         --------
         - Enumerates both visible and minimized top-level windows (never discarding
           minimized windows by bounding rect since Windows places them at `(-32000, -32000)`).
-        - Ranks candidates: URL/domain title match > already active > main browser title
-          > non-minimized, and iterates through ALL candidates instead of aborting on the
-          first auxiliary/PWA window that rejects activation.
+        - Ranks candidates: tab title match > URL/domain title match > already active >
+          main browser title > non-minimized, and iterates through ALL candidates instead of
+          aborting on the first auxiliary/PWA window that rejects activation.
         - When `browser == "default"` or `allow_any_fallback=True`, falls back cleanly to
           any open browser process if the preferred browser has no matching window.
         """
         candidates = self._rank_browser_candidates(
-            browser, url_hint=url_hint, allow_any_fallback=allow_any_fallback
+            browser, url_hint=url_hint, title_hint=title_hint, allow_any_fallback=allow_any_fallback
         )
         for win in candidates:
             if self._present_browser_window(win.hwnd):
@@ -1643,6 +1776,7 @@ class Win32Controller:
         timeout_s: float = 5.0,
         *,
         url_hint: str | None = None,
+        title_hint: str | None = None,
         allow_any_fallback: bool = False,
     ) -> WindowInfo | None:
         """Poll until the target browser window is restored and confirmed in the foreground."""
@@ -1651,7 +1785,12 @@ class Win32Controller:
         while time.monotonic() < deadline:
             self._assert_input_fence()
             use_fallback = allow_any_fallback and (time.monotonic() - started >= 0.35)
-            win = self._focus_open_browser(browser, url_hint=url_hint, allow_any_fallback=use_fallback)
+            win = self._focus_open_browser(
+                browser,
+                url_hint=url_hint,
+                title_hint=title_hint,
+                allow_any_fallback=use_fallback,
+            )
             if win is not None:
                 return win
             time.sleep(0.08)

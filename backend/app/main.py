@@ -693,6 +693,7 @@ class BridgeRuntime:
         preferred_browser: str | None = None,
         *,
         url_hint: str | None = None,
+        title_hint: str | None = None,
     ) -> str | None:
         """Un-minimize and foreground the browser window controlled by the MV3 extension via Win32.
 
@@ -701,15 +702,18 @@ class BridgeRuntime:
         On Windows 11, Chrome's MV3 `chrome.windows.update(..., { focused: true })` is
         frequently blocked by Windows Foreground Lock when the browser is minimized,
         leaving the requested tab open inside a still-minimized taskbar window.
-        Following up via `Win32Controller._focus_open_browser` restores and raises the
-        window directly at the OS level.
+        Passing ``title_hint`` ensures multi-window browsers raise the exact window
+        containing the switched tab rather than re-focusing an already-active sibling
+        window that merely shares the same domain token (e.g. ``"youtube"``).
 
         Parameters
         ----------
         preferred_browser:
             Explicit browser name (e.g. ``chrome``, ``edge``, ``brave``) or ``default``.
         url_hint:
-            Optional target URL used to rank matching browser windows.
+            Optional target URL used as a secondary ranking signal.
+        title_hint:
+            Optional tab title returned by the extension (highest ranking signal).
 
         Returns
         -------
@@ -723,14 +727,86 @@ class BridgeRuntime:
                 if preferred_browser and preferred_browser != "default"
                 else (ext_browser if ext_browser in ("chrome", "edge", "brave", "firefox") else "default")
             )
-            win = self.controller._focus_open_browser(
-                target_browser,
-                url_hint=url_hint,
-                allow_any_fallback=True,
-            )
+            kwargs: dict[str, Any] = {"url_hint": url_hint, "allow_any_fallback": True}
+            if title_hint:
+                kwargs["title_hint"] = title_hint
+            win = self.controller._focus_open_browser(target_browser, **kwargs)
             return win.title if win is not None else None
         except Exception:
             return None
+
+    def _extension_focus_status(
+        self,
+        preferred_browser: str | None = None,
+        *,
+        url_hint: str | None = None,
+        title_hint: str | None = None,
+    ) -> dict[str, Any]:
+        """Bring the extension-controlled browser window to front and report truthful visibility metadata.
+
+        Strategy
+        --------
+        - When Win32 confirms foreground focus, return ``window_ready=True, focus_acquired=True``.
+        - When focus fails, inspect whether a visible/minimized window exists (Foreground Lock)
+          versus only DWM-cloaked windows (another Windows 11 Virtual Desktop) versus none at all,
+          so ``reduce_direct_tool_result`` and ``truth_gate`` never falsely claim success.
+        """
+        focused_title = self._bring_extension_browser_to_front(
+            preferred_browser,
+            url_hint=url_hint,
+            title_hint=title_hint,
+        )
+        if focused_title:
+            return {
+                "window_ready": True,
+                "focus_acquired": True,
+                "focused_window": focused_title,
+            }
+
+        ext_browser = str(self.browser_ext.status().get("browser") or "").strip().lower()
+        target_browser = (
+            preferred_browser
+            if preferred_browser and preferred_browser != "default"
+            else (ext_browser if ext_browser in ("chrome", "edge", "brave", "firefox") else "default")
+        )
+        existing = None
+        try:
+            find_kwargs: dict[str, Any] = {"url_hint": url_hint, "allow_any_fallback": True}
+            if title_hint:
+                find_kwargs["title_hint"] = title_hint
+            existing = self.controller._find_open_browser_window(target_browser, **find_kwargs)
+        except Exception:
+            existing = None
+
+        if existing is not None:
+            return {
+                "window_ready": True,
+                "focus_acquired": False,
+                "focused_window": existing.title,
+                "focus_warning": "Browser window is open, but Windows Foreground Lock kept it behind.",
+            }
+
+        cloaked: list[Any] = []
+        try:
+            cloaked = self.controller.list_cloaked_browser_windows(target_browser)
+        except Exception:
+            cloaked = []
+        if cloaked:
+            return {
+                "window_ready": False,
+                "focus_acquired": False,
+                "cloaked_window_count": len(cloaked),
+                "focus_warning": (
+                    f"Browser tab is open, but {len(cloaked)} {target_browser} window(s) appear on another "
+                    "Windows Virtual Desktop or are shell-cloaked. Press Win+Tab to switch desktops."
+                ),
+            }
+
+        return {
+            "window_ready": False,
+            "focus_acquired": False,
+            "focus_warning": "Browser extension reported success, but no visible browser window was found on the current desktop.",
+        }
 
     def _get_active_process_name(self) -> str:
         """Return the foreground process basename (e.g. `code.exe`) or empty string."""
@@ -2352,6 +2428,36 @@ class BridgeRuntime:
                 windows = [w.model_dump() for w in self.controller.list_windows(parsed)]
                 vol, muted = self.controller._get_audio_state()
                 data = {"windows": windows, "count": len(windows), "volume_percent": vol, "is_muted": muted}
+                # Surface a clear hint when the MV3 extension sees live tabs in a browser whose
+                # top-level window is hidden on another Virtual Desktop or DWM-cloaked.
+                ext_status = self.browser_ext.status()
+                ext_browser = str(ext_status.get("browser") or "").strip().lower()
+                ext_tabs = int(ext_status.get("tab_count") or 0)
+                fq_low = (parsed.filter_query or "").strip().lower()
+                if (
+                    bool(ext_status.get("connected"))
+                    and ext_tabs > 0
+                    and ext_browser in ("chrome", "edge", "brave", "firefox")
+                    and (not fq_low or ext_browser in fq_low or "browser" in fq_low)
+                ):
+                    proc_map = {"chrome": "chrome.exe", "edge": "msedge.exe", "brave": "brave.exe", "firefox": "firefox.exe"}
+                    target_proc = proc_map[ext_browser]
+                    visible_match = any(str(w.get("process_name") or "").lower() == target_proc for w in windows)
+                    if not visible_match:
+                        cloaked_wins = self.controller.list_cloaked_browser_windows(ext_browser)
+                        data["browser_ext_connected"] = True
+                        data["browser_ext_browser"] = ext_browser
+                        data["browser_ext_tab_count"] = ext_tabs
+                        data["cloaked_browser_windows"] = len(cloaked_wins)
+                        data["browser_ext_note"] = (
+                            f"{ext_browser} IS running with {ext_tabs} open tab(s) via the Browser Companion Extension, "
+                            f"but no uncloaked window is visible on the current desktop"
+                            + (
+                                f" ({len(cloaked_wins)} window(s) detected on another Virtual Desktop or shell-cloaked; use browser_tabs or tell the user to check Win+Tab)."
+                                if cloaked_wins
+                                else " (use browser_tabs to inspect/switch tabs before launching another browser window)."
+                            )
+                        )
             elif name == "focus_window":
                 data = self.controller.focus_window(FocusWindowArgs.model_validate(raw_args))
             elif name == "manage_window":
@@ -2369,18 +2475,19 @@ class BridgeRuntime:
                     try:
                         ext_nav = self.browser_ext.navigate_tab_sync(parsed_url.url, same_tab=parsed_url.same_tab)
                         if ext_nav.get("ok"):
-                            focused_title = self._bring_extension_browser_to_front(
-                                parsed_url.browser, url_hint=parsed_url.url
+                            focus_meta = self._extension_focus_status(
+                                parsed_url.browser,
+                                url_hint=parsed_url.url,
+                                title_hint=str(ext_nav.get("title") or "") or None,
                             )
                             data = {
                                 "opened": True,
                                 "url": parsed_url.url,
                                 "same_tab": parsed_url.same_tab,
                                 "tab_id": ext_nav.get("tab_id"),
+                                "window_id": ext_nav.get("window_id"),
                                 "via": "extension",
-                                "window_ready": True,
-                                "focus_acquired": bool(focused_title),
-                                **({"focused_window": focused_title} if focused_title else {"focus_warning": "Opened tab in browser extension; Windows Foreground Lock kept the window behind."}),
+                                **focus_meta,
                             }
                         else:
                             data = self.controller.open_url(parsed_url)
@@ -2409,8 +2516,10 @@ class BridgeRuntime:
                     try:
                         ext_nav = self.browser_ext.navigate_tab_sync(target_url, same_tab=parsed_ws.same_tab)
                         if ext_nav.get("ok"):
-                            focused_title = self._bring_extension_browser_to_front(
-                                parsed_ws.browser, url_hint=target_url
+                            focus_meta = self._extension_focus_status(
+                                parsed_ws.browser,
+                                url_hint=target_url,
+                                title_hint=str(ext_nav.get("title") or "") or None,
                             )
                             data = {
                                 "opened": True,
@@ -2419,10 +2528,9 @@ class BridgeRuntime:
                                 "url": target_url,
                                 "same_tab": parsed_ws.same_tab,
                                 "tab_id": ext_nav.get("tab_id"),
+                                "window_id": ext_nav.get("window_id"),
                                 "via": "extension",
-                                "window_ready": True,
-                                "focus_acquired": bool(focused_title),
-                                **({"focused_window": focused_title} if focused_title else {"focus_warning": "Opened search tab in browser extension; Windows Foreground Lock kept the window behind."}),
+                                **focus_meta,
                             }
                         else:
                             data = self.controller.web_search(parsed_ws)
@@ -2439,11 +2547,11 @@ class BridgeRuntime:
                 elif parsed_btabs.action == "switch":
                     data = self.browser_ext.switch_tab_sync(tab_id=parsed_btabs.tab_id, query=parsed_btabs.query)
                     if data.get("ok"):
-                        focused_title = self._bring_extension_browser_to_front(
-                            url_hint=str(data.get("url") or parsed_btabs.query or "")
+                        focus_meta = self._extension_focus_status(
+                            url_hint=str(data.get("url") or parsed_btabs.query or ""),
+                            title_hint=str(data.get("title") or "") or None,
                         )
-                        if focused_title:
-                            data = {**data, "focused_window": focused_title}
+                        data = {**data, **focus_meta}
                 else:
                     data = self.browser_ext.close_tab_sync(tab_id=parsed_btabs.tab_id, query=parsed_btabs.query)
             elif name == "browser_read_page":
@@ -2452,7 +2560,10 @@ class BridgeRuntime:
                     tab_id=parsed_brp.tab_id, max_elements=parsed_brp.max_elements
                 )
                 if data.get("ok"):
-                    focused_title = self._bring_extension_browser_to_front(url_hint=str(data.get("url") or ""))
+                    focused_title = self._bring_extension_browser_to_front(
+                        url_hint=str(data.get("url") or ""),
+                        title_hint=str(data.get("title") or "") or None,
+                    )
                     if focused_title:
                         data = {**data, "focused_window": focused_title}
             elif name == "browser_act":
@@ -2488,7 +2599,10 @@ class BridgeRuntime:
                         clear_first=parsed_ba.clear_first,
                     )
                 if data.get("ok"):
-                    focused_title = self._bring_extension_browser_to_front(url_hint=str(data.get("url") or ""))
+                    focused_title = self._bring_extension_browser_to_front(
+                        url_hint=str(data.get("url") or ""),
+                        title_hint=str(data.get("title") or "") or None,
+                    )
                     if focused_title:
                         data = {**data, "focused_window": focused_title}
             elif name == "launch_app":
@@ -2598,6 +2712,17 @@ class BridgeRuntime:
                     status="succeeded" if ok_tool else "failed",
                     terminal_result={"ok": ok_tool, "error": err_tool},
                 )
+            diag_fields: dict[str, Any] = {}
+            if isinstance(data, dict):
+                for key in ("via", "tab_id", "window_id", "focus_acquired", "window_ready", "cloaked_window_count", "count"):
+                    if key in data and data[key] is not None:
+                        diag_fields[key] = data[key]
+                if data.get("focused_window"):
+                    diag_fields["focused_window"] = scrub_sensitive_text(str(data["focused_window"]), max_len=120)
+                if data.get("focus_warning"):
+                    diag_fields["focus_warning"] = scrub_sensitive_text(str(data["focus_warning"]), max_len=180)
+                if data.get("browser_ext_note"):
+                    diag_fields["browser_ext_note"] = scrub_sensitive_text(str(data["browser_ext_note"]), max_len=180)
             self.session_log.record(
                 source="tool",
                 level="info" if ok_tool else "error",
@@ -2608,6 +2733,7 @@ class BridgeRuntime:
                     "tool": name,
                     "ok": ok_tool,
                     "execution_ms": elapsed,
+                    **diag_fields,
                     **({"error": scrub_sensitive_text(err_tool, max_len=200)} if err_tool else {}),
                     **({"learned_hint": scrub_sensitive_text(str(data.get("learned_hint")), max_len=140)} if isinstance(data, dict) and data.get("learned_hint") else {}),
                 },

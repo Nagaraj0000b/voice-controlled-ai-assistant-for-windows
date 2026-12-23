@@ -187,8 +187,13 @@ class RoutineRunner:
         preferred_browser: str | None = None,
         *,
         url_hint: str | None = None,
+        title_hint: str | None = None,
     ) -> str | None:
-        """Un-minimize and foreground the extension-controlled browser via Win32."""
+        """Un-minimize and foreground the extension-controlled browser via Win32.
+
+        Passes ``title_hint`` when available so multi-window browsers raise the window
+        matching the switched tab rather than an already-active window on the same domain.
+        """
         try:
             ext_browser = ""
             if self._browser_ext is not None:
@@ -198,11 +203,10 @@ class RoutineRunner:
                 if preferred_browser and preferred_browser != "default"
                 else (ext_browser if ext_browser in ("chrome", "edge", "brave", "firefox") else "default")
             )
-            win = self._controller._focus_open_browser(
-                target_browser,
-                url_hint=url_hint,
-                allow_any_fallback=True,
-            )
+            kwargs: dict[str, Any] = {"url_hint": url_hint, "allow_any_fallback": True}
+            if title_hint:
+                kwargs["title_hint"] = title_hint
+            win = self._controller._focus_open_browser(target_browser, **kwargs)
             return win.title if win is not None else None
         except Exception:
             return None
@@ -220,7 +224,11 @@ class RoutineRunner:
             if self._browser_ext is not None and self._browser_ext.is_connected and parsed.url.lower().startswith(("http://", "https://")):
                 ext_res = self._browser_ext.navigate_tab_sync(parsed.url, same_tab=parsed.same_tab)
                 if ext_res.get("ok"):
-                    focused_title = self._bring_extension_browser_to_front(parsed.browser, url_hint=parsed.url)
+                    focused_title = self._bring_extension_browser_to_front(
+                        parsed.browser,
+                        url_hint=parsed.url,
+                        title_hint=str(ext_res.get("title") or "") or None,
+                    )
                     return {
                         "opened": True,
                         "url": parsed.url,
@@ -244,7 +252,11 @@ class RoutineRunner:
                 u = urls.get(parsed_ws.engine, urls["google"])
                 ext_res = self._browser_ext.navigate_tab_sync(u, same_tab=True)
                 if ext_res.get("ok"):
-                    focused_title = self._bring_extension_browser_to_front(parsed_ws.browser, url_hint=u)
+                    focused_title = self._bring_extension_browser_to_front(
+                        parsed_ws.browser,
+                        url_hint=u,
+                        title_hint=str(ext_res.get("title") or "") or None,
+                    )
                     return {
                         "opened": True,
                         "url": u,
@@ -261,7 +273,8 @@ class RoutineRunner:
                 )
                 if res.get("ok"):
                     focused_title = self._bring_extension_browser_to_front(
-                        url_hint=str(res.get("url") or args.get("query") or "")
+                        url_hint=str(res.get("url") or args.get("query") or ""),
+                        title_hint=str(res.get("title") or "") or None,
                     )
                     if focused_title:
                         res = {**res, "focused_window": focused_title}
