@@ -98,23 +98,168 @@ def test_browser_ext_ws_rejects_bad_token_and_completes_rpc_round_trip() -> None
 
 def test_web_search_same_tab_uses_extension_when_connected() -> None:
     """When extension is connected, `web_search(same_tab=True)` routes through `navigate_tab_sync`."""
-    from app.schemas import ToolExecutionRequest
+    from app.schemas import ToolExecutionRequest, WindowInfo
 
     import uuid
 
     runtime.controller.clear_emergency_stop()
     runtime.run_manager.rearm_emergency_stop()
-    with patch.object(runtime.browser_ext, "navigate_tab_sync", return_value={"ok": True, "tab_id": 77, "via": "extension"}) as mock_nav:
-        with patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _self: True)):
-            res = runtime.execute_tool_sync(
-                ToolExecutionRequest(
-                    request_id=f"req_ext_ws_{uuid.uuid4().hex[:8]}",
-                    tool_name="web_search",
-                    args={"query": "lofi beats", "engine": "youtube", "same_tab": True},
-                )
-            )
+    chrome_win = WindowInfo(
+        hwnd=401,
+        title="YouTube - Google Chrome",
+        process_name="chrome.exe",
+        pid=1234,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+    with patch.object(runtime.browser_ext, "navigate_tab_sync", return_value={"ok": True, "tab_id": 77, "window_id": 12, "via": "extension"}) as mock_nav:
+        with patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 2}):
+            with patch.object(runtime.controller, "_focus_open_browser", return_value=chrome_win):
+                with patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _self: True)):
+                    res = runtime.execute_tool_sync(
+                        ToolExecutionRequest(
+                            request_id=f"req_ext_ws_{uuid.uuid4().hex[:8]}",
+                            tool_name="web_search",
+                            args={"query": "lofi beats", "engine": "youtube", "same_tab": True},
+                        )
+                    )
     assert res.ok is True
     assert res.data["via"] == "extension"
     assert res.data["same_tab"] is True
     assert res.data["tab_id"] == 77
+    assert res.data["window_id"] == 12
+    assert res.data["window_ready"] is True
+    assert res.data["focus_acquired"] is True
     mock_nav.assert_called_once()
+
+
+def test_rank_browser_candidates_prefers_title_hint_over_active_same_domain_window() -> None:
+    """`title_hint` prevents a generic URL token like `youtube` from raising the active home window."""
+    from app.schemas import WindowInfo
+    from app.win32_controller import Win32Controller
+
+    ctrl = Win32Controller()
+    home_active = WindowInfo(
+        hwnd=199062,
+        title="YouTube - Google Chrome",
+        process_name="chrome.exe",
+        pid=100,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+    music_inactive = WindowInfo(
+        hwnd=200100,
+        title="Ringa Ringa - YouTube Music - Google Chrome",
+        process_name="chrome.exe",
+        pid=100,
+        is_active=False,
+        is_minimized=False,
+        is_maximized=False,
+        left=40,
+        top=40,
+        width=1280,
+        height=800,
+    )
+    with patch.object(ctrl, "list_windows", return_value=[home_active, music_inactive]):
+        ranked = ctrl._rank_browser_candidates(
+            "chrome",
+            url_hint="https://music.youtube.com/watch?v=abc",
+            title_hint="Ringa Ringa - YouTube Music",
+        )
+    assert ranked[0].hwnd == 200100
+    assert ranked[1].hwnd == 199062
+
+
+def test_browser_tabs_switch_forwards_title_hint_and_reports_cloaked_window_honestly() -> None:
+    """`browser_tabs(switch)` forwards `title_hint` and `open_url` fails truthfully when only cloaked windows exist."""
+    from app.schemas import ToolExecutionRequest, WindowInfo
+
+    import uuid
+
+    runtime.controller.clear_emergency_stop()
+    runtime.run_manager.rearm_emergency_stop()
+    cloaked_win = WindowInfo(
+        hwnd=300555,
+        title="YouTube Music - Google Chrome",
+        process_name="chrome.exe",
+        pid=200,
+        is_active=False,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+
+    with (
+        patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
+        patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 5}),
+        patch.object(
+            runtime.browser_ext,
+            "switch_tab_sync",
+            return_value={
+                "ok": True,
+                "tab_id": 1859136400,
+                "window_id": 99,
+                "title": "Ringa Ringa - YouTube Music",
+                "url": "https://music.youtube.com/watch?v=xyz",
+                "via": "extension",
+            },
+        ),
+        patch.object(
+            runtime.browser_ext,
+            "navigate_tab_sync",
+            return_value={"ok": True, "tab_id": 1859136401, "window_id": 99, "title": "", "via": "extension"},
+        ),
+        patch.object(runtime.controller, "_focus_open_browser", return_value=None) as mock_focus,
+        patch.object(runtime.controller, "_find_open_browser_window", return_value=None),
+        patch.object(runtime.controller, "list_cloaked_browser_windows", return_value=[cloaked_win]),
+        patch.object(runtime.controller, "list_windows", return_value=[]),
+        patch.object(runtime.controller, "_get_audio_state", return_value=(50, False)),
+    ):
+        r_switch = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_sw_cloaked_{uuid.uuid4().hex[:8]}",
+                tool_name="browser_tabs",
+                args={"action": "switch", "tab_id": 1859136400},
+            )
+        )
+        r_open = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_open_cloaked_{uuid.uuid4().hex[:8]}",
+                tool_name="open_url",
+                args={"url": "https://www.youtube.com"},
+            )
+        )
+        r_list = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_list_cloaked_{uuid.uuid4().hex[:8]}",
+                tool_name="list_windows",
+                args={},
+            )
+        )
+
+    assert mock_focus.call_args_list[0].kwargs.get("title_hint") == "Ringa Ringa - YouTube Music"
+    assert r_switch.data["focus_acquired"] is False
+    assert r_switch.data["window_ready"] is False
+    assert r_switch.data["cloaked_window_count"] == 1
+    assert "Virtual Desktop" in r_switch.data["focus_warning"]
+
+    assert r_open.ok is False
+    assert r_open.data["window_ready"] is False
+    assert r_open.data["cloaked_window_count"] == 1
+
+    assert r_list.ok is True
+    assert r_list.data["cloaked_browser_windows"] == 1
+    assert "chrome IS running with 5 open tab(s)" in r_list.data["browser_ext_note"]

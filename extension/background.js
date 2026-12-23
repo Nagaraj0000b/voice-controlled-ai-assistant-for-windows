@@ -63,11 +63,14 @@ async function sendToTab(tabId, payload) {
 }
 
 /**
- * Reliably un-minimize and focus a Chrome browser window.
+ * Reliably un-minimize and focus a Chrome browser window without clobbering its size.
  *
- * On Windows, calling `chrome.windows.update(id, { focused: true, state: 'maximized' })`
- * directly on a minimized window frequently leaves the window minimized in the taskbar.
- * Restoring to `'normal'` first and then maximizing + focusing ensures the window pops up.
+ * Strategy:
+ * - On Windows, calling `chrome.windows.update(id, { focused: true, state: 'maximized' })`
+ *   unconditionally maximizes non-maximized or PWA app windows over other visible windows
+ *   and can fail to restore minimized windows cleanly.
+ * - Only restore to `'normal'` when the window is currently `'minimized'`; otherwise
+ *   focus in place so the user's existing window geometry is preserved.
  *
  * @param {number | null | undefined} windowId
  * @returns {Promise<void>}
@@ -78,8 +81,9 @@ async function focusBrowserWindow(windowId) {
     const win = await chrome.windows.get(windowId);
     if (win && win.state === 'minimized') {
       await chrome.windows.update(windowId, { state: 'normal', focused: true });
+      return;
     }
-    await chrome.windows.update(windowId, { focused: true, state: 'maximized' });
+    await chrome.windows.update(windowId, { focused: true });
   } catch {
     try {
       await chrome.windows.update(windowId, { focused: true });
@@ -202,18 +206,46 @@ async function handleRpc(msg) {
     if (!url || !/^https?:\/\//i.test(url)) {
       return { ok: false, error: 'Only http:// and https:// URLs are permitted.' };
     }
-    const sameTab = params.same_tab !== false;
+    // Match backend OpenUrlArgs default (false) so omitting same_tab never overwrites a playing tab.
+    const sameTab = params.same_tab === true;
     if (sameTab) {
       const tab = await resolveTab(params.tab_id);
       if (tab && typeof tab.id === 'number' && !tab.incognito) {
         const updated = await chrome.tabs.update(tab.id, { url, active: true });
         await focusBrowserWindow(updated.windowId);
-        return { ok: true, tab_id: updated.id, window_id: updated.windowId, url, same_tab: true };
+        return {
+          ok: true,
+          tab_id: updated.id,
+          window_id: updated.windowId,
+          title: updated.title || '',
+          url,
+          same_tab: true,
+        };
       }
     }
-    const created = await chrome.tabs.create({ url, active: true });
+    const createOpts = { url, active: true };
+    if (typeof params.window_id === 'number' && params.window_id > 0) {
+      createOpts.windowId = params.window_id;
+    } else {
+      try {
+        const normalWins = (await chrome.windows.getAll({ windowTypes: ['normal'] }))
+          .filter((w) => !w.incognito && typeof w.id === 'number');
+        const preferred = normalWins.find((w) => w.focused) || normalWins[0] || null;
+        if (preferred) {
+          createOpts.windowId = preferred.id;
+        }
+      } catch {}
+    }
+    const created = await chrome.tabs.create(createOpts);
     await focusBrowserWindow(created.windowId);
-    return { ok: true, tab_id: created.id, window_id: created.windowId, url, same_tab: false };
+    return {
+      ok: true,
+      tab_id: created.id,
+      window_id: created.windowId,
+      title: created.title || '',
+      url,
+      same_tab: false,
+    };
   }
 
   if (op === 'read_dom' || op === 'dom_click' || op === 'dom_type') {
