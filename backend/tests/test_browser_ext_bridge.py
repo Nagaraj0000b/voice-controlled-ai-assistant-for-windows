@@ -311,3 +311,121 @@ def test_browser_ext_ws_records_ext_version_and_sanitized_logs() -> None:
         assert "ext_version=1.1.1" in md
         assert "ext_bridge_offline" in md
         assert "ext_focus_window_error" in md
+
+
+def test_browser_tabs_switch_detects_mismatched_window_and_rescues_hidden_tab() -> None:
+    """When Win32 only sees an unrelated `New Tab` window, `browser_tabs(switch)` adopts the hidden tab into a visible window."""
+    import uuid
+    from app.schemas import ToolExecutionRequest, WindowInfo
+
+    runtime.controller.clear_emergency_stop()
+    runtime.run_manager.rearm_emergency_stop()
+    wrong_win = WindowInfo(
+        hwnd=501,
+        title="New Tab - Google Chrome",
+        process_name="chrome.exe",
+        pid=200,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+    rescued_win = WindowInfo(
+        hwnd=502,
+        title="YouTube Music - Google Chrome",
+        process_name="chrome.exe",
+        pid=200,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=False,
+        left=80,
+        top=80,
+        width=1280,
+        height=800,
+    )
+
+    def _fake_switch(*, tab_id=None, query=None, adopt_new_window=False):
+        if adopt_new_window:
+            return {
+                "ok": True,
+                "tab_id": 1859136795,
+                "window_id": 888,
+                "title": "YouTube Music",
+                "url": "https://music.youtube.com/",
+                "adopted_window": True,
+                "via": "extension",
+            }
+        return {
+            "ok": True,
+            "tab_id": 1859136795,
+            "window_id": 777,
+            "title": "YouTube Music",
+            "url": "https://music.youtube.com/",
+            "via": "extension",
+        }
+
+    with (
+        patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
+        patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 9}),
+        patch.object(runtime.browser_ext, "switch_tab_sync", side_effect=_fake_switch) as mock_switch,
+        patch.object(runtime.controller, "_focus_open_browser", side_effect=[wrong_win, rescued_win]),
+    ):
+        res = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_sw_rescue_{uuid.uuid4().hex[:8]}",
+                tool_name="browser_tabs",
+                args={"action": "switch", "tab_id": 1859136795},
+            )
+        )
+
+    assert res.ok is True
+    assert res.data["window_ready"] is True
+    assert res.data["focus_acquired"] is True
+    assert res.data["adopted_window"] is True
+    assert res.data["window_id"] == 888
+    assert res.data["focused_window"] == "YouTube Music - Google Chrome"
+    assert mock_switch.call_count == 2
+    assert mock_switch.call_args_list[1].kwargs.get("adopt_new_window") is True
+
+
+def test_open_url_cleans_up_orphaned_hidden_tab_when_no_visible_window_appears() -> None:
+    """`open_url` closes a newly created hidden tab when rescue cannot produce a visible window on the current desktop."""
+    import uuid
+    from app.schemas import ToolExecutionRequest
+
+    runtime.controller.clear_emergency_stop()
+    runtime.run_manager.rearm_emergency_stop()
+
+    with (
+        patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
+        patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 1}),
+        patch.object(
+            runtime.browser_ext,
+            "navigate_tab_sync",
+            return_value={"ok": True, "tab_id": 1859136795, "window_id": 777, "title": "", "via": "extension"},
+        ),
+        patch.object(
+            runtime.browser_ext,
+            "switch_tab_sync",
+            return_value={"ok": False, "error": "cannot adopt"},
+        ),
+        patch.object(runtime.browser_ext, "close_tab_sync", return_value={"ok": True}) as mock_close,
+        patch.object(runtime.controller, "_focus_open_browser", return_value=None),
+        patch.object(runtime.controller, "_find_open_browser_window", return_value=None),
+        patch.object(runtime.controller, "list_cloaked_browser_windows", return_value=[]),
+    ):
+        res = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_open_orphan_{uuid.uuid4().hex[:8]}",
+                tool_name="open_url",
+                args={"url": "https://music.youtube.com/", "same_tab": False},
+            )
+        )
+
+    assert res.ok is False
+    assert res.data["window_ready"] is False
+    assert res.data["orphan_tab_cleaned"] is True
+    mock_close.assert_called_once_with(tab_id=1859136795)
