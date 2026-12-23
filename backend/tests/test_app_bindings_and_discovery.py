@@ -447,3 +447,167 @@ def test_runtime_app_manage_bind_window_and_policy_gates(tmp_path: Path) -> None
     assert evaluate_policy("app_manage", {"action": "search_installed", "query": "code"}, safety_mode="confirm_all").action == "allow"
     assert evaluate_policy("app_manage", {"action": "bind_installed", "launch_target": "file:///C:/cmd.exe"}).action == "block"
     assert evaluate_policy("launch_app", {"target": r"C:\Windows\System32\powershell.exe"}, safety_mode="tiered").action == "confirm"
+
+
+# ---------------------------------------------------------------------------
+# 6. v1.12.1 Regressions: AUMID launch/binding, UWP focus, PWA launch & desktop Search
+# ---------------------------------------------------------------------------
+
+
+def test_aumid_target_resolves_in_bindings_and_installed_apps(tmp_path: Path) -> None:
+    store = MemoryStore(db_path=tmp_path / "memory.sqlite3")
+    aumid = "Facebook.Muse_8xx8rvfyw5nnt!App"
+    store.sync_installed_apps(
+        [
+            DiscoveredApp(
+                display_name="Muse",
+                launch_kind="aumid",
+                launch_target=aumid,
+                aumid=aumid,
+                source="apps_folder",
+            )
+        ]
+    )
+    # Installed apps DB must return 100-score match when queried by raw AUMID or shell:AppsFolder\AUMID
+    db_hits = store.search_installed_apps_db(aumid, limit=5)
+    assert db_hits and db_hits[0][0] == 100 and db_hits[0][1].display_name == "Muse"
+    db_hits_prefixed = store.search_installed_apps_db(f"shell:AppsFolder\\{aumid}", limit=5)
+    assert db_hits_prefixed and db_hits_prefixed[0][0] == 100
+
+    # Learned binding must also resolve when queried by raw AUMID
+    saved, err = store.upsert_app_binding(
+        AppBindingUpsertRequest(
+            canonical_name="Muse",
+            aliases=["muse"],
+            launch_kind="aumid",
+            launch_target=aumid,
+            aumid=aumid,
+            process_name="Muse.exe",
+            exe_path=r"C:\Program Files\WindowsApps\Facebook.Muse\Muse.exe",
+            window_title_hint="Muse",
+        )
+    )
+    assert err is None and saved is not None
+    assert store.resolve_app_binding(aumid) is not None
+    assert store.resolve_app_binding(aumid).id == saved.id
+
+    # launch_app(target=aumid) must launch via learned binding instead of returning not_found
+    ctrl = Win32Controller(memory=store)
+    ctrl.list_windows = MagicMock(return_value=[])
+    ctrl._get_active_hwnd = MagicMock(return_value=0)
+    with patch("app.win32_controller.shell32.ShellExecuteW", return_value=42) as mock_shell:
+        res = ctrl.launch_app(LaunchAppArgs(target=aumid, wait_for_window=False))
+    mock_shell.assert_called_once()
+    assert res["launched"] is True
+    assert res["method"] == "learned_binding_aumid"
+
+
+def test_uwp_applicationframehost_window_matches_learned_binding(tmp_path: Path) -> None:
+    store = MemoryStore(db_path=tmp_path / "memory.sqlite3")
+    aumid = "Facebook.Muse_8xx8rvfyw5nnt!App"
+    saved, err = store.upsert_app_binding(
+        AppBindingUpsertRequest(
+            canonical_name="Muse",
+            aliases=["muse"],
+            launch_kind="aumid",
+            launch_target=aumid,
+            aumid=aumid,
+            process_name="Muse.exe",
+            exe_path=r"C:\Program Files\WindowsApps\Facebook.Muse\Muse.exe",
+            window_title_hint="Muse",
+        )
+    )
+    assert err is None and saved is not None
+
+    # list_windows reports ApplicationFrameHost.exe on the outer UWP host window
+    uwp_win = _win(
+        909,
+        "Muse",
+        "ApplicationFrameHost.exe",
+        exe_path=r"C:\Windows\System32\ApplicationFrameHost.exe",
+        pid=5000,
+        active=False,
+    )
+    ctrl = Win32Controller(memory=store)
+    ctrl.list_windows = MagicMock(return_value=[uwp_win])
+    ctrl._force_foreground = MagicMock(return_value=True)
+
+    # Case A: AUMID lookup returns empty, effective PID resolves inner UWP exe -> matches!
+    with patch("app.win32_controller.resolve_effective_window_pid", return_value=5001), patch(
+        "app.win32_controller.get_process_aumid", return_value=""
+    ), patch(
+        "app.win32_controller.get_process_exe_path",
+        return_value=r"C:\Program Files\WindowsApps\Facebook.Muse\Muse.exe",
+    ):
+        focused = ctrl.focus_window(FocusWindowArgs(title_or_process="Muse"))
+    assert focused["window"]["hwnd"] == 909
+
+    # Case B: Both AUMID and inner exe fail (e.g. minimized/cloaked UWP frame) -> title hint fallback matches!
+    with patch("app.win32_controller.resolve_effective_window_pid", return_value=5000), patch(
+        "app.win32_controller.get_process_aumid", return_value=""
+    ), patch("app.win32_controller.get_process_exe_path", return_value=""):
+        focused2 = ctrl.focus_window(FocusWindowArgs(title_or_process="Muse"))
+    assert focused2["window"]["hwnd"] == 909
+
+
+def test_pwa_aumid_launch_verifies_browser_hosted_window(tmp_path: Path) -> None:
+    store = MemoryStore(db_path=tmp_path / "memory.sqlite3")
+    pwa_aumid = "Chrome._crx_caidcmannjgahlnbpmidmiecjcoiiigg"
+    store.sync_installed_apps(
+        [
+            DiscoveredApp(
+                display_name="Gemini",
+                launch_kind="aumid",
+                launch_target=pwa_aumid,
+                aumid=pwa_aumid,
+                source="apps_folder",
+            )
+        ]
+    )
+
+    pwa_win = _win(
+        777,
+        "Google Gemini",
+        "chrome.exe",
+        exe_path=r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        pid=8888,
+        active=True,
+    )
+    ctrl = Win32Controller(memory=store)
+    ctrl.list_windows = MagicMock(side_effect=[[], [pwa_win]])
+    ctrl._get_active_hwnd = MagicMock(return_value=777)
+    ctrl._force_foreground = MagicMock(return_value=True)
+
+    with patch("app.win32_controller.resolve_app_executable", return_value=None), patch(
+        "app.win32_controller.resolve_start_menu_shortcut", return_value=None
+    ), patch("app.win32_controller.resolve_installed_app_aumid", return_value=("Gemini", pwa_aumid)), patch(
+        "app.win32_controller.get_process_aumid", return_value=""
+    ), patch("app.win32_controller.shell32.ShellExecuteW", return_value=42):
+        res = ctrl.launch_app(LaunchAppArgs(target="Gemini", wait_for_window=True))
+
+    assert res["launched"] is True
+    assert res["window_ready"] is True
+    assert res["window"]["hwnd"] == 777
+
+
+def test_uia_set_value_desktop_search_falls_back_to_taskbar() -> None:
+    from app.schemas import UiaSetValueArgs
+
+    ctrl = Win32Controller()
+    ctrl._assert_input_fence = MagicMock()
+    ctrl.uia.get_desktop_hwnd = MagicMock(return_value=111)
+    ctrl.uia.get_taskbar_hwnds = MagicMock(return_value=[222])
+    ctrl.keyboard_hotkey = MagicMock()
+
+    def _fake_set_value(*, hwnds, name_query, value, automation_id=None, monitor=None):
+        if hwnds == [("taskbar", 222)] and name_query == "Search":
+            return {"name": "Search", "value_set": True, "pixel_x": 200, "pixel_y": 1050}
+        return None
+
+    ctrl.uia.set_value_in_hwnds = MagicMock(side_effect=_fake_set_value)
+    with patch("app.win32_controller.attach_thread_to_input_desktop"):
+        res = ctrl.uia_set_value(UiaSetValueArgs(name="Search", value="Gemini", scope="desktop", press_enter=True))
+
+    assert res["value_set"] is True
+    assert res["name"] == "Search"
+    ctrl.keyboard_hotkey.assert_called_once()

@@ -678,8 +678,14 @@ def _enumerate_apps_folder_com() -> list[tuple[str, str]]:
     return discover_apps_folder()
 
 
+def _is_browser_pwa_aumid(aumid: str) -> bool:
+    """Return True when an AppsFolder AUMID belongs to a Chromium/Edge/Brave installed PWA."""
+    low = (aumid or "").strip().lower()
+    return "._crx_" in low or low.startswith(("chrome._crx_", "msedge._crx_", "brave._crx_"))
+
+
 def resolve_installed_app_aumid(query: str) -> tuple[str, str] | None:
-    """Resolve an application display name to its ``shell:AppsFolder`` AUMID/path (TTL-cached).
+    """Resolve an application display name or exact AUMID to its ``shell:AppsFolder`` AUMID (TTL-cached).
 
     Covers Microsoft Store / UWP / MSIX apps (such as Microsoft Store, Photos, WhatsApp,
     Xbox, Phone Link, Sticky Notes, Camera, and Media Player) that do not appear in
@@ -688,21 +694,24 @@ def resolve_installed_app_aumid(query: str) -> tuple[str, str] | None:
     Parameters
     ----------
     query:
-        Display name of the application (e.g. ``"Microsoft Store"``).
+        Display name or exact AUMID of the application (e.g. ``"Microsoft Store"``).
 
     Returns
     -------
     tuple[str, str] | None
         ``(display_name, aumid)`` for the best match, or ``None`` if not installed.
     """
+    raw_aumid = (query or "").strip().lower().removeprefix("shell:appsfolder\\")
     q_key = _normalize_app_key(query)
-    if not q_key:
+    if not q_key and not raw_aumid:
         return None
 
     items = _enumerate_apps_folder_com()
     best: tuple[int, str, str] | None = None
     for name, aumid in items:
-        score = _score_app_match(q_key, name)
+        if raw_aumid and aumid.strip().lower() == raw_aumid:
+            return (name, aumid)
+        score = _score_app_match(q_key, name) if q_key else 0
         if score > 0 and (best is None or score > best[0]):
             best = (score, name, aumid)
     return (best[1], best[2]) if best else None
@@ -1236,7 +1245,16 @@ class Win32Controller:
 
         # 2. Exact executable path match (handles two versions with identical process_name!)
         if bind_exe and win_exe:
-            if win_exe != bind_exe:
+            effective_win_exe = win_exe
+            if win_proc == "applicationframehost.exe":
+                eff_pid = resolve_effective_window_pid(win.hwnd, win.pid, win.process_name)
+                eff_exe = (get_process_exe_path(eff_pid) or "").strip().lower()
+                if eff_exe:
+                    effective_win_exe = eff_exe
+            if effective_win_exe != bind_exe:
+                # UWP ApplicationFrameHost windows may not expose their inner exe/AUMID (e.g. minimized/cloaked).
+                if win_proc == "applicationframehost.exe" and binding.aumid and hint_low and hint_low in title_low:
+                    return True
                 return False
             if is_shared_host and hint_low:
                 return hint_low in title_low
@@ -2133,6 +2151,10 @@ class Win32Controller:
         clean_titles = (titles | extra_titles) - {"", "app", "application"}
         if segments & clean_titles:
             return True
+        if process in browser_procs and expected and expected.allow_browser_pwa and clean_titles:
+            title_low = win.title.lower()
+            if any(len(t) >= 3 and re.search(rf"\b{re.escape(t)}\b", title_low) for t in clean_titles):
+                return True
         if process == "applicationframehost" and clean_titles:
             return any(
                 re.match(rf"^{re.escape(t)}(?:\s|[+:\-–—|]|$)", seg)
@@ -2221,6 +2243,7 @@ class Win32Controller:
             expected = ExpectedLaunchIdentity(
                 aumid=app.launch_target,
                 title_hints=(app.display_name,),
+                allow_browser_pwa=_is_browser_pwa_aumid(app.launch_target),
             )
             return shell_uri, "apps_folder_aumid", None, expected
 
@@ -2313,7 +2336,10 @@ class Win32Controller:
                 process_names=tuple(p for p in (binding.process_name,) if p),
                 aumid=binding.aumid,
                 title_hints=tuple(t for t in (binding.window_title_hint, binding.canonical_name) if t),
-                allow_browser_pwa=any(a.lower().startswith(("--app-id=", "--app=")) for a in effective_args),
+                allow_browser_pwa=(
+                    any(a.lower().startswith(("--app-id=", "--app=")) for a in effective_args)
+                    or _is_browser_pwa_aumid(binding.aumid or binding.launch_target)
+                ),
             )
 
         # Stage 0B: Reuse an already-open matching window (strictly scoped to binding when bound!)
@@ -2399,7 +2425,10 @@ class Win32Controller:
                 aumid=binding.aumid,
                 title_hints=tuple(t for t in (binding.window_title_hint, binding.canonical_name) if t),
                 spawned_pid=spawned_pid,
-                allow_browser_pwa=any(a.lower().startswith(("--app-id=", "--app=")) for a in effective_args),
+                allow_browser_pwa=(
+                    any(a.lower().startswith(("--app-id=", "--app=")) for a in effective_args)
+                    or _is_browser_pwa_aumid(binding.aumid or binding.launch_target)
+                ),
             )
 
         # Stage 1: Direct allowlisted Windows app protocol URI (e.g. ms-windows-store:, ms-settings:wifi)
@@ -2492,7 +2521,8 @@ class Win32Controller:
             app_match = resolve_installed_app_aumid(raw)
             if app_match is not None:
                 app_name, aumid = app_match
-                a_score = _score_app_match(_normalize_app_key(raw), app_name)
+                raw_aumid = raw.lower().removeprefix("shell:appsfolder\\")
+                a_score = 100 if raw_aumid == aumid.strip().lower() else _score_app_match(_normalize_app_key(raw), app_name)
                 if a_score >= 96:
                     shell_uri = f"shell:AppsFolder\\{aumid}"
                     res = shell32.ShellExecuteW(None, "open", shell_uri, None, None, SW_SHOWNORMAL)
@@ -2502,6 +2532,7 @@ class Win32Controller:
                         expected_identity = ExpectedLaunchIdentity(
                             aumid=aumid,
                             title_hints=(app_name,),
+                            allow_browser_pwa=_is_browser_pwa_aumid(aumid),
                         )
                 else:
                     aumid_candidate = (a_score, app_name, aumid)
@@ -2581,6 +2612,7 @@ class Win32Controller:
                     expected_identity = ExpectedLaunchIdentity(
                         aumid=aumid,
                         title_hints=(app_name,),
+                        allow_browser_pwa=_is_browser_pwa_aumid(aumid),
                     )
             elif catalog_hits:
                 # Refuse low-confidence fuzzy matches instead of opening the wrong app!
@@ -2816,6 +2848,16 @@ class Win32Controller:
             automation_id=args.automation_id,
             monitor=monitor,
         )
+        if not found and args.scope == "desktop" and "search" in args.name.strip().lower():
+            tb_targets = [("taskbar", h) for h in self.uia.get_taskbar_hwnds()]
+            if tb_targets:
+                found = self.uia.set_value_in_hwnds(
+                    hwnds=tb_targets,
+                    name_query=args.name,
+                    value=args.value,
+                    automation_id=args.automation_id,
+                    monitor=monitor,
+                )
         if not found:
             # Smart browser fallback: when an already-open Chromium/Firefox tab doesn't expose inner DOM
             # via UIA, use standard non-new-tab shortcuts (Ctrl+L for address bar, `/` for site search on YouTube/GitHub/Google).

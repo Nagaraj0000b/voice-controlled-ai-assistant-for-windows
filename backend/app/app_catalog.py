@@ -887,8 +887,12 @@ def search_installed_apps(query: str, *, limit: int = 8) -> list[tuple[int, Disc
         raw_scored.append((score, _source_priority(source), app))
 
     # 2. Windows shell:AppsFolder (UWP / MSIX / Store)
+    q_aumid = (query or "").strip().lower().removeprefix("shell:appsfolder\\")
     for name, aumid in discover_apps_folder():
-        score = score_app_query(q_norm, name)
+        if q_aumid and aumid.strip().lower() == q_aumid:
+            score = 100
+        else:
+            score = score_app_query(q_norm, name)
         if score <= 0:
             continue
         app = DiscoveredApp(

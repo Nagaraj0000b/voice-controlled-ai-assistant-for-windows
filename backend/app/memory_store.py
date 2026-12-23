@@ -2822,16 +2822,25 @@ class MemoryStore:
         Never fuzzily collapses distinct names (so ``"antigravity"`` and
         ``"antigravity ide"`` remain cleanly separated).
         """
+        raw_low = (query or "").strip().lower()
+        raw_aumid = raw_low.removeprefix("shell:appsfolder\\")
         q_norm = normalize_app_alias_key(query)
-        if not q_norm:
+        if not q_norm and not raw_low:
             return None
         bindings = self.list_app_bindings(limit=200)
-        for b in bindings:
-            if any(normalize_app_alias_key(al) == q_norm for al in b.aliases):
-                return b
-        for b in bindings:
-            if normalize_app_alias_key(b.canonical_name) == q_norm:
-                return b
+        if q_norm:
+            for b in bindings:
+                if any(normalize_app_alias_key(al) == q_norm for al in b.aliases):
+                    return b
+            for b in bindings:
+                if normalize_app_alias_key(b.canonical_name) == q_norm:
+                    return b
+        if raw_low:
+            for b in bindings:
+                b_aumid = (b.aumid or "").strip().lower()
+                b_target = (b.launch_target or "").strip().lower()
+                if (b_aumid and b_aumid == raw_aumid) or (b_target and b_target in (raw_low, raw_aumid)):
+                    return b
         return None
 
     def record_app_binding_use(self, binding_id: str) -> None:
@@ -3182,16 +3191,23 @@ class MemoryStore:
         q = (query or "").strip()
         if not q:
             return []
+        q_low = q.lower()
+        q_aumid = q_low.removeprefix("shell:appsfolder\\")
         entries = self.list_installed_apps(limit=500)
         scored: list[tuple[int, InstalledAppEntry]] = []
         for entry in entries:
-            exe_stem = Path(entry.exe_path).stem if entry.exe_path else entry.process_name.removesuffix(".exe")
-            sc = score_app_query(
-                q,
-                entry.display_name,
-                exe_stem=exe_stem,
-                description=entry.description,
-            )
+            e_aumid = (entry.aumid or "").strip().lower()
+            e_target = (entry.launch_target or "").strip().lower()
+            if (e_aumid and e_aumid == q_aumid) or (e_target and e_target in (q_low, q_aumid)):
+                sc = 100
+            else:
+                exe_stem = Path(entry.exe_path).stem if entry.exe_path else entry.process_name.removesuffix(".exe")
+                sc = score_app_query(
+                    q,
+                    entry.display_name,
+                    exe_stem=exe_stem,
+                    description=entry.description,
+                )
             if sc > 0:
                 if entry.pinned and sc >= 70:
                     sc = min(100, sc + 4)
