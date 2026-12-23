@@ -53,12 +53,23 @@
         cursor: pointer;
       }
       button:hover { background: #e4e4e7; }
+      .row { display: flex; gap: 6px; margin-top: 6px; }
+      .btn-secondary {
+        margin-top: 0;
+        background: #27272a;
+        color: #e4e4e7;
+        font-size: 11px;
+        font-weight: 500;
+        padding: 5px;
+      }
+      .btn-secondary:hover { background: #3f3f46; }
+      .note { font-size: 10px; color: #a1a1aa; margin: 6px 0 0; min-height: 12px; }
       p { font-size: 10px; color: #71717a; margin: 8px 0 0; line-height: 1.4; }
     </style>
   </head>
   <body>
     <h1>
-      <span>Gemini Live Companion</span>
+      <span>Gemini Live Companion <small id="version" style="color:#71717a;font-weight:400"></small></span>
       <span id="status" class="badge">unpaired</span>
     </h1>
     <label for="port">Bridge Port</label>
@@ -66,6 +77,11 @@
     <label for="token">Pairing Token (from Pill Setup)</label>
     <input id="token" type="password" placeholder="Paste pairing token…" />
     <button id="save">Save & Connect</button>
+    <div class="row">
+      <button id="copyLogs" class="btn-secondary" type="button">Copy Logs</button>
+      <button id="clearLogs" class="btn-secondary" type="button">Clear Logs</button>
+    </div>
+    <div id="note" class="note"></div>
     <p>Local loopback only (127.0.0.1). Incognito tabs and password inputs are strictly excluded.</p>
     <script src="popup.js"></script>
   </body>

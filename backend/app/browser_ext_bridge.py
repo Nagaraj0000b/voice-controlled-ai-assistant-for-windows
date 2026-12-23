@@ -44,6 +44,7 @@ class BrowserExtensionBridge:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._browser: str = ""
         self._tab_count: int = 0
+        self._ext_version: str = ""
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
     def _load_or_create_token(self) -> str:
@@ -80,6 +81,7 @@ class BrowserExtensionBridge:
             self._ws = None
             self._browser = ""
             self._tab_count = 0
+            self._ext_version = ""
         if ws is not None and loop is not None and not loop.is_closed():
             asyncio.run_coroutine_threadsafe(ws.close(code=4401), loop)
         return tok
@@ -103,24 +105,35 @@ class BrowserExtensionBridge:
             connected = self._ws is not None
             browser = self._browser
             tab_count = self._tab_count
+            ext_version = self._ext_version
             token = self._token
         out: dict[str, Any] = {
             "connected": connected,
             "browser": browser or None,
             "tab_count": tab_count,
+            "ext_version": ext_version or None,
             "extension_dir": str(Path(__file__).resolve().parents[2] / "extension"),
         }
         if include_token:
             out["pairing_token"] = token
         return out
 
-    def attach(self, ws: WebSocket, loop: asyncio.AbstractEventLoop, *, browser: str, tab_count: int = 0) -> None:
+    def attach(
+        self,
+        ws: WebSocket,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        browser: str,
+        tab_count: int = 0,
+        ext_version: str = "",
+    ) -> None:
         """Register an authenticated extension WebSocket connection."""
         with self._lock:
             self._ws = ws
             self._loop = loop
             self._browser = str(browser or "chromium")[:32]
             self._tab_count = max(0, int(tab_count or 0))
+            self._ext_version = str(ext_version or "").strip()[:24]
 
     def detach(self, ws: WebSocket) -> None:
         """Detach socket and fail any in-flight RPC futures cleanly."""
@@ -130,6 +143,7 @@ class BrowserExtensionBridge:
             self._ws = None
             self._browser = ""
             self._tab_count = 0
+            self._ext_version = ""
             pending = list(self._pending.values())
             self._pending.clear()
         for fut in pending:
