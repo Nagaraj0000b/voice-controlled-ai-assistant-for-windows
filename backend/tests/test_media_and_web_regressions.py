@@ -137,17 +137,25 @@ def test_web_search_uses_extension_for_new_tab_and_maps_engine() -> None:
     """web_search uses the connected MV3 extension even when same_tab=False and supports maps/perplexity."""
     runtime.controller.clear_emergency_stop()
     runtime.run_manager.rearm_emergency_stop()
-    win = _browser_win()
+    win = _browser_win(title="coffee near me - Google Maps - Google Chrome")
     seen: list[tuple[str, bool]] = []
 
-    def fake_nav(url: str, *, same_tab: bool = True, tab_id=None):
+    def fake_nav(
+        url: str,
+        *,
+        same_tab: bool = True,
+        tab_id=None,
+        force_new_window: bool = False,
+        preferred_window_title=None,
+    ):
         seen.append((url, same_tab))
-        return {"ok": True, "tab_id": 42, "via": "extension"}
+        return {"ok": True, "tab_id": 42, "title": "coffee near me - Google Maps", "via": "extension"}
 
     with (
         patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
         patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 2}),
         patch.object(runtime.browser_ext, "navigate_tab_sync", side_effect=fake_nav),
+        patch.object(runtime.controller, "_find_open_browser_window", return_value=win),
         patch.object(runtime.controller, "_focus_open_browser", return_value=win),
     ):
         res = runtime.execute_tool_sync(

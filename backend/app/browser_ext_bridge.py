@@ -283,11 +283,14 @@ class BrowserExtensionBridge:
         same_tab: bool = True,
         tab_id: int | None = None,
         force_new_window: bool = False,
+        preferred_window_title: str | None = None,
     ) -> dict[str, Any]:
         self._assert_url_allowed(url)
         params: dict[str, Any] = {"url": url, "same_tab": same_tab, "tab_id": tab_id}
         if force_new_window:
             params["force_new_window"] = True
+        if preferred_window_title:
+            params["preferred_window_title"] = preferred_window_title
         return {
             **self.call_rpc_sync("navigate_tab", params, timeout_s=5.0),
             "via": "extension",

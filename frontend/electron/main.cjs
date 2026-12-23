@@ -665,7 +665,7 @@ function startBackendHealthWatchdog(watchedProc) {
       return;
     }
     try {
-      const res = await httpCheckJson(bridgePort, '/health', 'GET', 2500);
+      const res = await httpCheckJson(bridgePort, '/api/health', 'GET', 2500);
       if (res && (res.status === 'ok' || res.ok === true || typeof res.version === 'string')) {
         backendHealthFailures = 0;
         return;
@@ -673,7 +673,7 @@ function startBackendHealthWatchdog(watchedProc) {
     } catch {}
     backendHealthFailures += 1;
     if (backendHealthFailures >= 3) {
-      recordElectronEvent('error', 'backend_health_hung', `3 consecutive /health probe failures on port ${bridgePort}; restarting.`);
+      recordElectronEvent('error', 'backend_health_hung', `3 consecutive /api/health probe failures on port ${bridgePort}; restarting.`);
       stopBackendHealthWatchdog();
       const pid = watchedProc.pid;
       if (pid && process.platform === 'win32') {

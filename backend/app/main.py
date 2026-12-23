@@ -21,6 +21,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -738,8 +739,8 @@ class BridgeRuntime:
         except Exception:
             return None
 
-    def _has_visible_desktop_browser(self, preferred_browser: str | None = None) -> bool:
-        """Return True when at least one visible, uncloaked browser window exists on the active desktop."""
+    def _visible_desktop_browser_window(self, preferred_browser: str | None = None) -> Any | None:
+        """Return the top visible, uncloaked browser window on the active desktop, or ``None``."""
         try:
             ext_browser = str(self.browser_ext.status().get("browser") or "").strip().lower()
             target_browser = (
@@ -747,9 +748,18 @@ class BridgeRuntime:
                 if preferred_browser and preferred_browser != "default"
                 else (ext_browser if ext_browser in ("chrome", "edge", "brave", "firefox") else "default")
             )
-            return self.controller._find_open_browser_window(target_browser, allow_any_fallback=True) is not None
+            return self.controller._find_open_browser_window(target_browser, allow_any_fallback=True)
         except Exception:
-            return False
+            return None
+
+    def _has_visible_desktop_browser(self, preferred_browser: str | None = None) -> bool:
+        """Return True when at least one visible, uncloaked browser window exists on the active desktop."""
+        return self._visible_desktop_browser_window(preferred_browser) is not None
+
+    @staticmethod
+    def _normalize_tab_base_title(title: str) -> str:
+        """Normalize a tab/window title by stripping leading notification counts like '(3) '."""
+        return re.sub(r"^\(\d+\+?\)\s*", "", title.strip()).strip()
 
     def _window_matches_tab_hint(
         self,
@@ -758,18 +768,36 @@ class BridgeRuntime:
         title_hint: str | None = None,
         url_hint: str | None = None,
     ) -> bool:
-        """Return True when ``window_title`` plausibly matches the target tab's title or URL."""
+        """Return True when ``window_title`` strictly matches the target tab's title or URL."""
         title_clean = (window_title or "").strip()
         if not title_clean:
             return False
-        has_title_hint = bool((title_hint or "").strip())
+        raw_hint = (title_hint or "").strip()
+        has_title_hint = bool(raw_hint) and not self.controller._is_placeholder_browser_title(raw_hint)
         url_tokens = self.controller._extract_url_hint_tokens(url_hint)
+        if self.controller._is_placeholder_browser_title(title_clean) and (has_title_hint or url_tokens):
+            return False
         if not has_title_hint and not url_tokens:
             return True
         if has_title_hint:
-            tier, _ = self.controller._score_title_hint(title_hint, title_clean)
-            if tier < 2:
+            norm_win = self._normalize_tab_base_title(self.controller._strip_browser_title_suffix(title_clean))
+            norm_hint = self._normalize_tab_base_title(self.controller._strip_browser_title_suffix(raw_hint))
+            if norm_win == norm_hint:
                 return True
+            # Prevent single-word brand titles like 'YouTube' from matching distinct sibling apps
+            # like 'YouTube Music' (or 'Google' matching 'Google Docs').
+            hint_words = re.findall(r"[a-z0-9]{2,}", norm_hint)
+            win_words = re.findall(r"[a-z0-9]{2,}", norm_win)
+            if len(hint_words) <= 1:
+                return bool(hint_words and win_words and hint_words == win_words)
+            if norm_hint in norm_win or norm_win in norm_hint:
+                return True
+            stop = {"the", "and", "for", "with", "tab", "page", "google", "chrome", "microsoft", "edge", "brave", "firefox"}
+            h_toks = [t for t in hint_words if t not in stop]
+            w_set = set(win_words)
+            if h_toks and all(t in w_set for t in h_toks):
+                return True
+            return False
         if url_tokens:
             low = title_clean.lower()
             if any(tok in low for tok in url_tokens):
@@ -2596,8 +2624,11 @@ class BridgeRuntime:
                 ):
                     try:
                         nav_kwargs: dict[str, Any] = {"same_tab": parsed_url.same_tab}
-                        if not self._has_visible_desktop_browser(parsed_url.browser):
+                        visible_win = self._visible_desktop_browser_window(parsed_url.browser)
+                        if visible_win is None:
                             nav_kwargs["force_new_window"] = True
+                        elif visible_win.title:
+                            nav_kwargs["preferred_window_title"] = visible_win.title
                         ext_nav = self.browser_ext.navigate_tab_sync(parsed_url.url, **nav_kwargs)
                         if ext_nav.get("ok"):
                             nav_tab_id = ext_nav.get("tab_id")
@@ -2606,6 +2637,7 @@ class BridgeRuntime:
                                 tab_id=nav_tab_id if isinstance(nav_tab_id, int) else None,
                                 url_hint=parsed_url.url,
                                 title_hint=str(ext_nav.get("title") or "") or None,
+                                verify_tab_match=True,
                             )
                             if (
                                 not focus_meta.get("window_ready")
@@ -2654,8 +2686,11 @@ class BridgeRuntime:
                     target_url = search_urls.get(parsed_ws.engine, search_urls["google"])
                     try:
                         ws_nav_kwargs: dict[str, Any] = {"same_tab": parsed_ws.same_tab}
-                        if not self._has_visible_desktop_browser(parsed_ws.browser):
+                        visible_win = self._visible_desktop_browser_window(parsed_ws.browser)
+                        if visible_win is None:
                             ws_nav_kwargs["force_new_window"] = True
+                        elif visible_win.title:
+                            ws_nav_kwargs["preferred_window_title"] = visible_win.title
                         ext_nav = self.browser_ext.navigate_tab_sync(target_url, **ws_nav_kwargs)
                         if ext_nav.get("ok"):
                             nav_tab_id = ext_nav.get("tab_id")
@@ -2664,6 +2699,7 @@ class BridgeRuntime:
                                 tab_id=nav_tab_id if isinstance(nav_tab_id, int) else None,
                                 url_hint=target_url,
                                 title_hint=str(ext_nav.get("title") or "") or None,
+                                verify_tab_match=True,
                             )
                             if (
                                 not focus_meta.get("window_ready")

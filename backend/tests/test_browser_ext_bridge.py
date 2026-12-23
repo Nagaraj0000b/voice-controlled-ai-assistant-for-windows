@@ -575,3 +575,149 @@ def test_browser_tabs_list_annotates_missing_visible_desktop_window() -> None:
     assert res.ok is True
     assert res.data["visible_desktop_window"] is False
     assert "No visible desktop browser window" in res.data["visibility_note"]
+
+
+def test_win32_open_url_rejects_unresolved_placeholder_title() -> None:
+    """`Win32Controller.open_url` sets `window_ready=False` if the window stays on `Untitled - Google Chrome`."""
+    from app.schemas import OpenUrlArgs, WindowInfo
+    from app.win32_controller import Win32Controller
+
+    ctrl = Win32Controller()
+    blank_win = WindowInfo(
+        hwnd=701,
+        title="Untitled - Google Chrome",
+        process_name="chrome.exe",
+        pid=401,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+    with (
+        patch.object(ctrl, "detect_default_browser", return_value="chrome"),
+        patch("app.win32_controller.shell32.ShellExecuteW", return_value=42),
+        patch.object(ctrl, "_wait_for_browser_window", return_value=blank_win),
+        patch.object(ctrl, "list_cloaked_browser_windows", return_value=[]),
+    ):
+        res = ctrl.open_url(OpenUrlArgs(url="https://net11.cc/", browser="default"))
+
+    assert res["opened"] is True
+    assert res["window_ready"] is False
+    assert res["navigation_state"] == "loading"
+    assert "placeholder" in res["focus_warning"].lower()
+
+
+def test_open_url_extension_adopts_tab_when_visible_window_title_mismatches() -> None:
+    """`open_url` via extension verifies tab-to-window match and adopts a tab trapped in a hidden window."""
+    import uuid
+    from app.schemas import ToolExecutionRequest, WindowInfo
+
+    runtime.controller.clear_emergency_stop()
+    runtime.run_manager.rearm_emergency_stop()
+    wrong_win = WindowInfo(
+        hwnd=702,
+        title="Home - NetMirror - Google Chrome",
+        process_name="chrome.exe",
+        pid=402,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+    adopted_win = WindowInfo(
+        hwnd=703,
+        title="YouTube Music - Google Chrome",
+        process_name="chrome.exe",
+        pid=402,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+
+    with (
+        patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
+        patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 3}),
+        patch.object(runtime.controller, "_find_open_browser_window", return_value=wrong_win),
+        patch.object(
+            runtime.browser_ext,
+            "navigate_tab_sync",
+            return_value={
+                "ok": True,
+                "tab_id": 3001,
+                "window_id": 100,
+                "title": "YouTube Music",
+                "load_status": "complete",
+                "via": "extension",
+            },
+        ),
+        patch.object(
+            runtime.browser_ext,
+            "switch_tab_sync",
+            return_value={
+                "ok": True,
+                "tab_id": 3001,
+                "window_id": 200,
+                "title": "YouTube Music",
+                "adopted_window": True,
+                "via": "extension",
+            },
+        ) as mock_adopt,
+        patch.object(runtime.controller, "_focus_open_browser", side_effect=[wrong_win, adopted_win]),
+        patch("app.main.time.sleep", return_value=None),
+    ):
+        res = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_open_adopt_{uuid.uuid4().hex[:8]}",
+                tool_name="open_url",
+                args={"url": "https://music.youtube.com/", "same_tab": False},
+            )
+        )
+
+    assert res.ok is True
+    assert res.data["window_ready"] is True
+    assert res.data["adopted_window"] is True
+    assert res.data["focused_window"] == "YouTube Music - Google Chrome"
+    mock_adopt.assert_called_once_with(tab_id=3001, adopt_new_window=True)
+
+
+def test_window_matches_tab_hint_rejects_placeholder_titles() -> None:
+    """`_window_matches_tab_hint` never treats `Untitled - Google Chrome` as a verified tab match."""
+    assert runtime._window_matches_tab_hint(
+        "Untitled - Google Chrome",
+        title_hint="Untitled",
+        url_hint="https://net11.cc/",
+    ) is False
+    assert runtime._window_matches_tab_hint(
+        "Home - NetMirror - Google Chrome",
+        title_hint="Home - NetMirror",
+        url_hint="https://net11.cc/",
+    ) is True
+
+
+def test_window_matches_tab_hint_distinguishes_youtube_from_youtube_music() -> None:
+    """Single-word brand title 'YouTube' must never falsely match 'YouTube Music - Google Chrome'."""
+    assert runtime._window_matches_tab_hint(
+        "YouTube Music - Google Chrome",
+        title_hint="YouTube",
+        url_hint="https://www.youtube.com/",
+    ) is False
+    assert runtime._window_matches_tab_hint(
+        "(3) YouTube - Google Chrome",
+        title_hint="YouTube",
+        url_hint="https://www.youtube.com/",
+    ) is True
+    assert runtime._window_matches_tab_hint(
+        "YouTube Music - Google Chrome",
+        title_hint="YouTube Music",
+        url_hint="https://music.youtube.com/",
+    ) is True

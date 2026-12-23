@@ -1862,13 +1862,12 @@ class Win32Controller:
     ) -> WindowInfo | None:
         """Poll until the target browser window is restored and confirmed in the foreground.
 
-        When ``url_hint`` is provided, waits past transient cold-start placeholder titles
-        (e.g. ``Untitled - Google Chrome``) for up to ``min(1.8, timeout_s)`` seconds so
-        ``open_url`` does not report ``window_ready=True`` before navigation commits.
+        When ``url_hint`` is provided, waits across the full ``timeout_s`` budget
+        for transient cold-start placeholder titles (e.g. ``Untitled - Google Chrome``)
+        to resolve before falling back to the placeholder window.
         """
         started = time.monotonic()
         deadline = started + timeout_s
-        placeholder_grace_s = min(1.8, timeout_s)
         placeholder_win: WindowInfo | None = None
         has_url_target = bool(self._extract_url_hint_tokens(url_hint))
         while time.monotonic() < deadline:
@@ -1882,7 +1881,7 @@ class Win32Controller:
                 allow_any_fallback=use_fallback,
             )
             if win is not None:
-                if has_url_target and self._is_placeholder_browser_title(win.title) and elapsed < placeholder_grace_s:
+                if has_url_target and self._is_placeholder_browser_title(win.title):
                     placeholder_win = win
                     time.sleep(0.12)
                     continue
@@ -1979,7 +1978,23 @@ class Win32Controller:
                 )
             win = self._wait_for_browser_window(chosen, timeout_s=3.5, url_hint=url, allow_any_fallback=True)
             if win is not None:
-                nav_state = "loading" if self._is_placeholder_browser_title(win.title) else "loaded"
+                if self._is_placeholder_browser_title(win.title):
+                    cloaked = self.list_cloaked_browser_windows(chosen)
+                    return {
+                        "opened": True,
+                        "url": url,
+                        "browser": "default",
+                        "same_tab": False,
+                        "window_ready": False,
+                        "focus_acquired": True,
+                        "focused_window": win.title,
+                        "navigation_state": "loading",
+                        **({"cloaked_window_count": len(cloaked)} if cloaked else {}),
+                        "focus_warning": (
+                            f"Browser window is still on placeholder tab '{win.title}'; "
+                            "target URL has not confirmed loading in the visible window."
+                        ),
+                    }
                 return {
                     "opened": True,
                     "url": url,
@@ -1988,21 +2003,26 @@ class Win32Controller:
                     "window_ready": True,
                     "focus_acquired": True,
                     "focused_window": win.title,
-                    "navigation_state": nav_state,
+                    "navigation_state": "loaded",
                 }
             # Windows 11 Foreground Lock can block focus stealing even after ShellExecuteW succeeded.
             existing = self._find_open_browser_window(chosen, url_hint=url, allow_any_fallback=True)
             if existing is not None:
+                is_placeholder = self._is_placeholder_browser_title(existing.title)
                 return {
                     "opened": True,
                     "url": url,
                     "browser": "default",
                     "same_tab": False,
-                    "window_ready": True,
+                    "window_ready": not is_placeholder,
                     "focus_acquired": False,
-                    "focus_warning": "URL opened in browser, but Windows Foreground Lock kept it in the background.",
+                    "focus_warning": (
+                        f"Browser window is still on placeholder tab '{existing.title}' in the background."
+                        if is_placeholder
+                        else "URL opened in browser, but Windows Foreground Lock kept it in the background."
+                    ),
                     "focused_window": existing.title,
-                    "navigation_state": "requested",
+                    "navigation_state": "loading" if is_placeholder else "requested",
                 }
             return {
                 "opened": True,
@@ -2034,7 +2054,24 @@ class Win32Controller:
         # Bring that specific browser window to foreground smoothly
         win = self._wait_for_browser_window(chosen, timeout_s=3.5, url_hint=url, allow_any_fallback=False)
         if win is not None:
-            nav_state = "loading" if self._is_placeholder_browser_title(win.title) else "loaded"
+            if self._is_placeholder_browser_title(win.title):
+                cloaked = self.list_cloaked_browser_windows(chosen)
+                return {
+                    "opened": True,
+                    "url": url,
+                    "browser": chosen,
+                    "same_tab": False,
+                    "executable": exe_path,
+                    "focused_window": win.title,
+                    "window_ready": False,
+                    "focus_acquired": True,
+                    "navigation_state": "loading",
+                    **({"cloaked_window_count": len(cloaked)} if cloaked else {}),
+                    "focus_warning": (
+                        f"Browser window is still on placeholder tab '{win.title}'; "
+                        "target URL has not confirmed loading in the visible window."
+                    ),
+                }
             return {
                 "opened": True,
                 "url": url,
@@ -2044,10 +2081,11 @@ class Win32Controller:
                 "focused_window": win.title,
                 "window_ready": True,
                 "focus_acquired": True,
-                "navigation_state": nav_state,
+                "navigation_state": "loaded",
             }
         existing = self._find_open_browser_window(chosen, url_hint=url, allow_any_fallback=False)
         if existing is not None:
+            is_placeholder = self._is_placeholder_browser_title(existing.title)
             return {
                 "opened": True,
                 "url": url,
@@ -2055,10 +2093,14 @@ class Win32Controller:
                 "same_tab": False,
                 "executable": exe_path,
                 "focused_window": existing.title,
-                "window_ready": True,
+                "window_ready": not is_placeholder,
                 "focus_acquired": False,
-                "focus_warning": "URL opened in browser, but Windows Foreground Lock kept it in the background.",
-                "navigation_state": "requested",
+                "focus_warning": (
+                    f"Browser window is still on placeholder tab '{existing.title}' in the background."
+                    if is_placeholder
+                    else "URL opened in browser, but Windows Foreground Lock kept it in the background."
+                ),
+                "navigation_state": "loading" if is_placeholder else "requested",
             }
         return {
             "opened": True,

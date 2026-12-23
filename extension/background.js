@@ -18,6 +18,7 @@ const SENSITIVE_KEY_RE = /token|secret|password|auth|key|cookie|pan/i;
 
 let ws = null;
 let connecting = false;
+let helloAcked = false;
 let failedAttempts = 0;
 let nextRetryAtMs = 0;
 let missedPongs = 0;
@@ -116,7 +117,7 @@ async function recordExtLog(level, event, data) {
   try {
     await chrome.storage.local.set({ [LOG_STORAGE_KEY]: logBuffer });
   } catch {}
-  if (ws && ws.readyState === WebSocket.OPEN && event !== 'ext_log') {
+  if (ws && ws.readyState === WebSocket.OPEN && helloAcked && event !== 'ext_log') {
     try {
       ws.send(JSON.stringify({ type: 'ext_log', ...entry }));
     } catch {}
@@ -447,7 +448,7 @@ async function handleRpc(msg) {
     } else {
       let normalWins = [];
       try {
-        normalWins = (await chrome.windows.getAll({ windowTypes: ['normal'] }))
+        normalWins = (await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] }))
           .filter((w) => !w.incognito && typeof w.id === 'number');
       } catch {}
       if (normalWins.length === 0) {
@@ -465,7 +466,25 @@ async function handleRpc(msg) {
           load_status: ready.status,
         };
       }
+      const stripBrand = (t) =>
+        String(t || '')
+          .replace(/\s*[-–—]\s*(google chrome|microsoft edge|brave|mozilla firefox).*$/i, '')
+          .replace(/^\(\d+\+?\)\s*/, '')
+          .trim()
+          .toLowerCase();
+      const wantedTitle = stripBrand(params.preferred_window_title);
+      let matchedByDesktopWin = null;
+      if (wantedTitle) {
+        matchedByDesktopWin = normalWins.find((w) => {
+          const tabs = Array.isArray(w.tabs) ? w.tabs : [];
+          const activeTab = tabs.find((t) => t && t.active) || tabs[0];
+          if (!activeTab) return false;
+          const activeTitle = stripBrand(activeTab.title);
+          return Boolean(activeTitle && (activeTitle === wantedTitle || activeTitle.includes(wantedTitle) || wantedTitle.includes(activeTitle)));
+        }) || null;
+      }
       const preferred =
+        matchedByDesktopWin ||
         normalWins.find((w) => w.focused && w.state !== 'minimized') ||
         normalWins.find((w) => w.state !== 'minimized') ||
         normalWins[0];
@@ -517,6 +536,35 @@ async function handleRpc(msg) {
   return { ok: false, error: `Unsupported extension op: ${op}` };
 }
 
+const BACKOFF_STATE_KEY = 'extBackoffState';
+let backoffLoaded = false;
+let quickReconnectTimer = null;
+
+async function loadBackoffState() {
+  if (backoffLoaded) return;
+  backoffLoaded = true;
+  try {
+    const store = chrome.storage.session || chrome.storage.local;
+    const saved = await store.get([BACKOFF_STATE_KEY]);
+    const st = saved?.[BACKOFF_STATE_KEY];
+    if (st && typeof st === 'object') {
+      if (typeof st.failedAttempts === 'number' && st.failedAttempts >= 0) {
+        failedAttempts = st.failedAttempts;
+      }
+      if (typeof st.nextRetryAtMs === 'number' && st.nextRetryAtMs > 0) {
+        nextRetryAtMs = st.nextRetryAtMs;
+      }
+    }
+  } catch {}
+}
+
+async function persistBackoffState() {
+  try {
+    const store = chrome.storage.session || chrome.storage.local;
+    await store.set({ [BACKOFF_STATE_KEY]: { failedAttempts, nextRetryAtMs } });
+  } catch {}
+}
+
 /**
  * Establish the authenticated loopback WebSocket to the Python bridge with backoff.
  * @param {{ force?: boolean }} [opts]
@@ -526,15 +574,24 @@ async function connect(opts = {}) {
   if (connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
     return;
   }
+  // Claim the connection lock synchronously BEFORE any await so concurrent
+  // boot/onInstalled/onStartup/alarm triggers never open duplicate WebSockets.
+  connecting = true;
+  if (quickReconnectTimer) {
+    clearTimeout(quickReconnectTimer);
+    quickReconnectTimer = null;
+  }
+  await loadBackoffState();
   if (!force && Date.now() < nextRetryAtMs) {
+    connecting = false;
     return;
   }
   const { port, token } = await getConfig();
   if (!token || token.length < 16) {
+    connecting = false;
     await chrome.storage.local.set({ connStatus: 'unpaired' });
     return;
   }
-  connecting = true;
   let opened = false;
   try {
     const sock = new WebSocket(`ws://127.0.0.1:${port}/ws/browser-ext`);
@@ -544,11 +601,14 @@ async function connect(opts = {}) {
       if (ws !== sock) return;
       connecting = false;
       opened = true;
+      helloAcked = false;
       failedAttempts = 0;
       nextRetryAtMs = 0;
       missedPongs = 0;
+      void persistBackoffState();
       await ensureLogLoaded();
       const tabs = await chrome.tabs.query({}).catch(() => []);
+      if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
       const tabCount = tabs.filter((t) => !t.incognito).length;
       const extVersion = getExtVersion();
       sendJson({
@@ -559,7 +619,6 @@ async function connect(opts = {}) {
         ext_version: extVersion,
         recent_logs: logBuffer.slice(-20),
       });
-      await chrome.storage.local.set({ connStatus: 'connected', lastConnectedAt: Date.now(), lastError: '' });
       void recordExtLog('info', 'ws_open', { port, tab_count: tabCount, ext_version: extVersion });
     });
 
@@ -574,10 +633,13 @@ async function connect(opts = {}) {
       if (msg.type === 'pong' || msg.type === 'hello_ack') {
         missedPongs = 0;
         if (msg.type === 'hello_ack' && msg.ok === false) {
+          helloAcked = false;
           await chrome.storage.local.set({ connStatus: 'auth_failed', lastError: String(msg.error || 'auth_failed') });
           void recordExtLog('warn', 'ws_auth_failed', { error: String(msg.error || 'invalid_token') });
           sock.close();
         } else if (msg.type === 'hello_ack') {
+          helloAcked = true;
+          await chrome.storage.local.set({ connStatus: 'connected', lastConnectedAt: Date.now(), lastError: '' });
           void recordExtLog('info', 'ws_hello_ack', { bridge_version: String(msg.version || '') });
         }
         return;
@@ -613,12 +675,16 @@ async function connect(opts = {}) {
     });
 
     sock.addEventListener('close', async (event) => {
-      connecting = false;
-      if (ws === sock) ws = null;
+      if (ws === sock) {
+        ws = null;
+        connecting = false;
+        helloAcked = false;
+      }
       if (!opened) {
         const delayMs = RECONNECT_BACKOFF_MS[Math.min(failedAttempts, RECONNECT_BACKOFF_MS.length - 1)];
         failedAttempts += 1;
         nextRetryAtMs = Date.now() + delayMs;
+        void persistBackoffState();
         await chrome.storage.local.set({
           lastError: `Bridge offline (port ${port}); next retry in ${Math.round(delayMs / 1000)}s`,
         });
@@ -634,11 +700,19 @@ async function connect(opts = {}) {
       const cur = await chrome.storage.local.get(['connStatus']);
       if (cur.connStatus !== 'auth_failed') {
         await chrome.storage.local.set({ connStatus: 'disconnected' });
+        // If an established bridge connection dropped (e.g. clean restart), attempt one
+        // quick reconnect instead of stalling 30s until the next alarm tick.
+        if (opened && !quickReconnectTimer) {
+          quickReconnectTimer = setTimeout(() => {
+            quickReconnectTimer = null;
+            void connect({ force: true });
+          }, 2500);
+        }
       }
     });
 
     sock.addEventListener('error', () => {
-      connecting = false;
+      // Leave `connecting` intact until `close` fires so no second socket races in.
     });
   } catch (err) {
     connecting = false;
@@ -664,7 +738,7 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_RECONNECT) {
     void connect();
-  } else if (alarm.name === ALARM_PING && ws && ws.readyState === WebSocket.OPEN) {
+  } else if (alarm.name === ALARM_PING && ws && ws.readyState === WebSocket.OPEN && helloAcked) {
     if (missedPongs >= 2) {
       void recordExtLog('warn', 'ws_ping_timeout', { missed_pongs: missedPongs });
       const stale = ws;
@@ -683,12 +757,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'reconnect') {
     failedAttempts = 0;
     nextRetryAtMs = 0;
+    void persistBackoffState();
+    if (quickReconnectTimer) {
+      clearTimeout(quickReconnectTimer);
+      quickReconnectTimer = null;
+    }
     if (ws) {
       try {
         ws.close();
       } catch {}
       ws = null;
     }
+    connecting = false;
     void connect({ force: true }).then(() => sendResponse({ ok: true }));
     return true;
   }

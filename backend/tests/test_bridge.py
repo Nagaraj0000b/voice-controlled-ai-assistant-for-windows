@@ -396,16 +396,25 @@ def test_system_info_and_pycaw_audio() -> None:
 
 @pytest.mark.desktop
 def test_fastapi_v3_endpoints_and_ws_tools() -> None:
+    import os
+
+    cap = os.environ.get("PILL_BRIDGE_CAPABILITY", "")
     with TestClient(app) as client:
         resp = client.get("/api/health")
         assert resp.status_code == 200
         assert resp.json()["version"] == BRIDGE_VERSION
 
         with pytest.raises(Exception):
-            with client.websocket_connect("/ws/control", headers={"origin": "https://evil.example.com"}):
+            with client.websocket_connect(
+                "/ws/control",
+                headers={"origin": "https://evil.example.com", "X-Pill-Capability": cap},
+            ):
                 pass
 
-        with client.websocket_connect("/ws/control", headers={"origin": "http://127.0.0.1:8765"}) as ws:
+        with client.websocket_connect(
+            "/ws/control",
+            headers={"origin": "http://127.0.0.1:8765", "X-Pill-Capability": cap},
+        ) as ws:
             ready = ws.receive_json()
             assert ready["type"] == "bridge_ready" and ready["version"] == BRIDGE_VERSION
 
