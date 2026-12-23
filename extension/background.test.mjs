@@ -253,6 +253,8 @@ test('navigate_tab opens new tab in visible window matching preferred_window_tit
   assert.ok(rpcReply);
   assert.equal(rpcReply.ok, true);
   assert.equal(rpcReply.window_id, 1859137035);
+  assert.equal(rpcReply.reused_window, true);
+  assert.equal(rpcReply.matched_visible_window, true);
 });
 
 test('failed connection persists backoff state and honors backoff on subsequent alarm ticks', async () => {

@@ -249,7 +249,14 @@ function scoreTab(query, tab) {
 async function waitForTabReady(tabId, timeoutMs = 1500) {
   const isRealTitle = (title) => {
     const t = String(title || '').trim().toLowerCase();
-    return Boolean(t && t !== 'untitled' && t !== 'new tab' && !t.startsWith('http://') && !t.startsWith('https://'));
+    if (!t || t === 'untitled' || t === 'new tab' || t.startsWith('http://') || t.startsWith('https://')) {
+      return false;
+    }
+    // Chrome sets scheme-less URL strings (e.g. 'us.gamesplanet.com/account/login') while loading.
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/|\?|#|$)/i.test(t) && !/\s/.test(t)) {
+      return false;
+    }
+    return true;
   };
   try {
     const current = await chrome.tabs.get(tabId);
@@ -443,8 +450,11 @@ async function handleRpc(msg) {
       };
     }
     const createOpts = { url, active: true };
+    let reusedWindow = false;
+    let matchedVisibleWindow = false;
     if (typeof params.window_id === 'number' && params.window_id > 0) {
       createOpts.windowId = params.window_id;
+      reusedWindow = true;
     } else {
       let normalWins = [];
       try {
@@ -490,6 +500,8 @@ async function handleRpc(msg) {
         normalWins[0];
       if (preferred) {
         createOpts.windowId = preferred.id;
+        reusedWindow = true;
+        matchedVisibleWindow = Boolean(matchedByDesktopWin);
       }
     }
     const created = await chrome.tabs.create(createOpts);
@@ -502,6 +514,8 @@ async function handleRpc(msg) {
       title: ready.title || created.title || '',
       url,
       same_tab: false,
+      reused_window: reusedWindow,
+      matched_visible_window: matchedVisibleWindow,
       load_status: ready.status,
     };
   }

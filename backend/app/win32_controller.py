@@ -627,6 +627,9 @@ def resolve_app_executable(exe_name: str) -> str | None:
     if "\\" not in cleaned and "/" not in cleaned and not cleaned.lower().endswith(".exe"):
         candidates.append(f"{cleaned}.exe")
 
+    _cli_shim_exts = {".cmd", ".bat", ".ps1", ".vbs", ".js", ".mjs", ".cjs"}
+    explicit_shim = Path(cleaned).suffix.lower() in _cli_shim_exts
+
     for cand in candidates:
         for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
             try:
@@ -640,6 +643,10 @@ def resolve_app_executable(exe_name: str) -> str | None:
                 continue
         found_on_path = shutil.which(cand)
         if found_on_path:
+            # Bare app names (e.g. "Gemini") must never hijack GUI app discovery with npm/CLI
+            # batch shims on PATH (e.g. AppData\Roaming\npm\Gemini.CMD).
+            if not explicit_shim and Path(found_on_path).suffix.lower() in _cli_shim_exts:
+                continue
             return found_on_path
     return None
 
@@ -1437,7 +1444,7 @@ class Win32Controller:
             title_buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, title_buf, length + 1)
             title = title_buf.value.strip()
-            if not title or title == "Program Manager":
+            if not title or title == "Program Manager" or self._is_own_overlay_window(title):
                 return True
             pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -1851,6 +1858,15 @@ class Win32Controller:
             "firefox",
         }
 
+    @staticmethod
+    def _is_own_overlay_window(title: str) -> bool:
+        """Return True for Gemini Live's own Electron Pill/Dashboard windows."""
+        return title.strip().lower() in {
+            "gemini live",
+            "gemini live pill",
+            "gemini live dashboard",
+        }
+
     def _wait_for_browser_window(
         self,
         browser: str,
@@ -2183,6 +2199,8 @@ class Win32Controller:
         expected: ExpectedLaunchIdentity | None = None,
     ) -> bool:
         """Identify a launched app by binding identity, PID, executable path, or exact title segment."""
+        if Win32Controller._is_own_overlay_window(win.title):
+            return False
         if expected is not None:
             if expected.binding is not None:
                 return Win32Controller._window_matches_binding(win, expected.binding)

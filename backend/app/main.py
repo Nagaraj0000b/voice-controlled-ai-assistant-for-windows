@@ -773,7 +773,12 @@ class BridgeRuntime:
         if not title_clean:
             return False
         raw_hint = (title_hint or "").strip()
-        has_title_hint = bool(raw_hint) and not self.controller._is_placeholder_browser_title(raw_hint)
+        is_url_hint = bool(
+            raw_hint
+            and not any(ch.isspace() for ch in raw_hint)
+            and re.match(r"^(?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/|\?|#|$)", raw_hint, re.IGNORECASE)
+        )
+        has_title_hint = bool(raw_hint) and not is_url_hint and not self.controller._is_placeholder_browser_title(raw_hint)
         url_tokens = self.controller._extract_url_hint_tokens(url_hint)
         if self.controller._is_placeholder_browser_title(title_clean) and (has_title_hint or url_tokens):
             return False
@@ -914,17 +919,33 @@ class BridgeRuntime:
         url_hint: str | None = None,
         title_hint: str | None = None,
         verify_tab_match: bool = False,
+        allow_adopt: bool = True,
+        settle_retries: int = 2,
     ) -> dict[str, Any]:
-        """Focus the target extension tab's window, adopting the tab into a new visible window if hidden."""
+        """Focus the target extension tab's window, adopting into a new window only if truly hidden."""
         focus_meta = self._extension_focus_status(
             preferred_browser,
             url_hint=url_hint,
             title_hint=title_hint,
             verify_tab_match=verify_tab_match,
         )
+        # Chrome's Win32 window title lags briefly behind tabs.create/tabs.update/tabs.switch.
+        # Poll briefly before concluding the tab is trapped in a hidden/off-desktop window.
+        for _ in range(max(0, settle_retries)):
+            if focus_meta.get("window_ready") and not focus_meta.get("tab_window_mismatch"):
+                return focus_meta
+            if not focus_meta.get("tab_window_mismatch"):
+                break
+            time.sleep(0.12)
+            focus_meta = self._extension_focus_status(
+                preferred_browser,
+                url_hint=url_hint,
+                title_hint=title_hint,
+                verify_tab_match=verify_tab_match,
+            )
         if focus_meta.get("window_ready") and not focus_meta.get("tab_window_mismatch"):
             return focus_meta
-        if not isinstance(tab_id, int) or tab_id <= 0:
+        if not allow_adopt or not isinstance(tab_id, int) or tab_id <= 0:
             return focus_meta
         try:
             rescue = self.browser_ext.switch_tab_sync(tab_id=tab_id, adopt_new_window=True)
@@ -2632,15 +2653,33 @@ class BridgeRuntime:
                         ext_nav = self.browser_ext.navigate_tab_sync(parsed_url.url, **nav_kwargs)
                         if ext_nav.get("ok"):
                             nav_tab_id = ext_nav.get("tab_id")
+                            reused_visible_window = bool(
+                                visible_win is not None
+                                and (
+                                    ext_nav.get("matched_visible_window") is True
+                                    or ext_nav.get("reused_window") is True
+                                )
+                            )
                             focus_meta = self._ensure_extension_tab_visible(
                                 parsed_url.browser,
                                 tab_id=nav_tab_id if isinstance(nav_tab_id, int) else None,
                                 url_hint=parsed_url.url,
                                 title_hint=str(ext_nav.get("title") or "") or None,
                                 verify_tab_match=True,
+                                allow_adopt=not reused_visible_window,
                             )
+                            if reused_visible_window and focus_meta.get("tab_window_mismatch"):
+                                # The tab was created directly inside the visible desktop window;
+                                # Chrome is still loading/redirecting/updating its title bar.
+                                focus_meta = {
+                                    "window_ready": True,
+                                    "focus_acquired": True,
+                                    "focused_window": focus_meta.get("focused_window") or visible_win.title,
+                                    "navigation_state": str(ext_nav.get("load_status") or "loading"),
+                                }
                             if (
-                                not focus_meta.get("window_ready")
+                                not reused_visible_window
+                                and not focus_meta.get("window_ready")
                                 and not focus_meta.get("cloaked_window_count")
                                 and not parsed_url.same_tab
                                 and isinstance(nav_tab_id, int)
@@ -2694,15 +2733,31 @@ class BridgeRuntime:
                         ext_nav = self.browser_ext.navigate_tab_sync(target_url, **ws_nav_kwargs)
                         if ext_nav.get("ok"):
                             nav_tab_id = ext_nav.get("tab_id")
+                            reused_visible_window = bool(
+                                visible_win is not None
+                                and (
+                                    ext_nav.get("matched_visible_window") is True
+                                    or ext_nav.get("reused_window") is True
+                                )
+                            )
                             focus_meta = self._ensure_extension_tab_visible(
                                 parsed_ws.browser,
                                 tab_id=nav_tab_id if isinstance(nav_tab_id, int) else None,
                                 url_hint=target_url,
                                 title_hint=str(ext_nav.get("title") or "") or None,
                                 verify_tab_match=True,
+                                allow_adopt=not reused_visible_window,
                             )
+                            if reused_visible_window and focus_meta.get("tab_window_mismatch"):
+                                focus_meta = {
+                                    "window_ready": True,
+                                    "focus_acquired": True,
+                                    "focused_window": focus_meta.get("focused_window") or visible_win.title,
+                                    "navigation_state": str(ext_nav.get("load_status") or "loading"),
+                                }
                             if (
-                                not focus_meta.get("window_ready")
+                                not reused_visible_window
+                                and not focus_meta.get("window_ready")
                                 and not focus_meta.get("cloaked_window_count")
                                 and not parsed_ws.same_tab
                                 and isinstance(nav_tab_id, int)
@@ -2770,6 +2825,7 @@ class BridgeRuntime:
                         url_hint=str(data.get("url") or ""),
                         title_hint=str(data.get("title") or "") or None,
                         verify_tab_match=True,
+                        allow_adopt=False,
                     )
                     if focus_meta.get("window_ready"):
                         if focus_meta.get("focused_window"):
@@ -2817,6 +2873,7 @@ class BridgeRuntime:
                         url_hint=str(data.get("url") or ""),
                         title_hint=str(data.get("title") or "") or None,
                         verify_tab_match=True,
+                        allow_adopt=False,
                     )
                     if focus_meta.get("window_ready"):
                         if focus_meta.get("focused_window"):

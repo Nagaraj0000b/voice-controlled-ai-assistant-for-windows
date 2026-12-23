@@ -371,7 +371,8 @@ def test_browser_tabs_switch_detects_mismatched_window_and_rescues_hidden_tab() 
         patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
         patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 9}),
         patch.object(runtime.browser_ext, "switch_tab_sync", side_effect=_fake_switch) as mock_switch,
-        patch.object(runtime.controller, "_focus_open_browser", side_effect=[wrong_win, rescued_win]),
+        patch.object(runtime.controller, "_focus_open_browser", side_effect=[wrong_win, wrong_win, wrong_win, rescued_win]),
+        patch("app.main.time.sleep", return_value=None),
     ):
         res = runtime.execute_tool_sync(
             ToolExecutionRequest(
@@ -672,7 +673,7 @@ def test_open_url_extension_adopts_tab_when_visible_window_title_mismatches() ->
                 "via": "extension",
             },
         ) as mock_adopt,
-        patch.object(runtime.controller, "_focus_open_browser", side_effect=[wrong_win, adopted_win]),
+        patch.object(runtime.controller, "_focus_open_browser", side_effect=[wrong_win, wrong_win, wrong_win, adopted_win]),
         patch("app.main.time.sleep", return_value=None),
     ):
         res = runtime.execute_tool_sync(
@@ -721,3 +722,157 @@ def test_window_matches_tab_hint_distinguishes_youtube_from_youtube_music() -> N
         title_hint="YouTube Music",
         url_hint="https://music.youtube.com/",
     ) is True
+
+
+def test_open_url_reusing_visible_window_never_adopts_or_closes_tab_on_title_lag() -> None:
+    """When extension places a new tab in the matched visible desktop window, title lag must never pop it into a new window or close it."""
+    import uuid
+    from app.schemas import ToolExecutionRequest, WindowInfo
+
+    runtime.controller.clear_emergency_stop()
+    runtime.run_manager.rearm_emergency_stop()
+    visible_win = WindowInfo(
+        hwnd=801,
+        title="Legion Gaming Community - Google Chrome",
+        process_name="chrome.exe",
+        pid=500,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+
+    with (
+        patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
+        patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 4}),
+        patch.object(runtime.controller, "_find_open_browser_window", return_value=visible_win),
+        patch.object(
+            runtime.browser_ext,
+            "navigate_tab_sync",
+            return_value={
+                "ok": True,
+                "tab_id": 4001,
+                "window_id": 100,
+                "title": "us.gamesplanet.com/account/login",
+                "reused_window": True,
+                "matched_visible_window": True,
+                "load_status": "loading",
+                "via": "extension",
+            },
+        ),
+        patch.object(runtime.browser_ext, "switch_tab_sync") as mock_adopt,
+        patch.object(runtime.browser_ext, "close_tab_sync") as mock_close,
+        patch.object(runtime.controller, "_focus_open_browser", return_value=visible_win),
+        patch("app.main.time.sleep", return_value=None),
+    ):
+        res = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_open_reuse_{uuid.uuid4().hex[:8]}",
+                tool_name="open_url",
+                args={"url": "https://us.gamesplanet.com/account/login", "same_tab": False},
+            )
+        )
+
+    assert res.ok is True
+    assert res.data["window_ready"] is True
+    assert res.data["focus_acquired"] is True
+    assert res.data["window_id"] == 100
+    assert res.data.get("adopted_window") is not True
+    assert res.data.get("tab_window_mismatch") is not True
+    mock_adopt.assert_not_called()
+    mock_close.assert_not_called()
+
+
+def test_ensure_extension_tab_visible_retries_before_adopting() -> None:
+    """`_ensure_extension_tab_visible` polls briefly for Chrome's Win32 title to update before adopting."""
+    from app.schemas import WindowInfo
+
+    stale_win = WindowInfo(
+        hwnd=901,
+        title="New Tab - Google Chrome",
+        process_name="chrome.exe",
+        pid=600,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+    updated_win = WindowInfo(
+        hwnd=901,
+        title="Lenovo and Steam partnership - Google Search - Google Chrome",
+        process_name="chrome.exe",
+        pid=600,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+
+    with (
+        patch.object(runtime.controller, "_focus_open_browser", side_effect=[stale_win, updated_win]),
+        patch.object(runtime.browser_ext, "switch_tab_sync") as mock_adopt,
+        patch("app.main.time.sleep", return_value=None),
+    ):
+        meta = runtime._ensure_extension_tab_visible(
+            "chrome",
+            tab_id=5001,
+            url_hint="https://www.google.com/search?q=Lenovo",
+            title_hint="Lenovo and Steam partnership - Google Search",
+            verify_tab_match=True,
+        )
+
+    assert meta["window_ready"] is True
+    assert meta["focus_acquired"] is True
+    assert meta.get("adopted_window") is not True
+    mock_adopt.assert_not_called()
+
+
+def test_launch_window_matches_ignores_own_overlay_windows() -> None:
+    """Gemini Live's own Pill/Dashboard windows must never be matched as the launched 'Gemini' app."""
+    from app.schemas import WindowInfo
+    from app.win32_controller import Win32Controller
+
+    for title in ("Gemini Live", "Gemini Live Pill", "Gemini Live Dashboard"):
+        own_win = WindowInfo(
+            hwnd=198492,
+            title=title,
+            process_name="electron.exe",
+            pid=700,
+            is_active=False,
+            is_minimized=False,
+            is_maximized=False,
+            left=100,
+            top=100,
+            width=400,
+            height=80,
+        )
+        assert Win32Controller._is_own_overlay_window(title) is True
+        assert Win32Controller._launch_window_matches(own_win, "Gemini", "Gemini") is False
+
+
+def test_resolve_app_executable_skips_cli_shims_for_bare_app_names() -> None:
+    """Bare app names like 'Gemini' must skip npm/CLI `.cmd` shims on PATH so Start Menu / AppsFolder GUI apps resolve."""
+    from app.win32_controller import resolve_app_executable
+
+    def _fake_which(name: str) -> str | None:
+        if name.lower() == "gemini":
+            return r"C:\Users\nagga\AppData\Roaming\npm\Gemini.CMD"
+        return None
+
+    with patch("app.win32_controller.shutil.which", side_effect=_fake_which):
+        assert resolve_app_executable("Gemini") is None
+
+    with patch(
+        "app.win32_controller.shutil.which",
+        return_value=r"C:\Users\nagga\AppData\Roaming\npm\Gemini.CMD",
+    ):
+        assert resolve_app_executable("Gemini.cmd") == r"C:\Users\nagga\AppData\Roaming\npm\Gemini.CMD"
