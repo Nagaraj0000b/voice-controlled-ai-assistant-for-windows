@@ -31,9 +31,9 @@ try {
   liquidGlass = null;
 }
 
-// Dedicated userData path & disable flaky Windows GPU shader disk-cache lock
+// Dedicated userData path (keeps GPU shader disk cache enabled so Chromium avoids
+// recompiling shaders from scratch on every cold launch).
 app.setPath('userData', path.join(app.getPath('appData'), 'gemini-live-pill'));
-app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
 // Prevent Chromium from hijacking Windows SMTC / hardware media keys (play/pause/next/prev)
 app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling');
 // Prevent Chromium from throttling AudioWorklets when the Pill loses focus
@@ -1609,13 +1609,6 @@ app.whenReady().then(async () => {
     await waitForBackend(15000);
   }
   registerIpc();
-  // Always drop stale HTTP disk cache on startup so rebuilt UI bundles load immediately
-  // (preserves localStorage, preferences, and window position).
-  try {
-    await session.defaultSession.clearCache();
-  } catch (err) {
-    recordElectronEvent('warn', 'clear_cache_failed', String(err));
-  }
   createWindow();
   createTray();
   createDashboardWindow();
