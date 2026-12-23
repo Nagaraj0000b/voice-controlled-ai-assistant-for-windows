@@ -1609,6 +1609,13 @@ app.whenReady().then(async () => {
     await waitForBackend(15000);
   }
   registerIpc();
+  // Always drop stale HTTP disk cache on startup so rebuilt UI bundles load immediately
+  // (preserves localStorage, preferences, and window position).
+  try {
+    await session.defaultSession.clearCache();
+  } catch (err) {
+    recordElectronEvent('warn', 'clear_cache_failed', String(err));
+  }
   createWindow();
   createTray();
   createDashboardWindow();

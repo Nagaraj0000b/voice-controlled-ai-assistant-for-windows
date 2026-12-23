@@ -3843,7 +3843,14 @@ if (FRONTEND_DIST_DIR / "worklets").is_dir():
 async def serve_spa_root():
     index_path = FRONTEND_DIST_DIR / "index.html"
     if index_path.is_file():
-        return FileResponse(str(index_path))
+        return FileResponse(
+            str(index_path),
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
     return {"status": "ok", "version": BRIDGE_VERSION}
 
 
