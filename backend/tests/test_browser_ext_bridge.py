@@ -263,3 +263,51 @@ def test_browser_tabs_switch_forwards_title_hint_and_reports_cloaked_window_hone
     assert r_list.ok is True
     assert r_list.data["cloaked_browser_windows"] == 1
     assert "chrome IS running with 5 open tab(s)" in r_list.data["browser_ext_note"]
+
+
+def test_browser_ext_ws_records_ext_version_and_sanitized_logs() -> None:
+    """`/ws/browser-ext` stores `ext_version` and relays bounded sanitized `recent_logs` + live `ext_log`."""
+    import os
+
+    auth_headers = {"X-Pill-Capability": os.environ["PILL_BRIDGE_CAPABILITY"]}
+    with TestClient(app, headers=auth_headers) as client:
+        token = client.get("/api/browser-ext/status").json()["pairing_token"]
+        with client.websocket_connect("/ws/browser-ext") as ext_ws:
+            ext_ws.send_json(
+                {
+                    "type": "hello",
+                    "token": token,
+                    "browser": "chrome",
+                    "tab_count": 3,
+                    "ext_version": "1.1.1",
+                    "recent_logs": [
+                        {
+                            "level": "debug",
+                            "event": "bridge_offline",
+                            "data": {"port": 8765, "attempt": 2, "retry_in_s": 60},
+                        }
+                    ],
+                }
+            )
+            ack = ext_ws.receive_json()
+            assert ack["ok"] is True
+            assert runtime.browser_ext.status()["ext_version"] == "1.1.1"
+            ext_ws.send_json(
+                {
+                    "type": "ext_log",
+                    "level": "warn",
+                    "event": "focus_window_error",
+                    "data": {"window_id": 7, "error": "Window not found"},
+                }
+            )
+            # Ping round-trip ensures ext_log above was processed before assertions.
+            ext_ws.send_json({"type": "ping", "ts": 123})
+            assert ext_ws.receive_json()["type"] == "pong"
+
+        bundle = runtime.session_log.build_bundle(
+            runtime_snapshot={"browser_ext": runtime.browser_ext.status()}
+        )
+        md = bundle["content"]
+        assert "ext_version=1.1.1" in md
+        assert "ext_bridge_offline" in md
+        assert "ext_focus_window_error" in md

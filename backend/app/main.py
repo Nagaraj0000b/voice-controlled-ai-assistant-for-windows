@@ -316,6 +316,7 @@ class BridgeRuntime:
                 "connected": bool(self.browser_ext.status().get("connected")),
                 "browser": self.browser_ext.status().get("browser"),
                 "tab_count": self.browser_ext.status().get("tab_count"),
+                "ext_version": self.browser_ext.status().get("ext_version"),
             },
             "privacy_shield": self.privacy_shield.status(),
             "action_speed": prefs.action_speed,
@@ -3431,18 +3432,44 @@ async def ws_browser_ext(websocket: WebSocket) -> None:
             await websocket.close(code=4401)
             return
         authed = True
+        ext_browser = str(raw_hello.get("browser") or "chromium")[:32]
+        ext_tabs = max(0, int(raw_hello.get("tab_count") or 0))
+        ext_version = str(raw_hello.get("ext_version") or "").strip()[:24]
         runtime.browser_ext.attach(
             websocket,
             asyncio.get_running_loop(),
-            browser=str(raw_hello.get("browser") or "chromium"),
-            tab_count=int(raw_hello.get("tab_count") or 0),
+            browser=ext_browser,
+            tab_count=ext_tabs,
+            ext_version=ext_version,
         )
         runtime.session_log.record(
             source="browser_ext",
             level="info",
             event="ext_connected",
-            data={"browser": str(raw_hello.get("browser") or "chromium"), "tab_count": int(raw_hello.get("tab_count") or 0)},
+            data={
+                "browser": ext_browser,
+                "tab_count": ext_tabs,
+                "ext_version": ext_version or "unknown",
+            },
         )
+        # Replay bounded sanitized extension ring-buffer logs sent on connect so copied
+        # session debug reports include offline retry/error history from Chrome.
+        recent_logs = raw_hello.get("recent_logs")
+        if isinstance(recent_logs, list):
+            for entry in recent_logs[-20:]:
+                if not isinstance(entry, dict):
+                    continue
+                lvl = str(entry.get("level") or "debug").lower()
+                if lvl not in ("debug", "info", "warn", "error"):
+                    lvl = "debug"
+                ev_name = str(entry.get("event") or "log")[:40]
+                ev_data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+                runtime.session_log.record(
+                    source="browser_ext",
+                    level=lvl,
+                    event=f"ext_{ev_name}",
+                    data=ev_data,
+                )
         await websocket.send_json({"type": "hello_ack", "ok": True, "version": BRIDGE_VERSION})
         await runtime.broadcast({"v": 2, "type": "browser_ext_status", **runtime.browser_ext.status()})
         while True:
@@ -3454,6 +3481,18 @@ async def ws_browser_ext(websocket: WebSocket) -> None:
                 await websocket.send_json({"type": "pong", "ts": msg.get("ts")})
             elif mtype == "rpc_result":
                 runtime.browser_ext.resolve_rpc(msg)
+            elif mtype == "ext_log":
+                lvl = str(msg.get("level") or "debug").lower()
+                if lvl not in ("debug", "info", "warn", "error"):
+                    lvl = "debug"
+                ev_name = str(msg.get("event") or "log")[:40]
+                ev_data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+                runtime.session_log.record(
+                    source="browser_ext",
+                    level=lvl,
+                    event=f"ext_{ev_name}",
+                    data=ev_data,
+                )
     except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
         pass
     finally:

@@ -1,17 +1,126 @@
 /**
- * Gemini Live Pill — MV3 Service Worker (v1.1.0)
+ * Gemini Live Pill — MV3 Service Worker (v1.1.1)
  *
  * Maintains an authenticated loopback WebSocket (`ws://127.0.0.1:<port>/ws/browser-ext`)
  * to the local Python bridge so the agent can list/switch tabs, navigate in-place,
  * and execute DOM reads/clicks/types in <100 ms with zero screenshot round-trips.
+ * Includes a bounded sanitized debug ring buffer and exponential reconnect backoff
+ * so offline retries stay quiet and diagnostics flow into the Pill's session debug log.
  */
 
 const DEFAULT_PORT = 8765;
 const ALARM_RECONNECT = 'pill_ext_reconnect';
 const ALARM_PING = 'pill_ext_ping';
+const LOG_STORAGE_KEY = 'extDebugLogs';
+const MAX_LOG_ENTRIES = 80;
+const RECONNECT_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000];
+const SENSITIVE_KEY_RE = /token|secret|password|auth|key|cookie|pan/i;
 
 let ws = null;
 let connecting = false;
+let failedAttempts = 0;
+let nextRetryAtMs = 0;
+let logBuffer = [];
+let logLoaded = false;
+
+/**
+ * Return the extension manifest version string for telemetry and debug logs.
+ * @returns {string}
+ */
+function getExtVersion() {
+  try {
+    return String(chrome.runtime.getManifest().version || '1.1.1');
+  } catch {
+    return '1.1.1';
+  }
+}
+
+/**
+ * Strip query strings/fragments from HTTP(S) URLs before writing them to logs.
+ * @param {string} raw
+ * @returns {string}
+ */
+function sanitizeLogString(raw) {
+  const s = String(raw || '').slice(0, 220);
+  return s.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+    try {
+      const u = new URL(match);
+      const hasTail = Boolean(u.search || u.hash);
+      return `${u.origin}${u.pathname}${hasTail ? '?[redacted]' : ''}`;
+    } catch {
+      return '[url]';
+    }
+  });
+}
+
+/**
+ * Recursively redact sensitive fields and bound values in an extension log payload.
+ * @param {Record<string, any> | undefined} data
+ * @returns {Record<string, any>}
+ */
+function sanitizeLogData(data) {
+  if (!data || typeof data !== 'object') return {};
+  const out = {};
+  for (const [k, v] of Object.entries(data).slice(0, 12)) {
+    if (SENSITIVE_KEY_RE.test(k)) {
+      out[k] = '[REDACTED]';
+    } else if (typeof v === 'string') {
+      out[k] = sanitizeLogString(v);
+    } else if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
+      out[k] = v;
+    } else {
+      out[k] = sanitizeLogString(String(v));
+    }
+  }
+  return out;
+}
+
+/**
+ * Load persisted extension debug logs from `chrome.storage.local` once per SW wakeup.
+ * @returns {Promise<Array<object>>}
+ */
+async function ensureLogLoaded() {
+  if (logLoaded) return logBuffer;
+  try {
+    const saved = await chrome.storage.local.get([LOG_STORAGE_KEY]);
+    if (Array.isArray(saved[LOG_STORAGE_KEY])) {
+      logBuffer = saved[LOG_STORAGE_KEY].slice(-MAX_LOG_ENTRIES);
+    }
+  } catch {}
+  logLoaded = true;
+  return logBuffer;
+}
+
+/**
+ * Record a sanitized lifecycle/RPC log entry in the local ring buffer and forward it
+ * to the bridge WebSocket when connected.
+ * @param {'debug' | 'info' | 'warn' | 'error'} level
+ * @param {string} event
+ * @param {Record<string, any>} [data]
+ * @returns {Promise<void>}
+ */
+async function recordExtLog(level, event, data) {
+  await ensureLogLoaded();
+  const safeLevel = ['debug', 'info', 'warn', 'error'].includes(level) ? level : 'info';
+  const entry = {
+    ts: new Date().toISOString(),
+    level: safeLevel,
+    event: String(event || 'event').slice(0, 48),
+    data: sanitizeLogData(data),
+  };
+  logBuffer.push(entry);
+  if (logBuffer.length > MAX_LOG_ENTRIES) {
+    logBuffer = logBuffer.slice(-MAX_LOG_ENTRIES);
+  }
+  try {
+    await chrome.storage.local.set({ [LOG_STORAGE_KEY]: logBuffer });
+  } catch {}
+  if (ws && ws.readyState === WebSocket.OPEN && event !== 'ext_log') {
+    try {
+      ws.send(JSON.stringify({ type: 'ext_log', ...entry }));
+    } catch {}
+  }
+}
 
 /**
  * Detect browser brand from userAgent for status display.
@@ -81,10 +190,16 @@ async function focusBrowserWindow(windowId) {
     const win = await chrome.windows.get(windowId);
     if (win && win.state === 'minimized') {
       await chrome.windows.update(windowId, { state: 'normal', focused: true });
+      void recordExtLog('debug', 'focus_window', { window_id: windowId, prev_state: 'minimized', next_state: 'normal' });
       return;
     }
     await chrome.windows.update(windowId, { focused: true });
-  } catch {
+    void recordExtLog('debug', 'focus_window', { window_id: windowId, prev_state: win?.state || 'unknown' });
+  } catch (err) {
+    void recordExtLog('warn', 'focus_window_error', {
+      window_id: windowId,
+      error: err instanceof Error ? err.message : String(err),
+    });
     try {
       await chrome.windows.update(windowId, { focused: true });
     } catch {}
@@ -265,10 +380,15 @@ async function handleRpc(msg) {
 }
 
 /**
- * Establish the authenticated loopback WebSocket to the Python bridge.
+ * Establish the authenticated loopback WebSocket to the Python bridge with backoff.
+ * @param {{ force?: boolean }} [opts]
  */
-async function connect() {
+async function connect(opts = {}) {
+  const force = Boolean(opts.force);
   if (connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
+    return;
+  }
+  if (!force && Date.now() < nextRetryAtMs) {
     return;
   }
   const { port, token } = await getConfig();
@@ -277,20 +397,30 @@ async function connect() {
     return;
   }
   connecting = true;
+  let opened = false;
   try {
     const sock = new WebSocket(`ws://127.0.0.1:${port}/ws/browser-ext`);
     ws = sock;
 
     sock.addEventListener('open', async () => {
       connecting = false;
+      opened = true;
+      failedAttempts = 0;
+      nextRetryAtMs = 0;
+      await ensureLogLoaded();
       const tabs = await chrome.tabs.query({}).catch(() => []);
+      const tabCount = tabs.filter((t) => !t.incognito).length;
+      const extVersion = getExtVersion();
       sendJson({
         type: 'hello',
         token,
         browser: detectBrowserBrand(),
-        tab_count: tabs.filter((t) => !t.incognito).length,
+        tab_count: tabCount,
+        ext_version: extVersion,
+        recent_logs: logBuffer.slice(-20),
       });
-      await chrome.storage.local.set({ connStatus: 'connected', lastConnectedAt: Date.now() });
+      await chrome.storage.local.set({ connStatus: 'connected', lastConnectedAt: Date.now(), lastError: '' });
+      void recordExtLog('info', 'ws_open', { port, tab_count: tabCount, ext_version: extVersion });
     });
 
     sock.addEventListener('message', async (event) => {
@@ -302,29 +432,63 @@ async function connect() {
       }
       if (msg.type === 'pong' || msg.type === 'hello_ack') {
         if (msg.type === 'hello_ack' && msg.ok === false) {
-          await chrome.storage.local.set({ connStatus: 'auth_failed' });
+          await chrome.storage.local.set({ connStatus: 'auth_failed', lastError: String(msg.error || 'auth_failed') });
+          void recordExtLog('warn', 'ws_auth_failed', { error: String(msg.error || 'invalid_token') });
           sock.close();
+        } else if (msg.type === 'hello_ack') {
+          void recordExtLog('info', 'ws_hello_ack', { bridge_version: String(msg.version || '') });
         }
         return;
       }
       if (msg.type === 'rpc' && msg.id) {
+        const startedAt = Date.now();
         try {
           const result = await handleRpc(msg);
           sendJson({ type: 'rpc_result', id: msg.id, ...result });
+          void recordExtLog(result?.ok === false ? 'warn' : 'debug', 'rpc_done', {
+            op: String(msg.op || ''),
+            ok: Boolean(result?.ok !== false),
+            tab_id: result?.tab_id ?? null,
+            window_id: result?.window_id ?? null,
+            ms: Date.now() - startedAt,
+            ...(result?.error ? { error: String(result.error) } : {}),
+          });
         } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
           sendJson({
             type: 'rpc_result',
             id: msg.id,
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: errMsg,
+          });
+          void recordExtLog('error', 'rpc_error', {
+            op: String(msg.op || ''),
+            error: errMsg,
+            ms: Date.now() - startedAt,
           });
         }
       }
     });
 
-    sock.addEventListener('close', async () => {
+    sock.addEventListener('close', async (event) => {
       connecting = false;
       if (ws === sock) ws = null;
+      if (!opened) {
+        const delayMs = RECONNECT_BACKOFF_MS[Math.min(failedAttempts, RECONNECT_BACKOFF_MS.length - 1)];
+        failedAttempts += 1;
+        nextRetryAtMs = Date.now() + delayMs;
+        await chrome.storage.local.set({
+          lastError: `Bridge offline (port ${port}); next retry in ${Math.round(delayMs / 1000)}s`,
+        });
+        void recordExtLog('debug', 'bridge_offline', {
+          port,
+          attempt: failedAttempts,
+          retry_in_s: Math.round(delayMs / 1000),
+          code: event?.code ?? null,
+        });
+      } else {
+        void recordExtLog('info', 'ws_close', { port, code: event?.code ?? null });
+      }
       const cur = await chrome.storage.local.get(['connStatus']);
       if (cur.connStatus !== 'auth_failed') {
         await chrome.storage.local.set({ connStatus: 'disconnected' });
@@ -334,19 +498,25 @@ async function connect() {
     sock.addEventListener('error', () => {
       connecting = false;
     });
-  } catch {
+  } catch (err) {
     connecting = false;
+    void recordExtLog('warn', 'ws_connect_throw', {
+      port,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create(ALARM_RECONNECT, { periodInMinutes: 0.5 });
   chrome.alarms.create(ALARM_PING, { periodInMinutes: 0.33 });
-  void connect();
+  void recordExtLog('info', 'ext_installed', { ext_version: getExtVersion(), browser: detectBrowserBrand() });
+  void connect({ force: true });
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  void connect();
+  void recordExtLog('info', 'ext_startup', { ext_version: getExtVersion(), browser: detectBrowserBrand() });
+  void connect({ force: true });
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -359,16 +529,31 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'reconnect') {
+    failedAttempts = 0;
+    nextRetryAtMs = 0;
     if (ws) {
       try {
         ws.close();
       } catch {}
       ws = null;
     }
-    void connect().then(() => sendResponse({ ok: true }));
+    void connect({ force: true }).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (msg?.type === 'get_logs') {
+    void ensureLogLoaded().then((logs) =>
+      sendResponse({ ok: true, ext_version: getExtVersion(), browser: detectBrowserBrand(), logs })
+    );
+    return true;
+  }
+  if (msg?.type === 'clear_logs') {
+    logBuffer = [];
+    logLoaded = true;
+    void chrome.storage.local.set({ [LOG_STORAGE_KEY]: [] }).then(() => sendResponse({ ok: true }));
     return true;
   }
   return false;
 });
 
+void recordExtLog('debug', 'sw_boot', { ext_version: getExtVersion(), browser: detectBrowserBrand() });
 void connect();
