@@ -374,6 +374,7 @@ export interface RoutineStep {
     | 'web_search'
     | 'browser_switch_tab'
     | 'browser_act'
+    | 'media_control'
     | 'click_ui_element'
     | 'uia_set_value'
     | 'keyboard_hotkey'

@@ -230,10 +230,10 @@ def scrub_debug_string(
         cleaned = _KEY_EXTRA_SCRUB_RE.sub("[REDACTED_SECRET]", cleaned)
         redactions += 1
 
-    if detect_secret_reason(cleaned) == "payment_pan":
-        cleaned = re.sub(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)", "[REDACTED_PAN]", cleaned)
+    if key.lower() not in {"request_id", "run_id", "session_id", "tab_id", "window_id", "confirm_id"} and detect_secret_reason(cleaned) == "payment_card_pan":
+        cleaned = re.sub(r"(?<![A-Za-z0-9_])(?:\d[ -]?){13,19}(?![A-Za-z0-9_])", "[REDACTED_PAN]", cleaned)
         redactions += 1
-    elif detect_secret_reason(cleaned) is not None:
+    elif key.lower() not in {"request_id", "run_id", "session_id", "tab_id", "window_id", "confirm_id"} and detect_secret_reason(cleaned) is not None:
         cleaned_after = scrub_sensitive_text(cleaned, extra_secrets=extra_secrets, max_len=max_len)
         if cleaned_after != cleaned or detect_secret_reason(cleaned_after) is not None:
             redactions += 1

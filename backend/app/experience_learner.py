@@ -121,24 +121,34 @@ def sanitize_args_for_memory(args: dict[str, Any] | None) -> dict[str, Any]:
 def _to_routine_step(tool_name: str, args: dict[str, Any], label: str, fallback_goal: str | None = None) -> RoutineStep | None:
     """Map a verified direct tool call into a validated `RoutineStep` when deterministic."""
     t = tool_name.strip().lower()
-    if t in ("launch_app", "focus_window", "open_url", "web_search", "click_ui_element", "uia_set_value", "keyboard_hotkey", "keyboard_type"):
-        return RoutineStep(
-            kind=t,  # type: ignore[arg-type]
-            args=sanitize_args_for_memory(args),
-            label=label[:120],
-            fallback_goal=(fallback_goal[:400] if fallback_goal else None),
-        )
+    if t in ("launch_app", "focus_window", "open_url", "web_search", "media_control", "click_ui_element", "uia_set_value", "keyboard_hotkey", "keyboard_type"):
+        try:
+            return RoutineStep(
+                kind=t,  # type: ignore[arg-type]
+                args=sanitize_args_for_memory(args),
+                label=label[:120],
+                fallback_goal=(fallback_goal[:400] if fallback_goal else None),
+            )
+        except Exception:
+            return None
     if t == "browser_tabs" and args.get("action") == "switch":
+        clean_bt = sanitize_args_for_memory({k: v for k, v in args.items() if k not in ("action", "tab_id")})
+        if not clean_bt.get("query"):
+            return None
         return RoutineStep(
             kind="browser_switch_tab",
-            args=sanitize_args_for_memory({k: v for k, v in args.items() if k != "action"}),
+            args=clean_bt,
             label=label[:120],
             fallback_goal=(fallback_goal[:400] if fallback_goal else None),
         )
     if t == "browser_act":
+        clean_ba = sanitize_args_for_memory({k: v for k, v in args.items() if k not in ("tab_id", "ref")})
+        # Never persist ephemeral ref-only clicks (e.g. ref='e22') that cannot be replayed later.
+        if not (clean_ba.get("target") or clean_ba.get("selector")):
+            return None
         return RoutineStep(
             kind="browser_act",
-            args=sanitize_args_for_memory(args),
+            args=clean_ba,
             label=label[:120],
             fallback_goal=(fallback_goal[:400] if fallback_goal else None),
         )

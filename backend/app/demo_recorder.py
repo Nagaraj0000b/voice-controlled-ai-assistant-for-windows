@@ -926,7 +926,12 @@ class DemoRecorder:
             self._last_keyframe_mono = now
         try:
             if hasattr(self._controller, "screen"):
-                png_bytes, _w, _h = self._controller.screen.capture_png(monitor_index=1, max_width=1024)
+                if hasattr(self._controller.screen, "capture_png_bytes"):
+                    png_bytes, _img, _w, _h, _ms = self._controller.screen.capture_png_bytes(monitor_index=1, max_width=1024)
+                elif hasattr(self._controller.screen, "capture_png"):
+                    png_bytes, _w, _h = self._controller.screen.capture_png(monitor_index=1, max_width=1024)
+                else:
+                    png_bytes = b""
                 if png_bytes:
                     with self._lock:
                         if len(self._keyframes) < 6:
