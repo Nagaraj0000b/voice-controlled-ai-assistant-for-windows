@@ -102,6 +102,8 @@ export type FeedItem =
       kind: 'user' | 'model' | 'system';
       text: string;
       timestamp: string;
+      copyable?: boolean;
+      metaLabel?: string;
     }
   | {
       id: string;

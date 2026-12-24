@@ -16,6 +16,7 @@ import {
   Bug,
   Camera,
   Check,
+  Copy,
   Eraser,
   Eye,
   EyeOff,
@@ -286,9 +287,36 @@ function renderWorkflowIcon(icon: WorkflowMacro['icon']) {
 }
 
 const ConversationRow = memo(function ConversationRow({ item, dashboard, onSteps }: { item: FeedItem; dashboard?: boolean; onSteps?: (runId?: string) => void }) {
+  const [copied, setCopied] = useState(false);
   if (item.kind === 'tool') return <div><RunTrace item={item} />{dashboard && <button type="button" className="dash-text-link" onClick={() => onSteps?.(item.trace?.runId)}>
     {item.trace?.actions?.length ? `${item.trace.actions.length} recorded actions` : 'View steps'} <ChevronRight size={13}/>
   </button>}</div>;
+  if (item.kind === 'model' && item.copyable) {
+    const handleCopy = () => {
+      void navigator.clipboard?.writeText(item.text).then(() => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1600);
+      });
+    };
+    return (
+      <div className="rounded-xl border border-white/[0.08] bg-[#171a21] p-3 text-[12px] text-zinc-100">
+        <div className="mb-2 flex items-center justify-between gap-2 border-b border-white/[0.06] pb-1.5">
+          <span className="font-mono text-[10px] text-zinc-400">
+            {item.metaLabel || 'Deep Think'}
+          </span>
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#0d0f13] px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-white/[0.08]"
+          >
+            {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+        </div>
+        <p className="select-text whitespace-pre-wrap break-words leading-relaxed text-zinc-100">{item.text}</p>
+      </div>
+    );
+  }
   if (dashboard && item.kind !== 'system') return (
     <div className={'dash-message ' + (item.kind === 'user' ? 'dash-user' : 'dash-model')}>
       {item.kind === 'model' && <span className="dash-spark" aria-hidden="true">✦</span>}

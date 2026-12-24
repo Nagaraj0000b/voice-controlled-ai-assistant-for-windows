@@ -512,6 +512,20 @@ class QuickReadScreenArgs(BaseModel):
     monitor_index: int = Field(default=1, ge=1, le=16)
 
 
+class DeepThinkArgs(BaseModel):
+    """Run a high-thinking task on gemini-3.5-flash-lite for long prompts, writing, code, or deep analysis."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(..., min_length=1, max_length=12000)
+    context: str = Field(default="", max_length=16000)
+    include_screen: bool = Field(default=False)
+    include_clipboard: bool = Field(default=False)
+    paste_into_active_app: bool = Field(default=False)
+    press_enter: bool = Field(default=False)
+    monitor_index: int = Field(default=1, ge=1, le=16)
+
+
 class OrganizeWindowsArgs(BaseModel):
     """Deterministically organize visible windows in one fast call with zero screenshots."""
 

@@ -889,7 +889,7 @@ export function App() {
           timeoutMs:
             isComputerUse
               ? 155000
-              : call.name === 'browser_task' || call.name === 'draw_in_canvas'
+              : call.name === 'browser_task' || call.name === 'draw_in_canvas' || call.name === 'deep_think'
                 ? 120000
                 : 20000,
           credentialId: credentialIdRef.current,
@@ -971,12 +971,35 @@ export function App() {
           revealPanel();
         }
 
+        const deepThinkOutput =
+          call.name === 'deep_think' && res.ok && typeof res.data.output === 'string'
+            ? res.data.output.trim()
+            : '';
         updateToolCard(call.id, {
           status: cardStatus,
           executionMs: res.execution_ms,
-          summary: cardSummary,
+          summary:
+            call.name === 'deep_think' && typeof res.data.summary === 'string'
+              ? res.data.summary
+              : cardSummary,
           trace: canonicalTrace,
         });
+        if (deepThinkOutput) {
+          const pastedFlag = res.data.pasted === true;
+          setFeed((prev) => [
+            ...prev,
+            {
+              id: `deep_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              kind: 'model',
+              text: deepThinkOutput,
+              timestamp: nowTimeLabel(),
+              copyable: true,
+              metaLabel: pastedFlag
+                ? 'Deep Think · gemini-3.5-flash-lite (High) · Pasted'
+                : 'Deep Think · gemini-3.5-flash-lite (High)',
+            },
+          ]);
+        }
         sessionDebugLog.record(
           'live',
           canonicalOk ? 'info' : 'error',
@@ -1020,6 +1043,15 @@ export function App() {
               last_verified: canonicalTrace.lastVerified ?? null,
               stopped_reason: canonicalTrace.stoppedReason ?? null,
               ...(canonicalTrace.ok ? {} : { error: res.error || canonicalTrace.summary }),
+            });
+          } else if (call.name === 'deep_think' && deepThinkOutput) {
+            geminiRef.current?.sendToolResponse(call.id, call.name, {
+              ok: true,
+              pasted: res.data.pasted === true,
+              pressed_enter: res.data.pressed_enter === true,
+              output_chars: deepThinkOutput.length,
+              preview: deepThinkOutput.slice(0, 500),
+              note: 'The full output is already displayed in Chat with a Copy button. Give a brief 1-2 sentence spoken confirmation instead of reading the entire text aloud.',
             });
           } else {
             geminiRef.current?.sendToolResponse(call.id, call.name, {

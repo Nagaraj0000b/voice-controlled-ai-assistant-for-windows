@@ -13,7 +13,7 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
     const blocking = buildToolDeclarations('BLOCKING');
     const nonBlocking = buildToolDeclarations('NON_BLOCKING');
     const omitted = buildToolDeclarations('OMIT');
-    expect(blocking.length).toBe(44);
+    expect(blocking.length).toBe(45);
     expect(blocking[0].name).toBe('draw_in_canvas');
     expect(blocking.every((d) => d.behavior === 'BLOCKING')).toBe(true);
     expect(nonBlocking.every((d) => d.behavior === 'NON_BLOCKING')).toBe(true);
@@ -36,6 +36,7 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
       'open_windows_setting',
       'organize_windows',
       'quick_read_screen',
+      'deep_think',
       'computer_use',
       'agent_status',
       'agent_stop',
@@ -74,6 +75,7 @@ describe('toolSchemas v1.0.0 universal harness, memory, and safety validation', 
     expect(validateToolArgs('open_windows_setting', { page: 'evil:cmd' }).ok).toBe(false);
     expect(validateToolArgs('organize_windows', { layout: 'side_by_side' }).ok).toBe(true);
     expect(validateToolArgs('quick_read_screen', { source: 'screen' }).ok).toBe(true);
+    expect(validateToolArgs('deep_think', { prompt: 'Write a detailed system prompt', paste_into_active_app: true }).ok).toBe(true);
     const prompt = buildSystemInstruction({
       activeMonitorIndex: 2,
       languageMode: 'auto',
