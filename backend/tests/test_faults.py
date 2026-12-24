@@ -89,6 +89,8 @@ def test_cancel_during_slow_http_prediction_releases_lease_fast() -> None:
 
     cancel_ev = threading.Event()
     agent = ComputerUseAgent(ctrl)
+    agent._gather_ui_context_hint = MagicMock(return_value=("", None))  # type: ignore[method-assign]
+    agent._ensure_goal_target_window_visible = MagicMock(return_value=None)  # type: ignore[method-assign]
 
     def _trigger_cancel() -> None:
         started_http.wait(timeout=2.0)

@@ -233,6 +233,7 @@ def test_truncated_chrome_title_matches_and_request_id_not_redacted_as_pan() -> 
 
     req_id = "t_1798107408815_upekg"
     assert detect_secret_reason(req_id) is None
-    sanitized, _ = sanitize_debug_value({"request_id": req_id, "card": "4111 1111 1111 1111"})
+    sanitized, _ = sanitize_debug_value({"request_id": req_id, "card": "4111 1111 1111 1111", "note": "paid 4111 1111 1111 1111"})
     assert sanitized["request_id"] == req_id
-    assert sanitized["card"] == "[REDACTED_PAN]"
+    assert sanitized["card"] == "[REDACTED]"
+    assert sanitized["note"] == "paid [REDACTED_PAN]"
