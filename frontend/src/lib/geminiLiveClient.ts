@@ -537,7 +537,8 @@ export class GeminiLiveController {
         this.session.sendToolResponse({
           functionResponses: [{ id: item.id, name: item.name, response: item.response }],
         });
-      } catch {
+      } catch (err) {
+        console.warn('[GeminiLiveClient] Failed to flush queued tool response:', item.name, err);
         break;
       }
     }

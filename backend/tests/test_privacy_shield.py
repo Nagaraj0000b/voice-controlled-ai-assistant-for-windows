@@ -171,3 +171,21 @@ def test_dashboard_always_masked_from_agent_without_triggering_pause_or_badge() 
     img3 = Image.new("RGB", (1000, 600), (180, 190, 200))
     shield_occluded.redact_image(img3, _mon())
     assert img3.getpixel((700, 300)) == (180, 190, 200)
+
+
+def test_privacy_shield_is_window_blocked_matches_processes_and_incognito() -> None:
+    shield = PrivacyShield(config=PrivacyShieldConfig(enabled=True, mask_incognito_windows=True))
+    blocked, reason = shield.is_window_blocked("bitwarden.exe", "Bitwarden Vault")
+    assert blocked is True
+    assert reason == "blocked_process:bitwarden.exe"
+
+    blocked_inc, reason_inc = shield.is_window_blocked("chrome.exe", "New Tab - Incognito")
+    assert blocked_inc is True
+    assert reason_inc == "blocked_title:incognito"
+
+    ok_blocked, ok_reason = shield.is_window_blocked("chrome.exe", "YouTube Music - Google Chrome")
+    assert ok_blocked is False
+    assert ok_reason is None
+
+    shield_no_inc = PrivacyShield(config=PrivacyShieldConfig(enabled=True, mask_incognito_windows=False))
+    assert shield_no_inc.is_window_blocked("chrome.exe", "New Tab - Incognito") == (False, None)

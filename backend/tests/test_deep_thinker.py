@@ -98,3 +98,27 @@ def test_deep_think_paste_into_active_app_without_pressing_enter_by_default() ->
     # Clipboard content was included in prompt sent to Gemini
     sent_parts = fake_client.models.calls[0]["contents"][0].parts
     assert "Existing clipboard notes" in sent_parts[0].text
+
+
+def test_deep_think_unpacks_five_tuple_capture_png_bytes() -> None:
+    fake_client = _FakeClient("Analyzed screen.")
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload"
+
+    class _FakeScreen:
+        def capture_png_bytes(self, *, monitor_index: int = 1) -> tuple[bytes, object, int, int, float]:
+            assert monitor_index == 1
+            return (png_bytes, None, 1280, 720, 4.2)
+
+    res = run_deep_think(
+        prompt="Explain what is on my screen.",
+        include_screen=True,
+        screen_service=_FakeScreen(),
+        client=fake_client,  # type: ignore[arg-type]
+    )
+
+    assert res["ok"] is True
+    sent_parts = fake_client.models.calls[0]["contents"][0].parts
+    assert len(sent_parts) == 2
+    assert sent_parts[1].inline_data is not None
+    assert sent_parts[1].inline_data.data == png_bytes
+    assert sent_parts[1].inline_data.mime_type == "image/png"

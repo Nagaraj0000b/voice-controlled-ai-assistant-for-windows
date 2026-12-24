@@ -10,6 +10,7 @@ and `BrowserExtensionBridge` with zero LLM round-trips, enforcing:
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
@@ -36,6 +37,8 @@ from .schemas import (
 )
 from .win32_controller import Win32Controller
 
+
+logger = logging.getLogger(__name__)
 
 _PARAM_PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 
@@ -681,8 +684,8 @@ class RoutineRunner:
                     png_bytes, _img, _w, _h, _ms = self._controller.screen.capture_png_bytes(monitor_index=1, max_width=1280)
                 hwnd = int(self._controller._get_active_hwnd() or 0)
                 win_title = str(self._controller._get_window_title(hwnd) or "") if hwnd else ""
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("routine_runner: visual verification capture failed for '%s': %s", routine.name, exc)
             judge_callable = visual_judge_fn or verify_goal_with_visual_judge
             goal_desc = routine.name + (f" (params={resolved_params})" if resolved_params else "")
             judgment = judge_callable(

@@ -17,6 +17,7 @@ Privacy & Security Guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 import queue
 import re
 import threading
@@ -39,6 +40,8 @@ from .memory_store import (
     detect_secret_reason,
 )
 from .outcomes import scrub_sensitive_text
+
+logger = logging.getLogger(__name__)
 
 DEMO_COMPILER_MODEL = "gemini-3.5-flash-lite"
 
@@ -837,7 +840,8 @@ class DemoRecorder:
                 break
             try:
                 self._handle_raw_event(raw)
-            except Exception:
+            except Exception as exc:
+                logger.warning("demo_recorder: failed to process raw event: %s", exc)
                 continue
 
     def _snapshot_window_context(self, x: int | None = None, y: int | None = None) -> dict[str, str]:
@@ -866,22 +870,23 @@ class DemoRecorder:
                     proc = win_id.process_name
                     ctx["exe_path"] = win_id.exe_path
                     ctx["aumid"] = win_id.aumid
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("demo_recorder: window identity introspection failed (hwnd=%s): %s", hwnd, exc)
             ctx["process_name"] = proc
             ctx["window_title"] = title
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("demo_recorder: active window query failed: %s", exc)
 
         if self._privacy is not None:
             try:
-                if hasattr(self._privacy, "is_window_blocked") and self._privacy.is_window_blocked(
-                    ctx["process_name"], ctx["window_title"]
-                ):
-                    ctx["blocked"] = "privacy_window"
-                    return ctx
-            except Exception:
-                pass
+                if hasattr(self._privacy, "is_window_blocked"):
+                    win_res = self._privacy.is_window_blocked(ctx["process_name"], ctx["window_title"])
+                    win_blocked = bool(win_res[0]) if isinstance(win_res, tuple) else bool(win_res)
+                    if win_blocked:
+                        ctx["blocked"] = "privacy_window"
+                        return ctx
+            except Exception as exc:
+                logger.warning("demo_recorder: privacy window check failed: %s", exc)
 
         # Active browser URL via Companion Extension when available
         if ctx["process_name"].lower() in _BROWSER_PROCS and self._browser_ext is not None and self._browser_ext.is_connected:
@@ -892,12 +897,15 @@ class DemoRecorder:
                     active_tab = next((t for t in tabs if isinstance(t, dict) and t.get("active")), None)
                     if active_tab and active_tab.get("url"):
                         url_str = str(active_tab["url"])
-                        if self._privacy is not None and hasattr(self._privacy, "is_url_blocked") and self._privacy.is_url_blocked(url_str):
-                            ctx["blocked"] = "privacy_url"
-                            return ctx
+                        if self._privacy is not None and hasattr(self._privacy, "is_url_blocked"):
+                            url_res = self._privacy.is_url_blocked(url_str)
+                            url_blocked = bool(url_res[0]) if isinstance(url_res, tuple) else bool(url_res)
+                            if url_blocked:
+                                ctx["blocked"] = "privacy_url"
+                                return ctx
                         ctx["url"] = url_str
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("demo_recorder: browser tab URL lookup failed: %s", exc)
 
         # UIA hovered element metadata
         try:
@@ -910,8 +918,8 @@ class DemoRecorder:
                     ctx["automation_id"] = str(el.get("automation_id") or "")[:96]
                     if el.get("is_password") is True:
                         ctx["blocked"] = "password_field"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("demo_recorder: cursor UIA lookup failed: %s", exc)
 
         if _is_password_context(ctx["target_name"], ctx["control_type"], ctx["window_title"]):
             ctx["blocked"] = "password_field"
@@ -936,8 +944,8 @@ class DemoRecorder:
                     with self._lock:
                         if len(self._keyframes) < 6:
                             self._keyframes.append(png_bytes)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("demo_recorder: keyframe capture failed: %s", exc)
 
     def _flush_typing_locked(self, *, press_enter: bool) -> None:
         if not self._typing_chars:

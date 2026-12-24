@@ -178,3 +178,49 @@ def test_parameterized_routine_replay_missing_params_and_self_healing(tmp_path: 
     reloaded = store.get_routine(saved.id)
     assert reloaded is not None
     assert reloaded.steps[0].args["name"] == "Search Icon"
+
+
+def test_demo_recorder_snapshot_unpacks_privacy_tuples_and_allows_normal_urls(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    from app.app_catalog import WindowIdentity
+    from app.privacy_shield import PrivacyShield, PrivacyShieldConfig
+
+    store = MemoryStore(db_path=tmp_path / "memory.sqlite3")
+    arbiter = InputArbiter()
+    shield = PrivacyShield(config=PrivacyShieldConfig(enabled=True))
+
+    ctrl = MagicMock()
+    ctrl._get_active_hwnd.return_value = 42
+    ctrl._get_window_title.return_value = "YouTube Music - Google Chrome"
+    ctrl._get_window_pid.return_value = 4242
+    ctrl.get_cursor_info.return_value = {"hovered_element": {"name": "Search", "type": "input"}}
+
+    ext = MagicMock()
+    ext.is_connected = True
+    ext.list_tabs_sync.return_value = {
+        "tabs": [{"id": 1, "active": True, "url": "https://music.youtube.com/"}]
+    }
+
+    recorder = DemoRecorder(controller=ctrl, memory=store, arbiter=arbiter, privacy_shield=shield, browser_ext=ext)
+
+    with patch(
+        "app.demo_recorder.introspect_window_identity",
+        return_value=WindowIdentity(process_name="chrome.exe", exe_path=r"C:\Chrome\chrome.exe", aumid=""),
+    ):
+        ctx_ok = recorder._snapshot_window_context()
+        assert ctx_ok["blocked"] == ""
+        assert ctx_ok["url"] == "https://music.youtube.com/"
+
+        ext.list_tabs_sync.return_value = {
+            "tabs": [{"id": 2, "active": True, "url": "https://vault.bitwarden.com/#/vault"}]
+        }
+        ctx_blocked_url = recorder._snapshot_window_context()
+        assert ctx_blocked_url["blocked"] == "privacy_url"
+
+    with patch(
+        "app.demo_recorder.introspect_window_identity",
+        return_value=WindowIdentity(process_name="bitwarden.exe", exe_path=r"C:\BW\bitwarden.exe", aumid=""),
+    ):
+        ctrl._get_window_title.return_value = "Bitwarden Vault"
+        ctx_blocked_win = recorder._snapshot_window_context()
+        assert ctx_blocked_win["blocked"] == "privacy_window"

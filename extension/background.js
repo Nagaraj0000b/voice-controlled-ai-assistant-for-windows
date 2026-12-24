@@ -665,7 +665,8 @@ async function connect(opts = {}) {
       let msg;
       try {
         msg = JSON.parse(String(event.data));
-      } catch {
+      } catch (err) {
+        void recordExtLog('warn', 'ws_invalid_json', { error: String(err?.message || err) });
         return;
       }
       if (msg.type === 'pong' || msg.type === 'hello_ack') {

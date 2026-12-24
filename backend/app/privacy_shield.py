@@ -371,6 +371,27 @@ class PrivacyShield:
                 return True, f"blocked_domain:{d}"
         return False, None
 
+    def is_window_blocked(self, process_name: str, window_title: str) -> tuple[bool, str | None]:
+        """Return `(True, reason)` if a window matches blocked processes or blocked title keywords."""
+        with self._lock:
+            cfg = self._config
+        if not cfg.enabled:
+            return False, None
+        proc_low = (process_name or "").strip().lower()
+        title_low = (window_title or "").strip().lower()
+        if proc_low:
+            blocked_procs = {p.strip().lower() for p in cfg.blocked_processes if p.strip()}
+            if proc_low in blocked_procs:
+                return True, f"blocked_process:{proc_low}"
+        if title_low:
+            title_keywords = [k.strip().lower() for k in cfg.blocked_title_keywords if k.strip()]
+            if not cfg.mask_incognito_windows:
+                title_keywords = [k for k in title_keywords if k not in ("inprivate", "incognito", "private browsing")]
+            for kw in title_keywords:
+                if kw in title_low:
+                    return True, f"blocked_title:{kw}"
+        return False, None
+
     def _get_password_rects_cached(
         self, hwnd: int, win_rect: tuple[int, int, int, int], monitor: MonitorInfo
     ) -> list[tuple[int, int, int, int]]:

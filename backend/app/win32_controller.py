@@ -1020,6 +1020,13 @@ class Win32Controller:
         user32.GetWindowTextW(hwnd, buf, length + 1)
         return buf.value.strip()
 
+    def _get_window_pid(self, hwnd: int) -> int:
+        if not hwnd:
+            return 0
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+
     def _is_minimized_hwnd(self, hwnd: int) -> bool:
         """Return True when `hwnd` is minimized via either `IsIconic` or `WINDOWPLACEMENT`.
 

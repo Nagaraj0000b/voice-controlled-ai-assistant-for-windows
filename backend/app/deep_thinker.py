@@ -12,6 +12,7 @@ Invariants:
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -19,6 +20,8 @@ from google import genai
 from google.genai import types
 
 from .outcomes import scrub_sensitive_text
+
+logger = logging.getLogger(__name__)
 
 DEEP_THINK_MODEL = "gemini-3.5-flash-lite"
 MAX_CLIPBOARD_CHARS = 32_000
@@ -159,17 +162,18 @@ def run_deep_think(
             clip_text = scrub_sensitive_text(str(clip.get("text", "")))[:MAX_CLIPBOARD_CHARS].strip()
             if clip_text:
                 sections.append(f"Clipboard content:\n{clip_text}")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("deep_think: clipboard read failed: %s", exc)
 
     image_png: bytes | None = None
     if include_screen and screen_service is not None:
         try:
             frame = screen_service.capture_png_bytes(monitor_index=monitor_index)
-            if isinstance(frame, (bytes, bytearray)) and len(frame) > 0:
-                image_png = bytes(frame)
-        except Exception:
-            pass
+            raw_png = frame[0] if isinstance(frame, (tuple, list)) and frame else frame
+            if isinstance(raw_png, (bytes, bytearray)) and len(raw_png) > 0:
+                image_png = bytes(raw_png)
+        except Exception as exc:
+            logger.warning("deep_think: screen capture failed (monitor=%s): %s", monitor_index, exc)
 
     full_prompt = "\n\n".join(sections)
     sys_inst = _build_system_instruction(memory_brief, paste_into_active_app=paste_into_active_app)
