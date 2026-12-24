@@ -309,17 +309,24 @@ def test_file_action_resolves_query_path_and_falls_back_to_notepad_and_run_comma
         assert mock_popen2.call_args.args[0] == ["notepad.exe", str(env_file)]
 
 
-def test_demo_recorder_auto_parameterize_preserves_default_value() -> None:
-    """Auto-parameterized teach_task slots keep demonstrated text as default_value so voice replay works without prompts."""
-    from app.demo_recorder import DemoEvent, compile_demonstration_to_routine
+def test_demo_recorder_fixed_routine_without_auto_parameterize() -> None:
+    """When auto_parameterize=False (fixed routines like 'Play my liked music'), no required input_text slot is created."""
+    from app.demo_recorder import RecordedDemoEvent, compile_events_deterministically
 
-    req = compile_demonstration_to_routine(
+    req = compile_events_deterministically(
         task_name="Play my liked music",
         events=[
-            DemoEvent(kind="type_text", process_name="chrome.exe", window_title="Chrome", target_name="Search", text="YouTube Music", press_enter=True),
+            RecordedDemoEvent(
+                kind="type_text",
+                timestamp_s=0.1,
+                process_name="chrome.exe",
+                window_title="Chrome",
+                target_name="Search",
+                text="YouTube Music",
+                press_enter=True,
+            ),
         ],
-        auto_parameterize=True,
+        auto_parameterize=False,
     )
-    assert len(req.parameters) == 1
-    assert req.parameters[0].default_value == "YouTube Music"
-    assert req.parameters[0].required is False
+    assert req.parameters == []
+    assert req.steps[0].args["text"] == "YouTube Music"

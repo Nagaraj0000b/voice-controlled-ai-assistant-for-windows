@@ -949,7 +949,11 @@ const BASE_TOOL_DECLARATIONS = [
         task_name: { type: 'STRING', description: 'Clear short name for the task being demonstrated.' },
         narration: { type: 'STRING', description: 'Optional spoken explanation from the user describing the goal or step.' },
         trigger_phrases: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional voice phrases to trigger this task later.' },
-        auto_parameterize: { type: 'BOOLEAN', description: 'Default true: turn non-sensitive typed text into reusable {{slots}}.' },
+        auto_parameterize: {
+          type: 'BOOLEAN',
+          description:
+            'Set to false for fixed routines with no changing inputs (e.g. "Play my liked music", "Morning setup"); set to true only for reusable parameterized tasks (e.g. "Search for a song").',
+        },
       },
       required: ['action'],
     },

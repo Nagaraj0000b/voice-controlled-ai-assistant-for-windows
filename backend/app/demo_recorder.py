@@ -358,8 +358,8 @@ def compile_events_deterministically(
                     RoutineParameter(
                         name=pname,
                         description=f"Text to enter into {target_field or 'focused field'}"[:160],
-                        default_value=raw_txt[:200],
-                        required=False,
+                        default_value="",
+                        required=True,
                     )
                 )
                 step_text = f"{{{{{pname}}}}}"
@@ -544,21 +544,18 @@ def refine_demo_with_gemini(
             )
         if not compiled_steps:
             return base_request
-        base_defaults = {p.name.lower(): p.default_value for p in base_request.parameters if p.default_value}
-        base_default_list = [p.default_value for p in base_request.parameters if p.default_value]
         compiled_params: list[RoutineParameter] = []
         seen_p: set[str] = set()
-        for idx_p, cp in enumerate(plan.parameters[:12]):
+        for cp in plan.parameters[:12]:
             clean_p = re.sub(r"[^a-zA-Z0-9_]+", "_", cp.name.strip()).strip("_").lower()[:48]
             if clean_p and clean_p not in seen_p:
                 seen_p.add(clean_p)
-                default_val = base_defaults.get(clean_p) or (base_default_list[idx_p] if idx_p < len(base_default_list) else "")
                 compiled_params.append(
                     RoutineParameter(
                         name=clean_p,
                         description=scrub_sensitive_text(cp.description, max_len=160),
-                        default_value=default_val,
-                        required=False if default_val else bool(cp.required),
+                        default_value="",
+                        required=bool(cp.required),
                     )
                 )
         icon = plan.icon if plan.icon in valid_icons else base_request.icon

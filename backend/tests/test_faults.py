@@ -92,17 +92,20 @@ def test_cancel_during_slow_http_prediction_releases_lease_fast() -> None:
     agent._gather_ui_context_hint = MagicMock(return_value=("", None))  # type: ignore[method-assign]
     agent._ensure_goal_target_window_visible = MagicMock(return_value=None)  # type: ignore[method-assign]
 
+    cancel_t0: list[float] = []
+
     def _trigger_cancel() -> None:
-        started_http.wait(timeout=2.0)
+        started_http.wait(timeout=5.0)
+        cancel_t0.append(time.perf_counter())
         cancel_ev.set()
 
     t_cancel = threading.Thread(target=_trigger_cancel, daemon=True)
     t_cancel.start()
 
-    t0 = time.perf_counter()
     with patch("app.providers.generate_cu.genai.Client", return_value=fake_client):
         res = agent.run(goal="Draw house", api_key="AIzaSyTestCancelKey123456", cancel_event=cancel_ev)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert cancel_t0, "HTTP prediction never started before cancel"
+    elapsed_ms = (time.perf_counter() - cancel_t0[0]) * 1000.0
 
     assert res.state == "cancelled" and res.stopped_reason == "cancelled"
     assert elapsed_ms < 500.0, f"Cancel during HTTP wait took too long: {elapsed_ms:.1f}ms"
