@@ -279,3 +279,47 @@ def test_routine_runner_synthesizes_cu_fallback_for_generic_browser_act_target(t
     assert ext.dom_act_sync.call_count == 2
     cu.run.assert_called_once()
     assert "First available item" in cu.run.call_args.kwargs["goal"]
+
+
+def test_file_action_resolves_query_path_and_falls_back_to_notepad_and_run_command_detaches_gui(tmp_path) -> None:
+    """file_action resolves file path passed via query and falls back to Notepad; run_command detaches GUI apps."""
+    from unittest.mock import patch
+    from app.schemas import FileActionArgs, RunCommandArgs
+    from app.win32_controller import Win32Controller
+
+    env_file = tmp_path / "nvidia.env"
+    env_file.write_text("NVIDIA_API_KEY=\n", encoding="utf-8")
+
+    ctrl = Win32Controller()
+    ctrl.list_windows = MagicMock(return_value=[])  # type: ignore[method-assign]
+    ctrl._wait_for_opened_file_window = MagicMock(return_value=None)  # type: ignore[method-assign]
+
+    with patch("os.startfile", side_effect=OSError("No app associated")), patch("subprocess.Popen") as mock_popen:
+        res = ctrl.file_action(FileActionArgs(action="open_file", query=str(env_file)))
+        assert res["opened_file"] == str(env_file)
+        assert res["opened_with"] == "notepad.exe"
+        mock_popen.assert_called_once()
+        assert mock_popen.call_args.args[0] == ["notepad.exe", str(env_file)]
+
+    with patch("subprocess.Popen") as mock_popen2:
+        rc_res = ctrl.run_command(RunCommandArgs(command=f'notepad.exe "{env_file}"'))
+        assert rc_res["exit_code"] == 0
+        assert rc_res["launched"] is True
+        mock_popen2.assert_called_once()
+        assert mock_popen2.call_args.args[0] == ["notepad.exe", str(env_file)]
+
+
+def test_demo_recorder_auto_parameterize_preserves_default_value() -> None:
+    """Auto-parameterized teach_task slots keep demonstrated text as default_value so voice replay works without prompts."""
+    from app.demo_recorder import DemoEvent, compile_demonstration_to_routine
+
+    req = compile_demonstration_to_routine(
+        task_name="Play my liked music",
+        events=[
+            DemoEvent(kind="type_text", process_name="chrome.exe", window_title="Chrome", target_name="Search", text="YouTube Music", press_enter=True),
+        ],
+        auto_parameterize=True,
+    )
+    assert len(req.parameters) == 1
+    assert req.parameters[0].default_value == "YouTube Music"
+    assert req.parameters[0].required is False

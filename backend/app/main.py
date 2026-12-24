@@ -2373,7 +2373,7 @@ class BridgeRuntime:
                     data = {"routines": [r.model_dump() for r in items], "count": len(items)}
                 elif parsed_rm.action == "save":
                     if not parsed_rm.name or not parsed_rm.steps:
-                        raise ValueError("Both 'name' and at least one step in 'steps' are required for routine_manage(action='save').")
+                        raise ValueError("Both 'name' and at least one step in 'steps' are required for routine_manage(action='save') (or use action='save_last_process' to save recent verified steps).")
                     validated_steps = [RoutineStep.model_validate(s) for s in parsed_rm.steps]
                     validated_params = [RoutineParameter.model_validate(p) for p in parsed_rm.parameters]
                     saved_r, err_r = self.memory.upsert_routine(
@@ -3035,7 +3035,10 @@ class BridgeRuntime:
                 GetSystemInfoArgs.model_validate(raw_args)
                 data = self.controller.get_system_info()
             elif name == "run_command":
-                data = self.controller.run_command(RunCommandArgs.model_validate(raw_args))
+                data = self.controller.run_command(
+                    RunCommandArgs.model_validate(raw_args),
+                    cancel_event=lease.cancel_event if lease else None,
+                )
             elif name == "system_power":
                 data = self.controller.system_power(SystemPowerArgs.model_validate(raw_args))
             else:

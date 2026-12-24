@@ -3732,6 +3732,15 @@ class Win32Controller:
     def file_action(self, args: FileActionArgs) -> dict[str, Any]:
         """Open user folders, search files in user directories, or launch a file."""
         target = resolve_user_folder(args.path_or_alias)
+        # If caller passed a file/folder path in `query` while leaving `path_or_alias` at its default,
+        # resolve `query` directly instead of failing with 'File not found: Downloads'.
+        if args.action in ("open_file", "open_folder") and args.query:
+            q_candidate = resolve_user_folder(args.query)
+            if args.action == "open_file" and (not target.is_file()) and q_candidate.is_file():
+                target = q_candidate
+            elif args.action == "open_folder" and (not target.is_dir()) and q_candidate.is_dir():
+                target = q_candidate
+
         if args.action == "open_folder":
             if not target.exists():
                 raise ValueError(f"Folder not found: {target}")
@@ -3758,10 +3767,24 @@ class Win32Controller:
                 raise ValueError(f"File not found: {target}")
             before_windows = self.list_windows(ListWindowsArgs(max_results=50))
             before_hwnds = {w.hwnd for w in before_windows}
-            os.startfile(str(target))  # type: ignore[attr-defined]
+            opened_with = "default"
+            try:
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            except OSError:
+                # Fallback to Notepad for unassociated text/config files (e.g. .env, .toml, .ini).
+                subprocess.Popen(
+                    ["notepad.exe", str(target)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    shell=False,
+                    close_fds=True,
+                )
+                opened_with = "notepad.exe"
             focused_win = self._wait_for_opened_file_window(before_hwnds, target.stem, timeout_s=2.0)
             return {
                 "opened_file": str(target),
+                "opened_with": opened_with,
                 **({"focused_window": focused_win.title} if focused_win is not None else {}),
             }
 
@@ -3944,19 +3967,115 @@ class Win32Controller:
             ],
         }
 
-    def run_command(self, args: RunCommandArgs) -> dict[str, Any]:
-        """Execute a user-approved PowerShell command safely with timeout and output caps."""
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", args.command],
-            capture_output=True,
+    def run_command(
+        self,
+        args: RunCommandArgs,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Execute a user-approved PowerShell command safely with tree-kill timeout, cancel support, and GUI detach."""
+        import shlex
+
+        cmd_str = args.command.strip()
+        # Direct standalone GUI app launches (e.g. `notepad.exe "C:\..."`) must run detached;
+        # running them synchronously inside PowerShell with captured pipes blocks until the user closes the app.
+        if not any(op in cmd_str for op in (";", "|", "&", ">", "<", "`", "$", "\n")):
+            try:
+                parts = shlex.split(cmd_str, posix=False)
+            except ValueError:
+                parts = []
+            if parts:
+                exe_low = parts[0].strip("\"'").lower()
+                gui_exes = {
+                    "notepad", "notepad.exe", "mspaint", "mspaint.exe",
+                    "explorer", "explorer.exe", "calc", "calc.exe",
+                    "code", "code.exe", "wordpad", "wordpad.exe",
+                }
+                if exe_low in gui_exes:
+                    clean_parts = [p.strip('"') for p in parts]
+                    subprocess.Popen(
+                        clean_parts,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        shell=False,
+                        close_fds=True,
+                    )
+                    return {"exit_code": 0, "stdout": "", "stderr": "", "launched": True}
+
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd_str],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=args.timeout_seconds,
             shell=False,
+            creationflags=create_no_window,
         )
+
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+
+        def _drain(stream: Any, bucket: list[str], limit: int) -> None:
+            if stream is None:
+                return
+            total = 0
+            try:
+                while total < limit:
+                    chunk = stream.read(min(1024, limit - total))
+                    if not chunk:
+                        break
+                    bucket.append(chunk)
+                    total += len(chunk)
+            except Exception:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, 4000), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, 2000), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        def _kill_tree() -> None:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    shell=False,
+                    creationflags=create_no_window,
+                )
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        deadline = time.perf_counter() + float(args.timeout_seconds)
+        while proc.poll() is None:
+            if self._abort_event.is_set() or (cancel_event and cancel_event.is_set()):
+                _kill_tree()
+                raise RuntimeError("Command cancelled.")
+            if time.perf_counter() >= deadline:
+                _kill_tree()
+                raise TimeoutError(f"Command timed out after {args.timeout_seconds}s.")
+            time.sleep(0.05)
+
+        # Wait briefly for pipe drain without hanging if a spawned GUI child inherited stdout/stderr.
+        t_out.join(timeout=0.5)
+        t_err.join(timeout=0.5)
         return {
-            "exit_code": proc.returncode,
-            "stdout": (proc.stdout or "")[:4000],
-            "stderr": (proc.stderr or "")[:2000],
+            "exit_code": int(proc.returncode or 0),
+            "stdout": "".join(out_chunks)[:4000],
+            "stderr": "".join(err_chunks)[:2000],
         }
 
     def system_power(self, args: SystemPowerArgs) -> dict[str, Any]:
