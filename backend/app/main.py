@@ -952,14 +952,14 @@ class BridgeRuntime:
             title_hint=title_hint,
             verify_tab_match=verify_tab_match,
         )
-        # Chrome's Win32 window title lags briefly behind tabs.create/tabs.update/tabs.switch.
-        # Poll briefly before concluding the tab is trapped in a hidden/off-desktop window.
+        # Chrome's Win32 window state/title lags briefly behind tabs.create/tabs.update/tabs.switch
+        # (especially while DWM is un-minimizing an existing Chrome window).
+        # Poll briefly whenever the window isn't ready OR has a title mismatch before concluding
+        # the tab is trapped in a hidden/off-desktop window and adopting it into a new window.
         for _ in range(max(0, settle_retries)):
             if focus_meta.get("window_ready") and not focus_meta.get("tab_window_mismatch"):
                 return focus_meta
-            if not focus_meta.get("tab_window_mismatch"):
-                break
-            time.sleep(0.12)
+            time.sleep(0.15)
             focus_meta = self._extension_focus_status(
                 preferred_browser,
                 url_hint=url_hint,

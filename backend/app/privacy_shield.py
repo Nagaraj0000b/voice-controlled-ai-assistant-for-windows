@@ -318,6 +318,8 @@ class PrivacyShield:
         self._pw_cache_key: tuple[int, tuple[int, int, int, int], int] | None = None
         self._pw_cache_at: float = 0.0
         self._pw_cache_rects: list[tuple[int, int, int, int]] = []
+        self._private_win_cache: dict[int, tuple[float, bool]] = {}
+        self._private_win_ttl_s: float = 10.0
         self._last_report = RedactionReport()
         self._last_update_ts: float = 0.0
 
@@ -336,6 +338,7 @@ class PrivacyShield:
         with self._lock:
             self._config = config.model_copy(deep=True)
             self._pw_cache_key = None
+            self._private_win_cache.clear()
             return self._config.model_copy(deep=True)
 
     def status(self) -> dict[str, object]:
@@ -413,6 +416,28 @@ class PrivacyShield:
             self._pw_cache_rects = list(rects)
         return rects
 
+    def _is_private_browser_window_cached(self, hwnd: int, proc_low: str) -> bool:
+        """Detect Incognito/InPrivate browser windows via UIA with a 10s per-HWND cache."""
+        if not hwnd or proc_low not in {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe"}:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            uia = self._uia_engine
+            cached = self._private_win_cache.get(hwnd)
+            if cached is not None and (now - cached[0]) < self._private_win_ttl_s:
+                return cached[1]
+        if uia is None or not hasattr(uia, "is_private_browser_window"):
+            return False
+        try:
+            is_priv = bool(uia.is_private_browser_window(hwnd))
+        except Exception:
+            is_priv = False
+        with self._lock:
+            if len(self._private_win_cache) > 128:
+                self._private_win_cache.clear()
+            self._private_win_cache[hwnd] = (time.monotonic(), is_priv)
+        return is_priv
+
     def get_redaction_rects(self, monitor: MonitorInfo) -> list[PrivacyRect]:
         """Compute physical screen rectangles to mask on `monitor` with Z-order occlusion awareness."""
         with self._lock:
@@ -455,6 +480,14 @@ class PrivacyShield:
                     if kw in title_low:
                         matched_reason = f"blocked_title:{kw}"
                         break
+                if (
+                    matched_reason is None
+                    and cfg.enabled
+                    and cfg.mask_incognito_windows
+                    and not occluded
+                    and self._is_private_browser_window_cached(hwnd, proc_low)
+                ):
+                    matched_reason = "blocked_title:incognito"
 
             if matched_reason and not occluded:
                 results.append(PrivacyRect(inter[0], inter[1], inter[2], inter[3], matched_reason))

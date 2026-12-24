@@ -3775,10 +3775,13 @@ class Win32Controller:
             before_windows = self.list_windows(ListWindowsArgs(max_results=50))
             before_hwnds = {w.hwnd for w in before_windows}
             opened_with = "default"
-            try:
-                os.startfile(str(target))  # type: ignore[attr-defined]
-            except OSError:
-                # Fallback to Notepad for unassociated text/config files (e.g. .env, .toml, .ini).
+            # Windows 11 os.startfile silently opens the "Select an app" dialog for common unassociated dotfiles.
+            _notepad_direct_exts = {".env", ".gitignore", ".dockerignore", ".editorconfig", ".envrc", ".npmrc"}
+            open_in_notepad = (
+                target.suffix.lower() in _notepad_direct_exts
+                or target.name.lower().startswith(".env")
+            )
+            if open_in_notepad:
                 subprocess.Popen(
                     ["notepad.exe", str(target)],
                     stdin=subprocess.DEVNULL,
@@ -3788,6 +3791,20 @@ class Win32Controller:
                     close_fds=True,
                 )
                 opened_with = "notepad.exe"
+            else:
+                try:
+                    os.startfile(str(target))  # type: ignore[attr-defined]
+                except OSError:
+                    # Fallback to Notepad for unassociated text/config files (e.g. .toml, .ini).
+                    subprocess.Popen(
+                        ["notepad.exe", str(target)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        shell=False,
+                        close_fds=True,
+                    )
+                    opened_with = "notepad.exe"
             focused_win = self._wait_for_opened_file_window(before_hwnds, target.stem, timeout_s=2.0)
             return {
                 "opened_file": str(target),

@@ -928,6 +928,43 @@ def test_ensure_extension_tab_visible_retries_before_adopting() -> None:
     mock_adopt.assert_not_called()
 
 
+def test_ensure_extension_tab_visible_retries_while_minimized_window_restores() -> None:
+    """When a minimized Chrome window is still restoring (`window_ready=False, tab_window_mismatch=False`), retry instead of tearing the tab into a new window."""
+    from app.schemas import WindowInfo
+
+    restored_win = WindowInfo(
+        hwnd=902,
+        title="YouTube Music - Google Chrome",
+        process_name="chrome.exe",
+        pid=601,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+
+    with (
+        patch.object(runtime.controller, "_focus_open_browser", side_effect=[None, restored_win]),
+        patch.object(runtime.browser_ext, "switch_tab_sync") as mock_adopt,
+        patch("app.main.time.sleep", return_value=None),
+    ):
+        meta = runtime._ensure_extension_tab_visible(
+            "chrome",
+            tab_id=5002,
+            url_hint="https://music.youtube.com/",
+            title_hint="YouTube Music",
+            verify_tab_match=True,
+        )
+
+    assert meta["window_ready"] is True
+    assert meta["focus_acquired"] is True
+    assert meta.get("adopted_window") is not True
+    mock_adopt.assert_not_called()
+
+
 def test_launch_window_matches_ignores_own_overlay_windows() -> None:
     """Gemini Live's own Pill/Dashboard windows must never be matched as the launched 'Gemini' app."""
     from app.schemas import WindowInfo

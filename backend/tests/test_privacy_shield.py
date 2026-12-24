@@ -189,3 +189,44 @@ def test_privacy_shield_is_window_blocked_matches_processes_and_incognito() -> N
 
     shield_no_inc = PrivacyShield(config=PrivacyShieldConfig(enabled=True, mask_incognito_windows=False))
     assert shield_no_inc.is_window_blocked("chrome.exe", "New Tab - Incognito") == (False, None)
+
+
+def test_privacy_shield_masks_chrome_incognito_without_incognito_in_title_via_uia() -> None:
+    """Modern Chrome omits 'Incognito' from Win32 titles; UIA badge detection must still mask it and cache."""
+    fake_windows = [
+        (505, "chrome.exe", "compiler - Google Search - Google Chrome", (0, 0, 1000, 600), True),
+    ]
+
+    class _FakeIncognitoUia:
+        def __init__(self) -> None:
+            self.priv_calls = 0
+
+        def find_password_field_rects(self, hwnd: int, monitor: MonitorInfo):
+            return []
+
+        def is_private_browser_window(self, hwnd: int) -> bool:
+            self.priv_calls += 1
+            return hwnd == 505
+
+    uia = _FakeIncognitoUia()
+    shield = PrivacyShield(
+        config=PrivacyShieldConfig(enabled=True, mask_password_fields=True, mask_incognito_windows=True),
+        uia_engine=uia,  # type: ignore[arg-type]
+        window_enumerator=lambda: fake_windows,
+    )
+    img = Image.new("RGB", (1000, 600), (235, 235, 235))
+    rep = shield.redact_image(img, _mon())
+    assert rep.redacted_count == 1
+    assert "blocked_title:incognito" in rep.reasons
+    assert img.getpixel((500, 300)) == (9, 9, 11)
+
+    # Second call within TTL must hit the per-HWND cache (no extra UIA walk)
+    shield.redact_image(img, _mon())
+    assert uia.priv_calls == 1
+
+    # Respects mask_incognito_windows=False
+    shield.update_config(PrivacyShieldConfig(enabled=True, mask_password_fields=False, mask_incognito_windows=False))
+    img2 = Image.new("RGB", (1000, 600), (235, 235, 235))
+    rep2 = shield.redact_image(img2, _mon())
+    assert rep2.redacted_count == 0
+    assert img2.getpixel((500, 300)) == (235, 235, 235)

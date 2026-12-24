@@ -845,3 +845,25 @@ class UIAutomationEngine:
             return rects
         except Exception:
             return []
+
+    def is_private_browser_window(self, hwnd: int) -> bool:
+        """Detect Incognito/InPrivate browser windows via UIA even when Win32 titles omit the badge."""
+        if not hwnd:
+            return False
+        try:
+            _mod, uia = self._get_uia()
+            root = uia.ElementFromHandle(hwnd)
+            if not root:
+                return False
+            root_name = str(getattr(root, "CurrentName", "") or "").lower()
+            if any(tok in root_name for tok in ("incognito", "inprivate", "private browsing")):
+                return True
+            onscreen = uia.CreatePropertyCondition(UIA_IS_OFFSCREEN_PROPERTY_ID, False)
+            for badge_name in ("Incognito", "InPrivate"):
+                name_cond = uia.CreatePropertyCondition(UIA_NAME_PROPERTY_ID, badge_name)
+                cond = uia.CreateAndCondition(name_cond, onscreen)
+                if root.FindFirst(TREE_SCOPE_DESCENDANTS, cond):
+                    return True
+            return False
+        except Exception:
+            return False
