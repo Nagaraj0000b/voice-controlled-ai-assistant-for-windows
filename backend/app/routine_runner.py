@@ -29,6 +29,7 @@ from .schemas import (
     KeyboardHotkeyArgs,
     KeyboardTypeArgs,
     LaunchAppArgs,
+    MediaControlArgs,
     OpenUrlArgs,
     UiaSetValueArgs,
     WebSearchArgs,
@@ -211,7 +212,28 @@ class RoutineRunner:
         except Exception:
             return None
 
-    def _execute_step(self, step: RoutineStep, *, cancel_event: threading.Event | None) -> dict[str, Any]:
+    def _visible_desktop_browser_window(self, preferred_browser: str | None = None) -> Any | None:
+        """Return the top visible, uncloaked browser window on the active desktop, or ``None``."""
+        try:
+            ext_browser = ""
+            if self._browser_ext is not None:
+                ext_browser = str(self._browser_ext.status().get("browser") or "").strip().lower()
+            target_browser = (
+                preferred_browser
+                if preferred_browser and preferred_browser != "default"
+                else (ext_browser if ext_browser in ("chrome", "edge", "brave", "firefox") else "default")
+            )
+            return self._controller._find_open_browser_window(target_browser, allow_any_fallback=True)
+        except Exception:
+            return None
+
+    def _execute_step(
+        self,
+        step: RoutineStep,
+        *,
+        cancel_event: threading.Event | None,
+        active_tab_id: int | None = None,
+    ) -> dict[str, Any]:
         kind = step.kind
         args = dict(step.args or {})
 
@@ -222,7 +244,14 @@ class RoutineRunner:
         if kind == "open_url":
             parsed = OpenUrlArgs.model_validate(args)
             if self._browser_ext is not None and self._browser_ext.is_connected and parsed.url.lower().startswith(("http://", "https://")):
-                ext_res = self._browser_ext.navigate_tab_sync(parsed.url, same_tab=parsed.same_tab)
+                vis_win = self._visible_desktop_browser_window(parsed.browser)
+                vis_title = getattr(vis_win, "title", None)
+                ext_res = self._browser_ext.navigate_tab_sync(
+                    parsed.url,
+                    same_tab=parsed.same_tab,
+                    force_new_window=vis_win is None,
+                    preferred_window_title=vis_title,
+                )
                 if ext_res.get("ok"):
                     focused_title = self._bring_extension_browser_to_front(
                         parsed.browser,
@@ -234,6 +263,8 @@ class RoutineRunner:
                         "url": parsed.url,
                         "same_tab": parsed.same_tab,
                         "via": "extension",
+                        **({"tab_id": ext_res["tab_id"]} if ext_res.get("tab_id") is not None else {}),
+                        **({"window_id": ext_res["window_id"]} if ext_res.get("window_id") is not None else {}),
                         **({"focused_window": focused_title} if focused_title else {}),
                     }
             return self._controller.open_url(parsed)
@@ -250,7 +281,14 @@ class RoutineRunner:
                     "github": f"https://github.com/search?q={q_enc}",
                 }
                 u = urls.get(parsed_ws.engine, urls["google"])
-                ext_res = self._browser_ext.navigate_tab_sync(u, same_tab=True)
+                vis_win = self._visible_desktop_browser_window(parsed_ws.browser)
+                vis_title = getattr(vis_win, "title", None)
+                ext_res = self._browser_ext.navigate_tab_sync(
+                    u,
+                    same_tab=True,
+                    force_new_window=vis_win is None,
+                    preferred_window_title=vis_title,
+                )
                 if ext_res.get("ok"):
                     focused_title = self._bring_extension_browser_to_front(
                         parsed_ws.browser,
@@ -262,6 +300,8 @@ class RoutineRunner:
                         "url": u,
                         "same_tab": True,
                         "via": "extension",
+                        **({"tab_id": ext_res["tab_id"]} if ext_res.get("tab_id") is not None else {}),
+                        **({"window_id": ext_res["window_id"]} if ext_res.get("window_id") is not None else {}),
                         **({"focused_window": focused_title} if focused_title else {}),
                     }
             return self._controller.web_search(parsed_ws)
@@ -287,22 +327,42 @@ class RoutineRunner:
                 raise RuntimeError("Browser Companion Extension is not connected.")
             act = str(args.get("action") or "click")
             op = "dom_click" if act == "click" else "dom_type"
-            res = self._browser_ext.dom_act_sync(
-                op,
-                tab_id=args.get("tab_id"),
-                ref=args.get("ref"),
-                target=args.get("target") or ("search" if act == "search" else None),
-                selector=args.get("selector"),
-                text=args.get("text"),
-                press_enter=True if act == "search" else bool(args.get("press_enter", False)),
-                clear_first=bool(args.get("clear_first", True)),
-            )
+            target_tab_id = args.get("tab_id") if args.get("tab_id") is not None else active_tab_id
+            max_attempts = 10 if (args.get("target") or args.get("selector")) else 1
+            res: dict[str, Any] = {}
+            for attempt in range(max_attempts):
+                res = self._browser_ext.dom_act_sync(
+                    op,
+                    tab_id=target_tab_id,
+                    ref=args.get("ref"),
+                    target=args.get("target") or ("search" if act == "search" else None),
+                    selector=args.get("selector"),
+                    text=args.get("text"),
+                    press_enter=True if act == "search" else bool(args.get("press_enter", False)),
+                    clear_first=bool(args.get("clear_first", True)),
+                )
+                if res.get("ok"):
+                    break
+                err_low = str(res.get("error") or "").lower()
+                is_transient = any(
+                    tok in err_low
+                    for tok in ("not found", "loading", "cannot script", "no element", "receiving end does not exist")
+                )
+                if attempt + 1 >= max_attempts or not is_transient:
+                    break
+                if not self._interruptible_wait(450, cancel_event):
+                    raise RuntimeError("Routine cancelled while waiting for page element.")
             if not res.get("ok"):
                 raise ValueError(str(res.get("error") or "browser_act failed."))
-            focused_title = self._bring_extension_browser_to_front(url_hint=str(res.get("url") or ""))
+            focused_title = self._bring_extension_browser_to_front(
+                url_hint=str(res.get("url") or ""),
+                title_hint=str(res.get("title") or "") or None,
+            )
             if focused_title:
                 res = {**res, "focused_window": focused_title}
             return res
+        if kind == "media_control":
+            return self._controller.media_control(MediaControlArgs.model_validate(args))
         if kind == "click_ui_element":
             return self._controller.click_ui_element(ClickUiElementArgs.model_validate(args))
         if kind == "uia_set_value":
@@ -366,6 +426,7 @@ class RoutineRunner:
         completed_steps = 0
         fallback_used = 0
         healed_steps = 0
+        active_tab_id: int | None = None
 
         for idx, raw_step in enumerate(routine.steps, start=1):
             step = _materialize_step(raw_step, resolved_params)
@@ -472,7 +533,9 @@ class RoutineRunner:
                         raise RuntimeError(cu_out.summary)
                     res_data = cu_out.to_dict()
                 else:
-                    res_data = self._execute_step(step, cancel_event=cancel_event)
+                    res_data = self._execute_step(step, cancel_event=cancel_event, active_tab_id=active_tab_id)
+                    if isinstance(res_data, dict) and isinstance(res_data.get("tab_id"), int):
+                        active_tab_id = res_data["tab_id"]
                 completed_steps += 1
                 step_reports.append(
                     {
@@ -601,7 +664,7 @@ class RoutineRunner:
             win_title = ""
             try:
                 if hasattr(self._controller, "screen"):
-                    png_bytes, _w, _h = self._controller.screen.capture_png(monitor_index=1, max_width=1280)
+                    png_bytes, _img, _w, _h, _ms = self._controller.screen.capture_png_bytes(monitor_index=1, max_width=1280)
                 hwnd = int(self._controller._get_active_hwnd() or 0)
                 win_title = str(self._controller._get_window_title(hwnd) or "") if hwnd else ""
             except Exception:
@@ -617,7 +680,13 @@ class RoutineRunner:
             )
             verification_evidence = judgment.observed_evidence or verification_evidence
             missing_steps_out = list(judgment.missing_steps)
-            if not (judgment.satisfied and judgment.confidence >= 0.72 and not judgment.contradictions):
+            judge_unavailable = (
+                visual_judge_fn is None
+                and fallback_used == 0
+                and not judgment.contradictions
+                and judgment.confidence == 0.0
+            )
+            if not judge_unavailable and not (judgment.satisfied and judgment.confidence >= 0.72 and not judgment.contradictions):
                 elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
                 miss_note = f" Missing: {'; '.join(judgment.missing_steps)}." if judgment.missing_steps else ""
                 summary = f"Routine '{routine.name}' steps ran, but final state was not verified.{miss_note}"

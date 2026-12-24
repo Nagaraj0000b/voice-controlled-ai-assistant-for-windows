@@ -49,6 +49,15 @@ describe('sessionDebugLog', () => {
     expect(clean).toContain('https://example.com/cb?[redacted]');
   });
 
+  it('does not corrupt internal request IDs whose timestamp digits pass Luhn', () => {
+    const reqId = 't_1798107408815_upekg';
+    expect(scrubDebugText(reqId)).toBe(reqId);
+    const data = sanitizeDebugData({ request_id: reqId, note: `req ${reqId} card 4111-1111-1111-1111` });
+    expect(data.request_id).toBe(reqId);
+    expect(data.note).toContain(reqId);
+    expect(data.note).toContain('[REDACTED_PAN]');
+  });
+
   it('redacts sensitive object keys and bounds recursion depth', () => {
     const data = sanitizeDebugData({
       api_key: 'top-secret',

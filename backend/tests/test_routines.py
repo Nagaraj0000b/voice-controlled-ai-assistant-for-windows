@@ -131,3 +131,108 @@ def test_routines_rest_api_round_trip() -> None:
             r_del = client.delete(f"/api/routines/{rid}")
             assert r_del.status_code == 200 and r_del.json()["deleted"] is True
             _ = runtime
+
+
+def test_routine_step_normalizes_flat_args_media_control_and_rejects_empty() -> None:
+    """RoutineStep folds flat args, normalizes media_control aliases, strips ephemeral refs, and rejects empty steps."""
+    import pytest
+
+    s1 = RoutineStep.model_validate({"kind": "open_url", "url": "https://music.youtube.com", "same_tab": True})
+    assert s1.args["url"] == "https://music.youtube.com"
+    assert s1.args["same_tab"] is True
+
+    s2 = RoutineStep.model_validate({"kind": "media_control", "action": "play"})
+    assert s2.args["action"] == "play_pause"
+
+    s3 = RoutineStep.model_validate({"kind": "browser_act", "args": {"action": "click", "target": "Replay Mix", "tab_id": 12345, "ref": "e22"}})
+    assert s3.args["target"] == "Replay Mix"
+    assert "tab_id" not in s3.args
+    assert "ref" not in s3.args
+
+    with pytest.raises(ValueError):
+        RoutineStep.model_validate({"kind": "open_url", "args": {}})
+    with pytest.raises(ValueError):
+        RoutineStep.model_validate({"kind": "browser_act", "args": {}})
+
+
+def test_routine_runner_threads_tab_id_retries_spa_hydration_and_uses_capture_png_bytes(tmp_path) -> None:
+    """RoutineRunner threads tab_id from open_url to browser_act, retries SPA hydration, runs media_control, and calls capture_png_bytes."""
+    from types import SimpleNamespace
+    from app.goal_verifier import VisualGoalJudgment
+
+    store = MemoryStore(db_path=tmp_path / "memory.sqlite3")
+    routine, err = store.upsert_routine(
+        RoutineUpsertRequest(
+            name="Play music",
+            steps=[
+                RoutineStep(kind="open_url", args={"url": "https://music.youtube.com", "same_tab": False}, delay_ms=0, label="Open YTM"),
+                RoutineStep(kind="browser_act", args={"action": "click", "target": "Replay Mix"}, delay_ms=0, label="Click Replay Mix"),
+                RoutineStep(kind="media_control", args={"action": "play_pause"}, delay_ms=0, label="Resume media"),
+            ],
+        )
+    )
+    assert err is None and routine is not None
+
+    ctrl = MagicMock()
+    ctrl._abort_event = threading.Event()
+    ctrl._find_open_browser_window.return_value = SimpleNamespace(title="Active Tab - Google Chrome")
+    ctrl._focus_open_browser.return_value = SimpleNamespace(title="YouTube Music - Google Chrome")
+    ctrl._get_active_hwnd.return_value = 101
+    ctrl._get_window_title.return_value = "YouTube Music - Google Chrome"
+    ctrl.media_control.return_value = {"action": "play_pause", "sent": True}
+    ctrl.screen = MagicMock()
+    ctrl.screen.capture_png_bytes.return_value = (b"\x89PNG\r\n\x1a\nfake", None, 1280, 720, 12.0)
+
+    ext = MagicMock()
+    ext.is_connected = True
+    ext.status.return_value = {"browser": "chrome"}
+    ext.navigate_tab_sync.return_value = {"ok": True, "tab_id": 777, "window_id": 55, "title": "YouTube Music"}
+    ext.dom_act_sync.side_effect = [
+        {"ok": False, "error": "Element matching 'Replay Mix' not found on page."},
+        {"ok": True, "tab_id": 777, "url": "https://music.youtube.com", "title": "YouTube Music"},
+    ]
+
+    captured_pngs: list[bytes] = []
+
+    def _fake_judge(**kwargs) -> VisualGoalJudgment:
+        captured_pngs.append(kwargs["screenshot_png"])
+        return VisualGoalJudgment(satisfied=True, confidence=0.95, observed_evidence="YouTube Music playing Replay Mix.")
+
+    runner = RoutineRunner(controller=ctrl, memory=store, browser_ext=ext)
+    res = runner.run(routine, verify_goal=True, visual_judge_fn=_fake_judge)
+
+    assert res["ok"] is True
+    assert res["completed_steps"] == 3
+    ext.navigate_tab_sync.assert_called_once_with(
+        "https://music.youtube.com",
+        same_tab=False,
+        force_new_window=False,
+        preferred_window_title="Active Tab - Google Chrome",
+    )
+    assert ext.dom_act_sync.call_count == 2
+    assert ext.dom_act_sync.call_args_list[0].kwargs["tab_id"] == 777
+    assert ext.dom_act_sync.call_args_list[1].kwargs["tab_id"] == 777
+    ctrl.media_control.assert_called_once()
+    ctrl.screen.capture_png_bytes.assert_called_once()
+    assert captured_pngs == [b"\x89PNG\r\n\x1a\nfake"]
+
+
+def test_truncated_chrome_title_matches_and_request_id_not_redacted_as_pan() -> None:
+    """Truncated Chrome titles with '…' match their full tab hint; Luhn-valid request_ids are not redacted."""
+    from app.memory_store import detect_secret_reason
+    from app.session_logger import sanitize_debug_value
+
+    assert runtime._window_matches_tab_hint(
+        "NVIDIA/NOCA: Open-source agent for browser and terminal workflo… - Google Chrome",
+        title_hint="NVIDIA/NOCA: Open-source agent for browser and terminal workflows",
+    ) is True
+    assert runtime._window_matches_tab_hint(
+        "YouTube - Google Chrome",
+        title_hint="YouTube Music",
+    ) is False
+
+    req_id = "t_1798107408815_upekg"
+    assert detect_secret_reason(req_id) is None
+    sanitized, _ = sanitize_debug_value({"request_id": req_id, "card": "4111 1111 1111 1111"})
+    assert sanitized["request_id"] == req_id
+    assert sanitized["card"] == "[REDACTED_PAN]"

@@ -791,18 +791,26 @@ class BridgeRuntime:
             norm_hint = self._normalize_tab_base_title(self.controller._strip_browser_title_suffix(raw_hint))
             if norm_win == norm_hint:
                 return True
+            # Chrome truncates long Win32 window titles with an ellipsis ('…' or '...').
+            is_truncated_win = norm_win.endswith(("…", "..."))
+            win_prefix = norm_win.rstrip("….").strip() if is_truncated_win else norm_win
+            if is_truncated_win and len(win_prefix) >= 20 and norm_hint.startswith(win_prefix):
+                return True
             # Prevent single-word brand titles like 'YouTube' from matching distinct sibling apps
             # like 'YouTube Music' (or 'Google' matching 'Google Docs') in either direction.
             hint_words = re.findall(r"[a-z0-9]{2,}", norm_hint)
-            win_words = re.findall(r"[a-z0-9]{2,}", norm_win)
+            win_words = re.findall(r"[a-z0-9]{2,}", win_prefix)
             if len(hint_words) <= 1 or len(win_words) <= 1:
                 return bool(hint_words and win_words and hint_words == win_words)
             if norm_hint in norm_win or norm_win in norm_hint:
                 return True
             stop = {"the", "and", "for", "with", "tab", "page", "google", "chrome", "microsoft", "edge", "brave", "firefox"}
             h_toks = [t for t in hint_words if t not in stop]
+            w_toks = [t for t in win_words if t not in stop]
             w_set = set(win_words)
             if h_toks and all(t in w_set for t in h_toks):
+                return True
+            if is_truncated_win and len(w_toks) >= 2 and all(t in set(hint_words) for t in w_toks[:-1]):
                 return True
             return False
         if url_tokens:
@@ -2487,6 +2495,7 @@ class BridgeRuntime:
             elif name == "teach_task":
                 parsed_tt = TeachTaskArgs.model_validate(raw_args)
                 if parsed_tt.action == "start":
+                    self.process_recorder.clear()
                     data = self.demo_recorder.start(
                         parsed_tt.task_name or "Taught Task",
                         narration=parsed_tt.narration or "",

@@ -226,7 +226,7 @@ export function scrubDebugText(input: unknown, maxLen = 400, key = ''): string {
     )
     .replace(/([?&](?:key|api_key|token|auth|sig|signature|access_token)=)[^&\s]+/gi, '$1[REDACTED]')
     .replace(/(?<![A-Za-z0-9_/.-])[A-Za-z0-9+/_=-]{48,}(?![A-Za-z0-9_/.-])/g, '[REDACTED_BLOB]')
-    .replace(/(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g, (candidate) => {
+    .replace(/(?<![A-Za-z0-9_])(?:\d[ -]?){13,19}(?![A-Za-z0-9_])/g, (candidate) => {
       const digits = candidate.replace(/\D/g, '');
       return passesLuhn(digits) ? '[REDACTED_PAN]' : candidate;
     })

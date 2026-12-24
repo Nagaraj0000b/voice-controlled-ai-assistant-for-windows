@@ -27,7 +27,7 @@ import threading
 from typing import Any, Iterator, Literal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .bridge_auth import default_appdata_dir
 
@@ -93,7 +93,7 @@ _SECRET_REJECT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-_PAN_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+_PAN_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\d[ -]?){13,19}(?![A-Za-z0-9_])")
 
 
 def _passes_luhn(digits: str) -> bool:
@@ -244,6 +244,7 @@ RoutineStepKind = Literal[
     "web_search",
     "browser_switch_tab",
     "browser_act",
+    "media_control",
     "click_ui_element",
     "uia_set_value",
     "keyboard_hotkey",
@@ -251,6 +252,8 @@ RoutineStepKind = Literal[
     "wait",
     "computer_use_step",
 ]
+
+_ROUTINE_STEP_META_KEYS: frozenset[str] = frozenset({"kind", "args", "label", "delay_ms", "optional", "fallback_goal"})
 
 
 class RoutineStep(BaseModel):
@@ -264,6 +267,59 @@ class RoutineStep(BaseModel):
     delay_ms: int = Field(default=150, ge=0, le=10000)
     optional: bool = False
     fallback_goal: str | None = Field(default=None, max_length=400)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_step_payload(cls, raw: Any) -> Any:
+        """Fold flat step-specific keys into ``args`` and strip ephemeral browser IDs."""
+        if not isinstance(raw, dict):
+            return raw
+        data = dict(raw)
+        nested_args = dict(data.get("args")) if isinstance(data.get("args"), dict) else {}
+        for k in list(data.keys()):
+            if k not in _ROUTINE_STEP_META_KEYS:
+                val = data.pop(k)
+                # Avoid clobbering nested args with redundant top-level kind alias (e.g. action='open_url').
+                if k == "action" and str(val).strip().lower() == str(data.get("kind") or "").strip().lower():
+                    continue
+                if k not in nested_args:
+                    nested_args[k] = val
+        kind = str(data.get("kind") or "").strip().lower()
+        if kind == "browser_act":
+            # Ephemeral tab_id / snapshot ref never survive across browser sessions.
+            nested_args.pop("tab_id", None)
+            if nested_args.get("target") or nested_args.get("selector"):
+                nested_args.pop("ref", None)
+            if not nested_args.get("action"):
+                nested_args["action"] = "click"
+        elif kind == "media_control":
+            act = str(nested_args.get("action") or "").strip().lower()
+            if act in ("play", "pause", "resume", "toggle"):
+                nested_args["action"] = "play_pause"
+            elif act in ("next", "skip"):
+                nested_args["action"] = "next_track"
+            elif act in ("prev", "previous", "back"):
+                nested_args["action"] = "prev_track"
+            elif act == "mute":
+                nested_args["action"] = "volume_mute"
+        data["args"] = nested_args
+        return data
+
+    @model_validator(mode="after")
+    def _validate_required_args(self) -> "RoutineStep":
+        """Reject empty/broken routine steps at save time instead of failing silently at runtime."""
+        a = self.args or {}
+        if self.kind == "open_url" and not str(a.get("url") or "").strip():
+            raise ValueError("open_url step requires non-empty args.url")
+        if self.kind == "web_search" and not str(a.get("query") or "").strip():
+            raise ValueError("web_search step requires non-empty args.query")
+        if self.kind == "launch_app" and not str(a.get("target") or "").strip():
+            raise ValueError("launch_app step requires non-empty args.target")
+        if self.kind == "browser_act" and not (a.get("target") or a.get("selector") or a.get("ref")):
+            raise ValueError("browser_act step requires args.target or args.selector")
+        if self.kind == "media_control" and not str(a.get("action") or "").strip():
+            raise ValueError("media_control step requires args.action (e.g. play_pause, next_track, set_volume)")
+        return self
 
 
 class RoutineParameter(BaseModel):
