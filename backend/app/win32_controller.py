@@ -1504,6 +1504,8 @@ class Win32Controller:
         action = args.action
 
         if action == "minimize":
+            if self._is_own_overlay_window(target.title):
+                return {"action": action, "skipped": True, "reason": "protected_self_window", "window": target.title}
             user32.ShowWindow(hwnd, SW_MINIMIZE)
         elif action == "maximize":
             if self._is_minimized_hwnd(hwnd):
@@ -1517,7 +1519,7 @@ class Win32Controller:
         elif action == "minimize_others":
             minimized = 0
             for w in self.list_windows(ListWindowsArgs(max_results=50)):
-                if w.hwnd != hwnd and not w.is_minimized and w.title != "Gemini Live":
+                if w.hwnd != hwnd and not w.is_minimized and not self._is_own_overlay_window(w.title):
                     user32.ShowWindow(w.hwnd, SW_MINIMIZE)
                     minimized += 1
             self._force_foreground(hwnd)

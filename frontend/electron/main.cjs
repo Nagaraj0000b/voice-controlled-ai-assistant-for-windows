@@ -1121,7 +1121,7 @@ function createDashboardWindow() {
   const child = new BrowserWindow({
     ...DASHBOARD_SIZE,
     frame: false, show: false, skipTaskbar: false,
-    movable: false, resizable: false, maximizable: false, fullscreenable: false,
+    movable: false, resizable: false, minimizable: false, maximizable: false, fullscreenable: false,
     backgroundColor: '#182126', title: 'Gemini Live Dashboard',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

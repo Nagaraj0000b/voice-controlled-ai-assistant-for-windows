@@ -863,9 +863,6 @@ export function App() {
       if (isInteractiveAutomation && !activeAutomationRequestRef.current) {
         activeAutomationRequestRef.current = requestId;
         setComputerUseActive(true);
-        if (isElectron && visibleTabRef.current !== null) {
-          void window.pillBridge?.minimizeDashboard();
-        }
       }
 
       try {
