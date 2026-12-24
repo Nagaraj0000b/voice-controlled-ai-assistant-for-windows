@@ -76,6 +76,7 @@ import type {
 import { AgentView } from './AgentView';
 import { BrainTab } from './BrainTab';
 import { DebugLogPanel } from './DebugLogPanel';
+import { MarkdownContent } from './MarkdownContent';
 import { RunTrace } from './RunTrace';
 import { TelemetryHud } from './TelemetryHud';
 import type { DebugBundleOptions } from '../lib/sessionDebugLog';
@@ -313,14 +314,14 @@ const ConversationRow = memo(function ConversationRow({ item, dashboard, onSteps
             {copied ? 'Copied' : 'Copy'}
           </button>
         </div>
-        <p className="select-text whitespace-pre-wrap break-words leading-relaxed text-zinc-100">{item.text}</p>
+        <MarkdownContent text={item.text} />
       </div>
     );
   }
   if (dashboard && item.kind !== 'system') return (
     <div className={'dash-message ' + (item.kind === 'user' ? 'dash-user' : 'dash-model')}>
       {item.kind === 'model' && <span className="dash-spark" aria-hidden="true">✦</span>}
-      <p className="whitespace-pre-wrap break-words">{item.text}</p>
+      {item.kind === 'model' ? <MarkdownContent text={item.text} /> : <p className="whitespace-pre-wrap break-words">{item.text}</p>}
     </div>
   );
   if (item.kind === 'system') {

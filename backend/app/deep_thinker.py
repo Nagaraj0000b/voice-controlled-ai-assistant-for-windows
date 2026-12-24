@@ -25,13 +25,24 @@ MAX_CLIPBOARD_CHARS = 32_000
 DEFAULT_MAX_OUTPUT_TOKENS = 16384
 
 
-def _build_system_instruction(memory_brief: str = "") -> str:
-    base = (
-        "You are a deep-thinking specialist assistant delegated by a fast voice interface. "
-        "Think thoroughly before writing and produce complete, well-structured, high-craft output "
-        "ready for direct use or pasting. Do not truncate, summarize prematurely, or add filler preamble "
-        "like 'Sure, here is your prompt:' — output the finished artifact cleanly."
-    )
+def _build_system_instruction(memory_brief: str = "", *, paste_into_active_app: bool = False) -> str:
+    if paste_into_active_app:
+        base = (
+            "You are a deep-thinking specialist assistant delegated by a fast voice interface. "
+            "Think thoroughly before writing and produce complete, high-craft output ready to be pasted directly "
+            "into the user's active application. Do not add conversational preamble or sign-off (like 'Sure, here is...'). "
+            "Use clean, natural formatting appropriate for direct pasting — avoid raw Markdown clutter (like `###`, `---`, "
+            "or `#### **Heading**`) unless the user explicitly asked for Markdown or code."
+        )
+    else:
+        base = (
+            "You are a deep-thinking specialist assistant delegated by a fast voice interface. "
+            "Think thoroughly before writing and produce complete, well-structured, high-craft output ready for direct use. "
+            "Do not add conversational preamble or filler (like 'Sure, here is...'). "
+            "Format cleanly using standard Markdown: concise headings (`##` or `###` without wrapping headings in `**`), "
+            "clean bullet lists, fenced code blocks with language tags, and tables where helpful. "
+            "Do not insert unnecessary `---` horizontal dividers between every section."
+        )
     brief = (memory_brief or "").strip()
     if brief:
         return f"{base}\n\n<user_memory_and_rules>\n{brief[:2000]}\n</user_memory_and_rules>"
@@ -161,7 +172,7 @@ def run_deep_think(
             pass
 
     full_prompt = "\n\n".join(sections)
-    sys_inst = _build_system_instruction(memory_brief)
+    sys_inst = _build_system_instruction(memory_brief, paste_into_active_app=paste_into_active_app)
 
     output, telemetry = _call_gemini_high_thinking(
         prompt=full_prompt,
