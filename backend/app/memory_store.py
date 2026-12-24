@@ -3364,21 +3364,22 @@ class MemoryStore:
         workflow_lines: list[str] = []
         routines = self.list_routines(limit=6)
         for r in routines:
-            if r.source == "user_demo" or r.parameters:
-                p_txt = (
-                    " params={" + ",".join(p.name for p in r.parameters[:5]) + "}"
-                    if r.parameters
-                    else ""
-                )
-                step_preview = " -> ".join((s.label or s.kind)[:28] for s in r.steps[:5])
-                workflow_lines.append(f"- [TAUGHT:{r.name}{p_txt}] {step_preview}")
+            p_txt = (
+                " params={" + ",".join(p.name for p in r.parameters[:5]) + "}"
+                if r.parameters
+                else ""
+            )
+            triggers = f" triggers={r.trigger_phrases[:2]}" if r.trigger_phrases else ""
+            step_preview = " -> ".join((s.label or s.kind)[:28] for s in r.steps[:5])
+            tag = "TAUGHT" if r.source == "user_demo" else "ROUTINE"
+            workflow_lines.append(f"- [{tag}:{r.name}{p_txt}{triggers}] {step_preview}")
         playbooks = self.search_playbooks(query, app_process=app_process, domain=domain, limit=2)
         for pb in playbooks:
             step_preview = " -> ".join((s.label or s.tool_or_action)[:34] for s in pb.steps[:6])
             tag = "REPLAY" if pb.deterministic_ready else "GUIDE"
             workflow_lines.append(f"- [{tag} conf={pb.confidence:.2f} ok={pb.success_count}] {pb.name}: {step_preview}")
         if workflow_lines:
-            _append_section("[VERIFIED PROCESS / PLAYBOOK]", workflow_lines[:4], min(420, cap - used))
+            _append_section("[VERIFIED PROCESS / PLAYBOOK]", workflow_lines[:6], min(460, cap - used))
 
         mem_ctx = self.recall_for_prompt(query, app_process=app_process, limit=5, max_chars=max(140, cap - used - 32))
         if mem_ctx:

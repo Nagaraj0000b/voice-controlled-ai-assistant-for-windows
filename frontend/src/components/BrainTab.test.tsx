@@ -91,15 +91,14 @@ function makeBaseProps(overrides: Partial<BrainTabProps> = {}): BrainTabProps {
   };
 }
 
-describe('BrainTab component (v1.10.0)', () => {
-  it('renders Teach Mode, sub-tab badges, and parameterized taught routine inputs', () => {
-    const html = renderToStaticMarkup(<BrainTab {...makeBaseProps()} />);
-    expect(html).toContain('Show-Once Teach Mode');
-    expect(html).toContain('Start Teaching (Show Once)');
-    expect(html).toContain('Apps Map');
-    expect(html).toContain('Logs &amp; Rules');
+describe('BrainTab component (v1.13.0)', () => {
+  it('renders clean Routines view with Saved/Detected tabs and parameterized routine inputs', () => {
+    const html = renderToStaticMarkup(<BrainTab {...makeBaseProps({ section: 'routines' })} />);
+    expect(html).toContain('Routines');
+    expect(html).toContain('New routine');
+    expect(html).toContain('Saved');
+    expect(html).toContain('Detected');
     expect(html).toContain('Play Song on Spotify');
-    expect(html).toContain('TAUGHT');
     expect(html).toContain('{{search_query}}');
   });
 
@@ -107,6 +106,7 @@ describe('BrainTab component (v1.10.0)', () => {
     const html = renderToStaticMarkup(
       <BrainTab
         {...makeBaseProps({
+          section: 'routines',
           teachStatus: {
             recording: true,
             session_id: 'demo_123',
@@ -120,5 +120,14 @@ describe('BrainTab component (v1.10.0)', () => {
     expect(html).toContain('Recording · 5 steps');
     expect(html).toContain('Export Weekly Report');
     expect(html).toContain('Stop &amp; Save Task');
+  });
+
+  it('renders Memory view with Rules, Context, and Apps tabs', () => {
+    const html = renderToStaticMarkup(<BrainTab {...makeBaseProps({ section: 'memory' })} />);
+    expect(html).toContain('Memory');
+    expect(html).toContain('Add rule');
+    expect(html).toContain('Rules');
+    expect(html).toContain('Context');
+    expect(html).toContain('Apps');
   });
 });

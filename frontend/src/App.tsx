@@ -714,10 +714,13 @@ export function App() {
       });
       void bridgeRef.current
         ?.updatePreferences(patch)
-        .then((saved) => setPreferences(saved))
+        .then((saved) => {
+          setPreferences(saved);
+          refreshMemoryList();
+        })
         .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
     },
-    [appendSystemNotice]
+    [appendSystemNotice, refreshMemoryList]
   );
 
   // Soft session budget milestones (10 / 25 / 50 / 75 / 90%) — non-blocking 20s toast + >=50% confirm option
@@ -1707,7 +1710,7 @@ export function App() {
         }
       }
 
-      appendSystemNotice(`${model} · ${reasoningLevel === 'minimal' ? 'fast' : reasoningLevel} · ${vadSpeed}`);
+      appendSystemNotice(`${model} · ${computerUseModel}`);
     } catch (err) {
       pttActiveRef.current = false;
       pttStartedSessionRef.current = false;
@@ -2375,6 +2378,7 @@ export function App() {
       onDeleteLesson={(id) => {
         void bridgeRef.current?.deleteErrorLesson(id).then(() => {
           setErrorLessons((prev) => prev.filter((l) => l.id !== id));
+          refreshMemoryList();
         });
       }}
       onRunPlaybook={(id) => {
@@ -2391,13 +2395,15 @@ export function App() {
           ?.promotePlaybook(id)
           .then((saved) => {
             setRoutines((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
-            appendSystemNotice(`Promoted to One-Voice Routine "${saved.name}".`);
+            appendSystemNotice(`Saved routine "${saved.name}".`);
+            refreshMemoryList();
           })
           .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
       }}
       onDeletePlaybook={(id) => {
         void bridgeRef.current?.deletePlaybook(id).then(() => {
           setPlaybooks((prev) => prev.filter((p) => p.id !== id));
+          refreshMemoryList();
         });
       }}
       browserExtStatus={browserExtStatus}
@@ -2419,7 +2425,10 @@ export function App() {
       onRunRoutine={(id, params) => {
         void bridgeRef.current
           ?.runRoutine(id, params)
-          .then((res) => appendSystemNotice(res.summary || 'Routine completed.'))
+          .then((res) => {
+            appendSystemNotice(res.summary || 'Routine completed.');
+            refreshMemoryList();
+          })
           .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
       }}
       onCreateQuickRoutine={(name, steps: RoutineStep[]) => {
@@ -2428,12 +2437,14 @@ export function App() {
           .then((saved) => {
             setRoutines((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
             appendSystemNotice(`Saved routine "${saved.name}".`);
+            refreshMemoryList();
           })
           .catch((err) => appendSystemNotice(err instanceof Error ? err.message : String(err)));
       }}
       onDeleteRoutine={(id) => {
         void bridgeRef.current?.deleteRoutine(id).then(() => {
           setRoutines((prev) => prev.filter((r) => r.id !== id));
+          refreshMemoryList();
         });
       }}
       teachStatus={teachStatus}
