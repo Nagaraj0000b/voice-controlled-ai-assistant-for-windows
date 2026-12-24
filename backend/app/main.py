@@ -847,6 +847,15 @@ class BridgeRuntime:
             url_hint=url_hint,
             title_hint=title_hint,
         )
+        if not focused_title:
+            # Chrome/Edge restoring from minimized via chrome.windows.update can take ~150ms
+            # before DWM marks the window uncloaked; retry once before reporting focus loss.
+            time.sleep(0.18)
+            focused_title = self._bring_extension_browser_to_front(
+                preferred_browser,
+                url_hint=url_hint,
+                title_hint=title_hint,
+            )
         if focused_title:
             if verify_tab_match and not self._window_matches_tab_hint(
                 focused_title, title_hint=title_hint, url_hint=url_hint

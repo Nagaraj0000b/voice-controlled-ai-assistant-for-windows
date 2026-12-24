@@ -929,7 +929,7 @@ const BASE_TOOL_DECLARATIONS = [
           type: 'ARRAY',
           items: { type: 'OBJECT' },
           description:
-            'Array of {kind, args, label?, delay_ms?, fallback_goal?}. Supported kinds: launch_app, focus_window, open_url, web_search, browser_switch_tab, browser_act, media_control, click_ui_element, uia_set_value, keyboard_hotkey, keyboard_type, wait, computer_use_step. Put step parameters inside args (e.g. {"kind":"open_url","args":{"url":"https://music.youtube.com"}} or {"kind":"media_control","args":{"action":"play_pause"}}).',
+            'Array of {kind, args, label?, delay_ms?, fallback_goal?}. Supported kinds: launch_app, focus_window, open_url, web_search, browser_switch_tab, browser_act, media_control, click_ui_element, uia_set_value, keyboard_hotkey, keyboard_type, wait, computer_use_step. Put step parameters inside args (e.g. {"kind":"open_url","args":{"url":"https://music.youtube.com"}} or {"kind":"media_control","args":{"action":"play_pause"}}). For browser_act, args.target MUST be an exact visible button/link label (never generic phrases like "First available item"); use computer_use_step or include fallback_goal for visual/positional clicks.',
         },
         parameters: { type: 'ARRAY', items: { type: 'OBJECT' }, description: 'Optional parameter definitions [{name, description, required}].' },
         params: { type: 'OBJECT', description: 'Runtime parameter values for {{slot}} placeholders when action="run".' },

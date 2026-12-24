@@ -328,7 +328,12 @@ class RoutineRunner:
             act = str(args.get("action") or "click")
             op = "dom_click" if act == "click" else "dom_type"
             target_tab_id = args.get("tab_id") if args.get("tab_id") is not None else active_tab_id
-            max_attempts = 10 if (args.get("target") or args.get("selector")) else 1
+            raw_target = str(args.get("target") or "").strip().lower()
+            is_generic_target = bool(
+                raw_target
+                and re.search(r"\b(?:first|second|third|any|top|next)\s+(?:available\s+)?(?:item|song|track|video|result|card|link|button|playlist)\b", raw_target)
+            )
+            max_attempts = 2 if is_generic_target else (10 if (args.get("target") or args.get("selector")) else 1)
             res: dict[str, Any] = {}
             for attempt in range(max_attempts):
                 res = self._browser_ext.dom_act_sync(
@@ -549,10 +554,19 @@ class RoutineRunner:
                     }
                 )
             except Exception as exc:
-                # Optional automatic fallback to gemini-3.5-flash-lite CU if a deterministic step misses!
-                if step.fallback_goal and self._computer_use and api_key:
+                # Automatic fallback to gemini-3.5-flash-lite CU when a UI/DOM step misses,
+                # even if an older saved routine omitted an explicit fallback_goal.
+                effective_fallback = (step.fallback_goal or "").strip()
+                if not effective_fallback and step.kind in ("browser_act", "click_ui_element", "uia_set_value"):
+                    tgt_hint = str(step.args.get("target") or step.args.get("name") or step.args.get("selector") or "").strip()
+                    txt_hint = str(step.args.get("text") or step.args.get("value") or "").strip()
+                    action_desc = step.label or (f"{step.args.get('action', 'click')} '{tgt_hint}'" if tgt_hint else step.kind)
+                    detail = f" ({tgt_hint})" if (tgt_hint and tgt_hint.lower() not in action_desc.lower()) else ""
+                    text_part = f" with text '{txt_hint}'" if txt_hint else ""
+                    effective_fallback = f"In the active window, {action_desc}{detail}{text_part} to complete '{routine.name}'."[:400]
+                if effective_fallback and self._computer_use and api_key:
                     cu_out = self._computer_use.run(
-                        goal=step.fallback_goal,
+                        goal=effective_fallback,
                         api_key=api_key,
                         safety_mode=safety_mode,
                         max_steps=6,

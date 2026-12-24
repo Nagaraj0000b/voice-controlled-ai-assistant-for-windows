@@ -237,3 +237,45 @@ def test_truncated_chrome_title_matches_and_request_id_not_redacted_as_pan() -> 
     assert sanitized["request_id"] == req_id
     assert sanitized["card"] == "[REDACTED]"
     assert sanitized["note"] == "paid [REDACTED_PAN]"
+
+
+def test_routine_runner_synthesizes_cu_fallback_for_generic_browser_act_target(tmp_path) -> None:
+    """Generic targets like 'First available item' fail fast (<=2 retries) and auto-fallback to CU even without fallback_goal."""
+    store = MemoryStore(db_path=tmp_path / "memory.sqlite3")
+    routine, err = store.upsert_routine(
+        RoutineUpsertRequest(
+            name="Play music",
+            steps=[
+                RoutineStep(kind="browser_act", args={"action": "click", "target": "First available item"}, delay_ms=0, label="Click first item"),
+            ],
+        )
+    )
+    assert err is None and routine is not None
+
+    ctrl = MagicMock()
+    ctrl._abort_event = threading.Event()
+    ext = MagicMock()
+    ext.is_connected = True
+    ext.dom_act_sync.return_value = {"ok": False, "error": "Element matching 'First available item' not found on page."}
+
+    cu = MagicMock()
+    cu.run.return_value = ComputerUseOutcome(
+        run_id="r_fb_generic",
+        state="succeeded",
+        summary="Clicked the first song in YouTube Music.",
+        model="gemini-3.5-flash-lite",
+        mode="generate_cu",
+        turns=1,
+        proposed_calls=1,
+        issued_mutations=1,
+        verified_actions=1,
+        model_attempts=1,
+    )
+
+    runner = RoutineRunner(controller=ctrl, memory=store, browser_ext=ext, computer_use=cu)
+    res = runner.run(routine, api_key="AIzaSyTestKey1234567890", verify_goal=False)
+    assert res["ok"] is True
+    assert res["fallback_used"] == 1
+    assert ext.dom_act_sync.call_count == 2
+    cu.run.assert_called_once()
+    assert "First available item" in cu.run.call_args.kwargs["goal"]
