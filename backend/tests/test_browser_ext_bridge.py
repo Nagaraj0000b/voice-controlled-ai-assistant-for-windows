@@ -706,11 +706,21 @@ def test_window_matches_tab_hint_rejects_placeholder_titles() -> None:
 
 
 def test_window_matches_tab_hint_distinguishes_youtube_from_youtube_music() -> None:
-    """Single-word brand title 'YouTube' must never falsely match 'YouTube Music - Google Chrome'."""
+    """Single-word brand title 'YouTube' must never falsely match 'YouTube Music' in either direction."""
     assert runtime._window_matches_tab_hint(
         "YouTube Music - Google Chrome",
         title_hint="YouTube",
         url_hint="https://www.youtube.com/",
+    ) is False
+    assert runtime._window_matches_tab_hint(
+        "(1) YouTube - Google Chrome",
+        title_hint="YouTube Music",
+        url_hint="https://music.youtube.com/",
+    ) is False
+    assert runtime._window_matches_tab_hint(
+        "(1) YouTube - Google Chrome",
+        title_hint="music.youtube.com",
+        url_hint="https://music.youtube.com/",
     ) is False
     assert runtime._window_matches_tab_hint(
         "(3) YouTube - Google Chrome",
@@ -722,6 +732,88 @@ def test_window_matches_tab_hint_distinguishes_youtube_from_youtube_music() -> N
         title_hint="YouTube Music",
         url_hint="https://music.youtube.com/",
     ) is True
+
+
+def test_open_url_adopts_when_reused_window_did_not_match_visible_window() -> None:
+    """When extension falls back to an unmatched background window (reused_window=True, matched_visible_window=False), backend must adopt rather than faking focus_acquired."""
+    import uuid
+    from app.schemas import ToolExecutionRequest, WindowInfo
+
+    runtime.controller.clear_emergency_stop()
+    runtime.run_manager.rearm_emergency_stop()
+    yt_win = WindowInfo(
+        hwnd=811,
+        title="(1) YouTube - Google Chrome",
+        process_name="chrome.exe",
+        pid=500,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+    ytm_win = WindowInfo(
+        hwnd=812,
+        title="YouTube Music - Google Chrome",
+        process_name="chrome.exe",
+        pid=500,
+        is_active=True,
+        is_minimized=False,
+        is_maximized=True,
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+
+    with (
+        patch.object(type(runtime.browser_ext), "is_connected", new_callable=lambda: property(lambda _s: True)),
+        patch.object(runtime.browser_ext, "status", return_value={"connected": True, "browser": "chrome", "tab_count": 4}),
+        patch.object(runtime.controller, "_find_open_browser_window", return_value=yt_win),
+        patch.object(
+            runtime.browser_ext,
+            "navigate_tab_sync",
+            return_value={
+                "ok": True,
+                "tab_id": 1859138000,
+                "window_id": 1859137846,
+                "title": "YouTube Music",
+                "reused_window": True,
+                "matched_visible_window": False,
+                "load_status": "complete",
+                "via": "extension",
+            },
+        ),
+        patch.object(
+            runtime.browser_ext,
+            "switch_tab_sync",
+            return_value={
+                "ok": True,
+                "tab_id": 1859138000,
+                "window_id": 1859139001,
+                "title": "YouTube Music",
+                "adopted_window": True,
+            },
+        ) as mock_adopt,
+        patch.object(runtime.controller, "_focus_open_browser", side_effect=[yt_win, yt_win, yt_win, ytm_win]),
+        patch("app.main.time.sleep", return_value=None),
+    ):
+        res = runtime.execute_tool_sync(
+            ToolExecutionRequest(
+                request_id=f"req_open_unmatched_{uuid.uuid4().hex[:8]}",
+                tool_name="open_url",
+                args={"url": "https://music.youtube.com/", "same_tab": False},
+            )
+        )
+
+    assert res.ok is True
+    assert res.data["window_ready"] is True
+    assert res.data["adopted_window"] is True
+    assert res.data["focused_window"] == "YouTube Music - Google Chrome"
+    mock_adopt.assert_called_once_with(tab_id=1859138000, adopt_new_window=True)
+
 
 
 def test_open_url_reusing_visible_window_never_adopts_or_closes_tab_on_title_lag() -> None:

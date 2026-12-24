@@ -476,6 +476,20 @@ async function handleRpc(msg) {
           load_status: ready.status,
         };
       }
+      let lastFocusedId = null;
+      try {
+        const lastWin = await chrome.windows.getLastFocused?.({ populate: false, windowTypes: ['normal'] });
+        if (lastWin && typeof lastWin.id === 'number') {
+          lastFocusedId = lastWin.id;
+        }
+      } catch {}
+      const rankWin = (w) => {
+        if (w.focused && w.state !== 'minimized') return 0;
+        if (lastFocusedId !== null && w.id === lastFocusedId && w.state !== 'minimized') return 1;
+        if (w.state !== 'minimized') return 2;
+        return 3;
+      };
+      normalWins.sort((a, b) => rankWin(a) - rankWin(b));
       const stripBrand = (t) =>
         String(t || '')
           .replace(/\s*[-–—]\s*(google chrome|microsoft edge|brave|mozilla firefox).*$/i, '')
@@ -483,20 +497,30 @@ async function handleRpc(msg) {
           .trim()
           .toLowerCase();
       const wantedTitle = stripBrand(params.preferred_window_title);
+      const getActiveTitle = (w) => {
+        const tabs = Array.isArray(w.tabs) ? w.tabs : [];
+        const activeTab = tabs.find((t) => t && t.active) || tabs[0];
+        return activeTab ? stripBrand(activeTab.title) : '';
+      };
       let matchedByDesktopWin = null;
       if (wantedTitle) {
-        matchedByDesktopWin = normalWins.find((w) => {
-          const tabs = Array.isArray(w.tabs) ? w.tabs : [];
-          const activeTab = tabs.find((t) => t && t.active) || tabs[0];
-          if (!activeTab) return false;
-          const activeTitle = stripBrand(activeTab.title);
-          return Boolean(activeTitle && (activeTitle === wantedTitle || activeTitle.includes(wantedTitle) || wantedTitle.includes(activeTitle)));
-        }) || null;
+        // Exact normalized title match first (ordered by focused/lastFocused priority),
+        // then safe multi-word substring match (never matching 'youtube' <-> 'youtube music').
+        matchedByDesktopWin = normalWins.find((w) => getActiveTitle(w) === wantedTitle) || null;
+        if (!matchedByDesktopWin) {
+          const wantedWords = wantedTitle.match(/[a-z0-9]{2,}/g) || [];
+          if (wantedWords.length > 1) {
+            matchedByDesktopWin = normalWins.find((w) => {
+              const activeTitle = getActiveTitle(w);
+              const activeWords = activeTitle.match(/[a-z0-9]{2,}/g) || [];
+              if (activeWords.length <= 1) return false;
+              return activeTitle.includes(wantedTitle) || wantedTitle.includes(activeTitle);
+            }) || null;
+          }
+        }
       }
       const preferred =
         matchedByDesktopWin ||
-        normalWins.find((w) => w.focused && w.state !== 'minimized') ||
-        normalWins.find((w) => w.state !== 'minimized') ||
         normalWins[0];
       if (preferred) {
         createOpts.windowId = preferred.id;

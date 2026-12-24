@@ -1200,11 +1200,15 @@ const BASE_TOOL_DECLARATIONS = [
   },
   {
     name: 'focus_window',
-    description: 'Switch foreground focus to an open window by title/process substring or hwnd.',
+    description:
+      'Switch foreground focus to an open OS window by title/process substring or Win32 hwnd from list_windows. NEVER pass Chrome window_id from browser_tabs here — use browser_tabs(action="switch") for browser tabs.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        hwnd: { type: 'INTEGER' },
+        hwnd: {
+          type: 'INTEGER',
+          description: 'Win32 window handle from list_windows (never a Chrome extension window_id).',
+        },
         title_or_process: { type: 'STRING' },
       },
     },
