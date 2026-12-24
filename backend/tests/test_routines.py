@@ -330,3 +330,84 @@ def test_demo_recorder_fixed_routine_without_auto_parameterize() -> None:
     )
     assert req.parameters == []
     assert any(s.kind == "browser_act" and s.args.get("text") == "YouTube Music" for s in req.steps)
+
+
+def test_agent_guided_routine_recording_captures_all_steps_filters_noise_and_replays_exact_sequence(tmp_path: Path) -> None:
+    """Agent-guided recording isolates steps from prior session history, filters read-only noise, enriches tab/ref steps, and replays verbatim."""
+    from unittest.mock import MagicMock
+    from app.experience_learner import SessionProcessRecorder, compile_recorded_steps_to_routine_steps
+    from app.memory_store import MemoryStore, RoutineUpsertRequest
+    from app.routine_runner import RoutineRunner
+
+    rec = SessionProcessRecorder()
+    # Unrelated earlier action BEFORE start_recording must NEVER leak into the recorded routine.
+    rec.record(tool_name="open_url", args={"url": "https://unrelated.example.com"})
+
+    st = rec.start_recording("Morning Coding Setup", trigger_phrases=["morning coding"])
+    assert st["recording"] is True
+    assert st["step_count"] == 0
+
+    # Read-only sub-actions must be ignored.
+    rec.record(tool_name="browser_tabs", args={"action": "list"})
+    rec.record(tool_name="file_action", args={"action": "search_files", "query": "foo"})
+
+    # Real steps performed by the agent in exact order:
+    rec.record(
+        tool_name="browser_tabs",
+        args={"action": "switch", "tab_id": 12345},
+        result_data={"ok": True, "tab_id": 12345, "title": "GitHub", "url": "https://github.com/"},
+    )
+    rec.record(
+        tool_name="browser_act",
+        args={"action": "click", "ref": "e9"},
+        result_data={"ok": True, "target_name": "Pull requests"},
+    )
+    rec.record(tool_name="launch_app", args={"target": "notepad", "wait_for_window": True})
+    rec.record(tool_name="keyboard_hotkey", args={"keys": ["ctrl", "n"]})
+    rec.record(tool_name="keyboard_type", args={"text": "Daily standup notes"})
+    rec.record(tool_name="manage_window", args={"action": "snap_right", "title_or_process": "notepad"})
+
+    name, triggers, icon, raw_steps = rec.stop_recording()
+    assert name == "Morning Coding Setup"
+    assert triggers == ["morning coding"]
+    assert rec.is_recording is False
+
+    compiled = compile_recorded_steps_to_routine_steps(raw_steps)
+    assert [s.kind for s in compiled] == [
+        "browser_switch_tab",
+        "browser_act",
+        "launch_app",
+        "keyboard_hotkey",
+        "keyboard_type",
+        "manage_window",
+    ]
+    assert compiled[0].args["query"] == "GitHub"
+    assert compiled[1].args["target"] == "Pull requests"
+    assert all("unrelated.example.com" not in str(s.args) for s in compiled)
+
+    # Save and replay verbatim via RoutineRunner
+    store = MemoryStore(db_path=tmp_path / "memory.sqlite3")
+    saved, err = store.upsert_routine(
+        RoutineUpsertRequest(name=name, trigger_phrases=triggers, steps=compiled, source="agent", icon=icon)  # type: ignore[arg-type]
+    )
+    assert err is None and saved is not None
+
+    ctrl = MagicMock()
+    ctrl._abort_event = MagicMock(is_set=lambda: False)
+    ctrl.launch_app.return_value = {"launched": True}
+    ctrl.keyboard_hotkey.return_value = {"ok": True}
+    ctrl.keyboard_type.return_value = {"typed": True}
+    ctrl.manage_window.return_value = {"action": "snap_right"}
+
+    ext = MagicMock()
+    ext.is_connected = True
+    ext.status.return_value = {"browser": "chrome"}
+    ext.switch_tab_sync.return_value = {"ok": True, "tab_id": 99, "title": "GitHub", "url": "https://github.com/"}
+    ext.dom_act_sync.return_value = {"ok": True, "target_name": "Pull requests"}
+
+    runner = RoutineRunner(controller=ctrl, memory=store, browser_ext=ext)
+    res = runner.run(saved, verify_goal=False)
+    assert res["ok"] is True
+    assert res["completed_steps"] == 6
+    assert res["total_steps"] == 6
+    ctrl.manage_window.assert_called_once()

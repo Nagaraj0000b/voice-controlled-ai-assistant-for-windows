@@ -773,7 +773,17 @@ class RoutineManageArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["list", "run", "save", "delete", "save_last_process"]
+    action: Literal[
+        "list",
+        "run",
+        "save",
+        "delete",
+        "save_last_process",
+        "start_recording",
+        "stop_recording",
+        "recording_status",
+        "cancel_recording",
+    ]
     name: str | None = Field(default=None, max_length=120)
     id: str | None = Field(default=None, max_length=64)
     trigger_phrases: list[str] = Field(default_factory=list, max_length=12)

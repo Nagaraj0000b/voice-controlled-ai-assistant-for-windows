@@ -240,6 +240,8 @@ class MemoryUpsertRequest(BaseModel):
 RoutineStepKind = Literal[
     "launch_app",
     "focus_window",
+    "manage_window",
+    "organize_windows",
     "open_url",
     "web_search",
     "browser_switch_tab",
@@ -249,6 +251,10 @@ RoutineStepKind = Literal[
     "uia_set_value",
     "keyboard_hotkey",
     "keyboard_type",
+    "file_action",
+    "open_windows_setting",
+    "clipboard_action",
+    "calculator_compute",
     "wait",
     "computer_use_step",
 ]

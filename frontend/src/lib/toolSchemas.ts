@@ -193,7 +193,17 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
 
   routine_manage: z
     .object({
-      action: z.enum(['list', 'run', 'save', 'delete', 'save_last_process']),
+      action: z.enum([
+        'list',
+        'run',
+        'save',
+        'delete',
+        'save_last_process',
+        'start_recording',
+        'stop_recording',
+        'recording_status',
+        'cancel_recording',
+      ]),
       name: z.string().max(120).optional(),
       id: z.string().max(64).optional(),
       trigger_phrases: z.array(z.string().max(80)).max(12).optional(),
@@ -917,11 +927,14 @@ const BASE_TOOL_DECLARATIONS = [
   {
     name: 'routine_manage',
     description:
-      'Run, save, list, delete Deterministic & Parameterized One-Voice Routines (including tasks taught via teach_task), or save the exact recent verified steps from this session using action="save_last_process" (name="..."). Pass `params` (e.g. {"search_query": "jazz"}) when running a parameterized taught task.',
+      'Agent-Assisted Routine Recorder & Runner. PREFERRED recording workflow: when the user describes a routine or process to record, call action="start_recording" (with name & trigger_phrases) FIRST, then execute EVERY step yourself in exact order using your normal tools, then call action="stop_recording" to save the exact verified steps verbatim! Use action="run" (with name and optional params) to replay a saved routine as-is. Also supports list, save, delete, save_last_process, recording_status, and cancel_recording.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        action: { type: 'STRING', enum: ['list', 'run', 'save', 'delete', 'save_last_process'] },
+        action: {
+          type: 'STRING',
+          enum: ['start_recording', 'stop_recording', 'recording_status', 'cancel_recording', 'run', 'list', 'save', 'delete', 'save_last_process'],
+        },
         name: { type: 'STRING', description: 'Routine name or spoken trigger phrase (e.g. "morning setup").' },
         id: { type: 'STRING', description: 'Optional routine ID.' },
         trigger_phrases: { type: 'ARRAY', items: { type: 'STRING' } },
@@ -929,7 +942,7 @@ const BASE_TOOL_DECLARATIONS = [
           type: 'ARRAY',
           items: { type: 'OBJECT' },
           description:
-            'Array of {kind, args, label?, delay_ms?, fallback_goal?}. Supported kinds: launch_app, focus_window, open_url, web_search, browser_switch_tab, browser_act, media_control, click_ui_element, uia_set_value, keyboard_hotkey, keyboard_type, wait, computer_use_step. Put step parameters inside args (e.g. {"kind":"open_url","args":{"url":"https://music.youtube.com"}} or {"kind":"media_control","args":{"action":"play_pause"}}). For browser_act, args.target MUST be an exact visible button/link label (never generic phrases like "First available item"); use computer_use_step or include fallback_goal for visual/positional clicks.',
+            'Array of {kind, args, label?, delay_ms?, fallback_goal?}. Supported kinds: launch_app, focus_window, manage_window, organize_windows, open_url, web_search, browser_switch_tab, browser_act, media_control, click_ui_element, uia_set_value, keyboard_hotkey, keyboard_type, file_action, open_windows_setting, clipboard_action, calculator_compute, wait, computer_use_step. Put step parameters inside args.',
         },
         parameters: { type: 'ARRAY', items: { type: 'OBJECT' }, description: 'Optional parameter definitions [{name, description, required}].' },
         params: { type: 'OBJECT', description: 'Runtime parameter values for {{slot}} placeholders when action="run".' },
@@ -1560,7 +1573,7 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     '   - Multi-step GUI workflows across any app -> computer_use(goal="...").',
     '   - User preferences, recurring facts, or "remember this" -> memory_manage (never store passwords, API keys, or card numbers).',
     '   - INSTALLED APPS MAP & DISAMBIGUATION (CRITICAL): Consult `[INSTALLED APPS MAP]` and `[LEARNED APP ALIASES]` in <memory> before calling `launch_app` — NEVER invent or guess an app name! Whenever the user demonstrates an open app or maps a spoken alias ("this is called X", "when I say Y open this one"), ALWAYS call app_manage(action="bind_window", canonical_name=..., aliases=[...]) (or action="bind_installed"). If launch_app returns launched=false or ambiguous=true with candidates, NEVER guess another app — read the top candidates to the user, ask once, and bind their choice with app_manage.',
-    '   - SHOW-ONCE TASK TEACHING & ROUTINES: When the user says "watch me do X" / "let me show you how to...", call teach_task(action="start", task_name=...). When they finish ("I\'m done", "stop recording"), call teach_task(action="stop") to compile a parameterized workflow. To repeat a taught task or routine later, call routine_manage(action="run", name=..., params={...}). Use routine_manage(action="save_last_process") to save steps you just ran.',
+    '   - AGENT-ASSISTED ROUTINE RECORDING & REPLAY (CRITICAL): When the user asks to record, set up, or save a routine and tells you the process (e.g. "record a routine called X: first do A, then B, then C"), NEVER use teach_task and NEVER manually guess partial steps in action="save"! Instead: (1) call routine_manage(action="start_recording", name=..., trigger_phrases=[...]) FIRST to start a clean isolated recording; (2) execute EVERY single step the user described yourself, in exact order, verifying each step succeeds (do not add unrelated steps); (3) call routine_manage(action="stop_recording") to save every exact recorded step verbatim into the routine; (4) confirm the saved routine name and exact step list. Next time they ask to run it, call routine_manage(action="run", name=..., params={...}) to replay those exact steps as-is! Only use teach_task(action="start") when the user explicitly says "watch ME do it" so they can click/type manually.',
     '   - INSTANT CORRECTION LEARNING: Whenever the user corrects a mistake or states a standing rule ("no, always use Chrome", "don\'t click that, use Ctrl+K"), IMMEDIATELY call record_correction(mistake=..., correct_behavior=...) so it is pinned permanently.',
     '5. VOICE APPROVAL & LEARNED MEMORY: All permission requests, approvals, and confirmations are 100% hands-free voice-only (the Pill listens directly for "Approve"/"Deny", "Continue"/"Pause", or "Resume"/"Cancel" with zero clicks required). Always obey [LEARNED APP ALIASES], [AVOID — LEARNED ERRORS], and [VERIFIED PROCESS / PLAYBOOK] entries in <memory>, and follow any `learned_hint` returned on a tool error.',
     '6. For on-screen annotations, use draw_on_screen (action="text_box" with auto_fit=true for large readable callouts; set_overlay_theme to customize colors).',

@@ -66,6 +66,7 @@ from .experience_learner import (
     classify_tool_error_lesson,
     compile_browser_trajectory_to_playbook,
     compile_cu_outcome_to_playbook,
+    compile_recorded_steps_to_routine_steps,
     compile_session_trace_to_playbook,
     distill_failure_reflection,
     extract_domain,
@@ -1662,7 +1663,7 @@ class BridgeRuntime:
                 pb_req = compile_cu_outcome_to_playbook(parsed.goal, active_proc, cu_res)
                 if pb_req is not None:
                     self.memory.upsert_playbook(pb_req)
-                    for ps in pb_req.steps[:4]:
+                    for ps in pb_req.steps:
                         self.process_recorder.record(
                             tool_name=ps.tool_or_action,
                             args=ps.args,
@@ -2394,6 +2395,49 @@ class BridgeRuntime:
                     if not target_r.strip():
                         raise ValueError("Provide 'id' or 'name' to delete a routine.")
                     data = {"deleted": self.memory.delete_routine(target_r), "target": target_r}
+                elif parsed_rm.action == "start_recording":
+                    target_name = (parsed_rm.name or "").strip()
+                    if not target_name:
+                        raise ValueError("Provide 'name' to start recording a routine.")
+                    data = self.process_recorder.start_recording(
+                        target_name,
+                        trigger_phrases=parsed_rm.trigger_phrases or None,
+                        icon=parsed_rm.icon,
+                    )
+                elif parsed_rm.action == "recording_status":
+                    data = self.process_recorder.recording_status()
+                elif parsed_rm.action == "cancel_recording":
+                    data = self.process_recorder.cancel_recording()
+                elif parsed_rm.action == "stop_recording":
+                    rec_name, rec_triggers, rec_icon, rec_steps = self.process_recorder.stop_recording(
+                        name=parsed_rm.name,
+                        trigger_phrases=parsed_rm.trigger_phrases or None,
+                        icon=parsed_rm.icon if "icon" in raw_args else None,
+                    )
+                    compiled_steps = compile_recorded_steps_to_routine_steps(rec_steps)
+                    if not compiled_steps:
+                        raise ValueError(
+                            f"No replayable steps were recorded for '{rec_name}'. Execute the actual desktop/browser actions while recording is active before calling stop_recording."
+                        )
+                    saved_r, err_r = self.memory.upsert_routine(
+                        RoutineUpsertRequest(
+                            id=parsed_rm.id,
+                            name=rec_name[:80],
+                            trigger_phrases=rec_triggers,
+                            steps=compiled_steps,
+                            source="agent",
+                            icon=rec_icon,  # type: ignore[arg-type]
+                        )
+                    )
+                    if err_r or saved_r is None:
+                        raise ValueError(err_r or "Recorded routine save rejected.")
+                    data = {
+                        "saved": True,
+                        "recording": False,
+                        "routine": saved_r.model_dump(),
+                        "step_count": len(saved_r.steps),
+                        "steps_summary": [f"{idx}. {s.label or s.kind}" for idx, s in enumerate(saved_r.steps, start=1)],
+                    }
                 elif parsed_rm.action == "save_last_process":
                     target_name = (parsed_rm.name or "").strip()
                     if not target_name:
@@ -3053,6 +3097,7 @@ class BridgeRuntime:
                         args=raw_args,
                         label=f"{name.replace('_', ' ')}",
                         evidence="ok",
+                        result_data=data if isinstance(data, dict) else None,
                     )
             elif err_tool:
                 self.record_tool_error(name, err_tool, elapsed)

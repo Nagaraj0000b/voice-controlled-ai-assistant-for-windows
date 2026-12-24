@@ -118,10 +118,54 @@ def sanitize_args_for_memory(args: dict[str, Any] | None) -> dict[str, Any]:
     return clean
 
 
-def _to_routine_step(tool_name: str, args: dict[str, Any], label: str, fallback_goal: str | None = None) -> RoutineStep | None:
+_DIRECT_ROUTINE_KINDS: frozenset[str] = frozenset(
+    {
+        "launch_app",
+        "focus_window",
+        "manage_window",
+        "organize_windows",
+        "open_url",
+        "web_search",
+        "media_control",
+        "click_ui_element",
+        "uia_set_value",
+        "keyboard_hotkey",
+        "keyboard_type",
+        "file_action",
+        "open_windows_setting",
+        "clipboard_action",
+        "calculator_compute",
+        "wait",
+    }
+)
+
+
+def _is_readonly_subaction(tool_name: str, args: dict[str, Any]) -> bool:
+    """Filter out read-only sub-actions on hybrid tools so they never pollute recorded routines."""
+    t = tool_name.strip().lower()
+    act = str(args.get("action") or "").strip().lower()
+    if t == "browser_tabs" and act in ("list", ""):
+        return True
+    if t == "file_action" and act == "search_files":
+        return True
+    if t == "clipboard_action" and act == "get":
+        return True
+    return False
+
+
+def _to_routine_step(
+    tool_name: str,
+    args: dict[str, Any],
+    label: str,
+    fallback_goal: str | None = None,
+    result_data: dict[str, Any] | None = None,
+) -> RoutineStep | None:
     """Map a verified direct tool call into a validated `RoutineStep` when deterministic."""
     t = tool_name.strip().lower()
-    if t in ("launch_app", "focus_window", "open_url", "web_search", "media_control", "click_ui_element", "uia_set_value", "keyboard_hotkey", "keyboard_type"):
+    res = result_data if isinstance(result_data, dict) else {}
+    if t in _DIRECT_ROUTINE_KINDS:
+        if _is_readonly_subaction(t, args):
+            return None
         try:
             return RoutineStep(
                 kind=t,  # type: ignore[arg-type]
@@ -134,16 +178,28 @@ def _to_routine_step(tool_name: str, args: dict[str, Any], label: str, fallback_
     if t == "browser_tabs" and args.get("action") == "switch":
         clean_bt = sanitize_args_for_memory({k: v for k, v in args.items() if k not in ("action", "tab_id")})
         if not clean_bt.get("query"):
+            # Enrich tab_id-only switches with the resolved tab title or domain from the tool result!
+            inferred_q = str(res.get("title") or "").strip() or extract_domain(str(res.get("url") or ""))
+            if inferred_q and not detect_secret_reason(inferred_q):
+                clean_bt["query"] = scrub_sensitive_text(inferred_q, max_len=120)
+        if not clean_bt.get("query"):
             return None
         return RoutineStep(
             kind="browser_switch_tab",
             args=clean_bt,
-            label=label[:120],
+            label=(label or f"Switch to '{clean_bt['query'][:48]}'")[:120],
             fallback_goal=(fallback_goal[:400] if fallback_goal else None),
         )
     if t == "browser_act":
         clean_ba = sanitize_args_for_memory({k: v for k, v in args.items() if k not in ("tab_id", "ref")})
-        # Never persist ephemeral ref-only clicks (e.g. ref='e22') that cannot be replayed later.
+        # Enrich ephemeral ref-only actions (e.g. ref='e22') with the resolved DOM target/selector from result_data.
+        if not (clean_ba.get("target") or clean_ba.get("selector")):
+            inferred_target = str(res.get("target_name") or res.get("label") or res.get("text") or "").strip()
+            inferred_sel = str(res.get("selector") or "").strip()
+            if inferred_target and not detect_secret_reason(inferred_target):
+                clean_ba["target"] = scrub_sensitive_text(inferred_target, max_len=120)
+            elif inferred_sel and not detect_secret_reason(inferred_sel):
+                clean_ba["selector"] = scrub_sensitive_text(inferred_sel, max_len=160)
         if not (clean_ba.get("target") or clean_ba.get("selector")):
             return None
         return RoutineStep(
@@ -152,18 +208,153 @@ def _to_routine_step(tool_name: str, args: dict[str, Any], label: str, fallback_
             label=label[:120],
             fallback_goal=(fallback_goal[:400] if fallback_goal else None),
         )
+    if t == "computer_use_step":
+        goal_txt = str(args.get("goal") or fallback_goal or label).strip()
+        if not goal_txt:
+            return None
+        return RoutineStep(
+            kind="computer_use_step",
+            args={"goal": scrub_sensitive_text(goal_txt, max_len=360), "max_steps": int(args.get("max_steps", 6))},
+            label=label[:120],
+            fallback_goal=scrub_sensitive_text(goal_txt, max_len=400),
+        )
     return None
 
 
-class SessionProcessRecorder:
-    """Thread-safe ring buffer tracking the last 12 verified mutating actions in a session.
+def _descriptive_step_label(tool_name: str, args: dict[str, Any]) -> str:
+    """Produce a concise, human-readable label for a recorded routine step."""
+    t = tool_name.strip().lower()
+    if t == "launch_app" and args.get("target"):
+        return f"Launch {args['target']}"[:120]
+    if t == "focus_window" and args.get("title_or_process"):
+        return f"Focus {args['title_or_process']}"[:120]
+    if t == "open_url" and args.get("url"):
+        return f"Open {args['url']}"[:120]
+    if t == "web_search" and args.get("query"):
+        return f"Search '{args['query']}'"[:120]
+    if t == "browser_tabs" and args.get("query"):
+        return f"Switch tab to '{args['query']}'"[:120]
+    if t == "browser_act":
+        act = str(args.get("action") or "click")
+        tgt = str(args.get("target") or args.get("selector") or "")
+        return f"Browser {act} '{tgt}'"[:120] if tgt else f"Browser {act}"
+    if t == "keyboard_hotkey" and isinstance(args.get("keys"), list):
+        return f"Press {'+'.join(str(k) for k in args['keys'])}"[:120]
+    if t == "keyboard_type" and args.get("text"):
+        return f"Type '{str(args['text'])[:48]}'"[:120]
+    if t == "file_action" and args.get("action"):
+        return f"File {args['action']} {args.get('path') or args.get('query') or ''}".strip()[:120]
+    if t == "manage_window" and args.get("action"):
+        return f"Window {args['action']} {args.get('title_or_process') or ''}".strip()[:120]
+    if t == "media_control" and args.get("action"):
+        return f"Media {args['action']}"[:120]
+    return t.replace("_", " ")[:120]
 
-    Enables instant compilation when the user says *"save that process as ..."*.
+
+class SessionProcessRecorder:
+    """Thread-safe recorder supporting both passive recent-process capture and explicit Agent-Guided Routine Recording.
+
+    In explicit recording mode (`start_recording` -> agent executes exact steps -> `stop_recording`),
+    every verified action performed by the agent is captured verbatim in order (with zero pollution
+    from earlier session tasks and zero read-only tool noise) and compiled directly into a runnable Routine.
     """
 
-    def __init__(self, maxlen: int = 12) -> None:
-        self._buf: deque[PlaybookStep] = deque(maxlen=max(4, min(30, maxlen)))
+    def __init__(self, maxlen: int = 25) -> None:
+        self._buf: deque[PlaybookStep] = deque(maxlen=max(8, min(40, maxlen)))
         self._lock = threading.Lock()
+        self._recording_active: bool = False
+        self._recording_name: str = ""
+        self._recording_triggers: list[str] = []
+        self._recording_icon: str = "zap"
+        self._recording_steps: list[PlaybookStep] = []
+
+    @property
+    def is_recording(self) -> bool:
+        with self._lock:
+            return self._recording_active
+
+    def start_recording(
+        self,
+        name: str,
+        *,
+        trigger_phrases: list[str] | None = None,
+        icon: str = "zap",
+    ) -> dict[str, Any]:
+        """Begin an explicit, isolated agent-guided routine recording session."""
+        clean_name = (name or "").strip()[:120] or "Recorded Routine"
+        triggers = [str(t).strip()[:80] for t in (trigger_phrases or [clean_name]) if str(t).strip()][:12]
+        if not triggers:
+            triggers = [clean_name[:80]]
+        with self._lock:
+            self._recording_active = True
+            self._recording_name = clean_name
+            self._recording_triggers = triggers
+            self._recording_icon = icon or "zap"
+            self._recording_steps = []
+        return {
+            "recording": True,
+            "name": clean_name,
+            "trigger_phrases": triggers,
+            "step_count": 0,
+            "message": f"Recording started for routine '{clean_name}'. Execute every step in order, then call routine_manage(action='stop_recording').",
+        }
+
+    def recording_status(self) -> dict[str, Any]:
+        """Inspect current explicit recording state and captured steps."""
+        with self._lock:
+            return {
+                "recording": self._recording_active,
+                "name": self._recording_name,
+                "trigger_phrases": list(self._recording_triggers),
+                "step_count": len(self._recording_steps),
+                "steps": [
+                    {
+                        "index": idx,
+                        "kind": s.deterministic_step.kind if s.deterministic_step else s.tool_or_action,
+                        "label": s.label,
+                    }
+                    for idx, s in enumerate(self._recording_steps, start=1)
+                ],
+            }
+
+    def cancel_recording(self) -> dict[str, Any]:
+        """Abort an active recording session and discard captured steps."""
+        with self._lock:
+            was_active = self._recording_active
+            prev_name = self._recording_name
+            dropped = len(self._recording_steps)
+            self._recording_active = False
+            self._recording_name = ""
+            self._recording_triggers = []
+            self._recording_steps = []
+        return {"recording": False, "cancelled": was_active, "name": prev_name, "discarded_steps": dropped}
+
+    def stop_recording(
+        self,
+        *,
+        name: str | None = None,
+        trigger_phrases: list[str] | None = None,
+        icon: str | None = None,
+    ) -> tuple[str, list[str], str, list[PlaybookStep]]:
+        """Finish explicit recording and return `(name, trigger_phrases, icon, captured_steps)`."""
+        with self._lock:
+            if not self._recording_active:
+                raise ValueError("No active routine recording session. Call routine_manage(action='start_recording', name='...') first.")
+            final_name = (name or self._recording_name or "Recorded Routine").strip()[:120]
+            final_triggers = (
+                [str(t).strip()[:80] for t in trigger_phrases if str(t).strip()][:12]
+                if trigger_phrases
+                else list(self._recording_triggers)
+            )
+            if not final_triggers:
+                final_triggers = [final_name[:80]]
+            final_icon = icon or self._recording_icon or "zap"
+            steps = list(self._recording_steps)
+            self._recording_active = False
+            self._recording_name = ""
+            self._recording_triggers = []
+            self._recording_steps = []
+        return final_name, final_triggers, final_icon, steps
 
     def record(
         self,
@@ -174,20 +365,26 @@ class SessionProcessRecorder:
         target_name: str | None = None,
         evidence: str = "verified",
         fallback_goal: str | None = None,
+        result_data: dict[str, Any] | None = None,
     ) -> None:
-        """Append one verified, scrubbed mutating step to the session buffer."""
+        """Append one verified, scrubbed mutating step to the session buffer (and active recording if enabled)."""
         t = (tool_name or "").strip().lower()
         if not t or t in READ_ONLY_SKIP_TOOLS:
             return
         safe_args = sanitize_args_for_memory(args)
+        if _is_readonly_subaction(t, safe_args):
+            return
         if detect_secret_reason(f"{label} {safe_args}"):
             return
-        step_label = (label or t.replace("_", " "))[:140]
-        det = _to_routine_step(t, safe_args, step_label, fallback_goal=fallback_goal)
+        step_label = (label.strip() if label and label.strip() != t.replace("_", " ") else _descriptive_step_label(t, safe_args))[:140]
+        det = _to_routine_step(t, safe_args, step_label, fallback_goal=fallback_goal, result_data=result_data)
+        # Never store unreplayable noise steps that have neither a deterministic step nor a fallback goal.
+        if det is None and not fallback_goal:
+            return
         step = PlaybookStep(
-            tool_or_action=t,
-            label=step_label,
-            args=safe_args,
+            tool_or_action=det.kind if det is not None else t,
+            label=det.label if (det is not None and det.label) else step_label,
+            args=det.args if det is not None else safe_args,
             target_name=scrub_sensitive_text(target_name, max_len=120) if target_name else None,
             expected_evidence=evidence[:120],
             deterministic_step=det,
@@ -195,6 +392,18 @@ class SessionProcessRecorder:
         )
         with self._lock:
             self._buf.append(step)
+            if self._recording_active and len(self._recording_steps) < 20:
+                # Skip duplicate consecutive focus_window on the exact same target to keep routines clean.
+                if (
+                    self._recording_steps
+                    and step.deterministic_step is not None
+                    and step.deterministic_step.kind == "focus_window"
+                    and self._recording_steps[-1].deterministic_step is not None
+                    and self._recording_steps[-1].deterministic_step.kind == "focus_window"
+                    and self._recording_steps[-1].deterministic_step.args == step.deterministic_step.args
+                ):
+                    return
+                self._recording_steps.append(step)
 
     def snapshot(self) -> list[PlaybookStep]:
         """Return an ordered copy of recorded verified steps."""
@@ -202,9 +411,27 @@ class SessionProcessRecorder:
             return list(self._buf)
 
     def clear(self) -> None:
-        """Reset recorded steps."""
+        """Reset passive session buffer."""
         with self._lock:
             self._buf.clear()
+
+
+def compile_recorded_steps_to_routine_steps(recorded: list[PlaybookStep]) -> list[RoutineStep]:
+    """Convert recorded `PlaybookStep`s verbatim into validated `RoutineStep`s without dropping steps."""
+    out: list[RoutineStep] = []
+    for ps in recorded[:20]:
+        if ps.deterministic_step is not None:
+            out.append(ps.deterministic_step)
+        elif ps.fallback_goal:
+            out.append(
+                RoutineStep(
+                    kind="computer_use_step",
+                    args={"goal": ps.fallback_goal, "max_steps": 6},
+                    label=(ps.label or ps.tool_or_action)[:120],
+                    fallback_goal=ps.fallback_goal[:400],
+                )
+            )
+    return out
 
 
 def compile_cu_outcome_to_playbook(

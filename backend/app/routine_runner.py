@@ -25,13 +25,19 @@ from .memory_store import MemoryStore, Routine, RoutineParameter, RoutineStep, d
 from .outcomes import ComputerUseOutcome
 from .policy import SafetyMode, evaluate_policy
 from .schemas import (
+    CalculatorComputeArgs,
     ClickUiElementArgs,
+    ClipboardActionArgs,
+    FileActionArgs,
     FocusWindowArgs,
     KeyboardHotkeyArgs,
     KeyboardTypeArgs,
     LaunchAppArgs,
+    ManageWindowArgs,
     MediaControlArgs,
     OpenUrlArgs,
+    OpenWindowsSettingArgs,
+    OrganizeWindowsArgs,
     UiaSetValueArgs,
     WebSearchArgs,
 )
@@ -379,6 +385,18 @@ class RoutineRunner:
             return self._controller.keyboard_hotkey(KeyboardHotkeyArgs.model_validate(args))
         if kind == "keyboard_type":
             return self._controller.keyboard_type(KeyboardTypeArgs.model_validate(args))
+        if kind == "manage_window":
+            return self._controller.manage_window(ManageWindowArgs.model_validate(args))
+        if kind == "organize_windows":
+            return self._controller.organize_windows(OrganizeWindowsArgs.model_validate(args))
+        if kind == "file_action":
+            return self._controller.file_action(FileActionArgs.model_validate(args))
+        if kind == "open_windows_setting":
+            return self._controller.open_windows_setting(OpenWindowsSettingArgs.model_validate(args))
+        if kind == "clipboard_action":
+            return self._controller.clipboard_action(ClipboardActionArgs.model_validate(args))
+        if kind == "calculator_compute":
+            return self._controller.calculator_compute(CalculatorComputeArgs.model_validate(args))
         if kind == "wait":
             ms = int(args.get("ms") or int(float(args.get("seconds", 0.5)) * 1000))
             if not self._interruptible_wait(ms, cancel_event):
