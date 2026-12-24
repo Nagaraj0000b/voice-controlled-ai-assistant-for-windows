@@ -792,10 +792,10 @@ class BridgeRuntime:
             if norm_win == norm_hint:
                 return True
             # Prevent single-word brand titles like 'YouTube' from matching distinct sibling apps
-            # like 'YouTube Music' (or 'Google' matching 'Google Docs').
+            # like 'YouTube Music' (or 'Google' matching 'Google Docs') in either direction.
             hint_words = re.findall(r"[a-z0-9]{2,}", norm_hint)
             win_words = re.findall(r"[a-z0-9]{2,}", norm_win)
-            if len(hint_words) <= 1:
+            if len(hint_words) <= 1 or len(win_words) <= 1:
                 return bool(hint_words and win_words and hint_words == win_words)
             if norm_hint in norm_win or norm_win in norm_hint:
                 return True
@@ -807,6 +807,10 @@ class BridgeRuntime:
             return False
         if url_tokens:
             low = title_clean.lower()
+            # For product subdomains (e.g. music.youtube.com, docs.google.com), require the
+            # subdomain token so the parent brand window ('YouTube') does not falsely match.
+            if len(url_tokens) >= 2 and len(url_tokens[0]) >= 3:
+                return url_tokens[0] in low
             if any(tok in low for tok in url_tokens):
                 return True
         return False
@@ -2737,10 +2741,7 @@ class BridgeRuntime:
                             nav_tab_id = ext_nav.get("tab_id")
                             reused_visible_window = bool(
                                 visible_win is not None
-                                and (
-                                    ext_nav.get("matched_visible_window") is True
-                                    or ext_nav.get("reused_window") is True
-                                )
+                                and ext_nav.get("matched_visible_window") is True
                             )
                             focus_meta = self._ensure_extension_tab_visible(
                                 parsed_url.browser,
@@ -2817,10 +2818,7 @@ class BridgeRuntime:
                             nav_tab_id = ext_nav.get("tab_id")
                             reused_visible_window = bool(
                                 visible_win is not None
-                                and (
-                                    ext_nav.get("matched_visible_window") is True
-                                    or ext_nav.get("reused_window") is True
-                                )
+                                and ext_nav.get("matched_visible_window") is True
                             )
                             focus_meta = self._ensure_extension_tab_visible(
                                 parsed_ws.browser,

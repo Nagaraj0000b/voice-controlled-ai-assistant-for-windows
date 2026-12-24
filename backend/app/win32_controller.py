@@ -1290,7 +1290,11 @@ class Win32Controller:
             for win in windows:
                 if win.hwnd == hwnd:
                     return win
-            raise ValueError(f"Window handle {hwnd} not found among visible windows.")
+            raise ValueError(
+                f"Window handle {hwnd} not found among visible windows. "
+                "Use list_windows for Win32 hwnds, or browser_tabs(action='switch') for browser tabs "
+                "(Chrome window_id is not a Win32 hwnd)."
+            )
         if title_or_process:
             # Stage 0: Honor user-learned App Bindings before raw title/process substring matching
             if self.memory is not None:
@@ -1645,10 +1649,10 @@ class Win32Controller:
             - ``1``: substring match or strong token overlap with the tab title.
             - ``2``: no title hint provided or no match.
         """
-        hint = cls._strip_browser_title_suffix(title_hint or "")
+        hint = re.sub(r"^\(\d+\+?\)\s*", "", cls._strip_browser_title_suffix(title_hint or "")).strip()
         if not hint:
             return (2, 0)
-        base = cls._strip_browser_title_suffix(window_title)
+        base = re.sub(r"^\(\d+\+?\)\s*", "", cls._strip_browser_title_suffix(window_title)).strip()
         if not base:
             return (2, 0)
         if base == hint:

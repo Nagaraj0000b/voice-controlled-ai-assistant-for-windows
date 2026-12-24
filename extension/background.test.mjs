@@ -275,3 +275,91 @@ test('failed connection persists backoff state and honors backoff on subsequent 
   await flush();
   assert.equal(h.sockets.length, 1);
 });
+
+test('navigate_tab prefers focused/lastFocused window when two windows share the same active tab title', async () => {
+  const h = createHarness({
+    initialLocal: { bridgePort: 8765, pairingToken: 'e'.repeat(32) },
+    windows: [
+      {
+        id: 1859137846,
+        incognito: false,
+        focused: false,
+        state: 'normal',
+        tabs: [{ id: 10, active: true, title: 'YouTube' }],
+      },
+      {
+        id: 1859137989,
+        incognito: false,
+        focused: true,
+        state: 'maximized',
+        tabs: [{ id: 20, active: true, title: '(1) YouTube' }],
+      },
+    ],
+  });
+  await flush();
+  const sock = h.sockets[0];
+  sock.emitOpen();
+  await flush();
+  sock.emitMessage({ type: 'hello_ack', ok: true, version: '1.14.2' });
+  await flush();
+
+  sock.emitMessage({
+    type: 'rpc',
+    id: 'rpc_nav_dup_title',
+    op: 'navigate_tab',
+    params: {
+      url: 'https://music.youtube.com/',
+      same_tab: false,
+      preferred_window_title: '(1) YouTube - Google Chrome',
+    },
+  });
+  await flush();
+
+  assert.equal(h.createdTabs.length, 1);
+  assert.equal(
+    h.createdTabs[0].windowId,
+    1859137989,
+    'Must open YouTube Music in the focused foreground Chrome window, not the older background YouTube window'
+  );
+  const rpcReply = sock.sent.find((m) => m.type === 'rpc_result' && m.id === 'rpc_nav_dup_title');
+  assert.equal(rpcReply?.ok, true);
+  assert.equal(rpcReply?.window_id, 1859137989);
+  assert.equal(rpcReply?.matched_visible_window, true);
+});
+
+test('navigate_tab never confuses single-word YouTube with YouTube Music when matching preferred_window_title', async () => {
+  const h = createHarness({
+    initialLocal: { bridgePort: 8765, pairingToken: 'f'.repeat(32) },
+    windows: [
+      {
+        id: 101,
+        incognito: false,
+        focused: false,
+        state: 'normal',
+        tabs: [{ id: 1, active: true, title: 'YouTube Music' }],
+      },
+    ],
+  });
+  await flush();
+  const sock = h.sockets[0];
+  sock.emitOpen();
+  await flush();
+  sock.emitMessage({ type: 'hello_ack', ok: true, version: '1.14.2' });
+  await flush();
+
+  sock.emitMessage({
+    type: 'rpc',
+    id: 'rpc_nav_sibling',
+    op: 'navigate_tab',
+    params: {
+      url: 'https://music.youtube.com/',
+      same_tab: false,
+      preferred_window_title: '(1) YouTube - Google Chrome',
+    },
+  });
+  await flush();
+
+  const rpcReply = sock.sent.find((m) => m.type === 'rpc_result' && m.id === 'rpc_nav_sibling');
+  assert.equal(rpcReply?.ok, true);
+  assert.equal(rpcReply?.matched_visible_window, false);
+});
