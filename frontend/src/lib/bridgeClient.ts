@@ -689,7 +689,7 @@ export class WindowsBridgeClient {
         ...(opts?.liveCallId ? { live_call_id: opts.liveCallId } : {}),
         ...(opts?.safetyMode ? { safety_mode: opts.safetyMode } : {}),
       };
-      const needsKey = ['computer_use', 'draw_in_canvas', 'browser_task', 'quick_read_screen'].includes(toolName);
+      const needsKey = ['computer_use', 'draw_in_canvas', 'browser_task', 'quick_read_screen', 'deep_think'].includes(toolName);
       if (opts?.credentialId) {
         payload.credential_id = opts.credentialId;
       } else if (opts?.apiKey && needsKey) {

@@ -305,6 +305,18 @@ export const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
     })
     .strict(),
 
+  deep_think: z
+    .object({
+      prompt: z.string().min(1).max(12000),
+      context: z.string().max(16000).optional(),
+      include_screen: z.boolean().optional(),
+      include_clipboard: z.boolean().optional(),
+      paste_into_active_app: z.boolean().optional(),
+      press_enter: z.boolean().optional(),
+      monitor_index: z.number().int().min(1).max(16).optional(),
+    })
+    .strict(),
+
   computer_use: z
     .object({
       goal: z.string().min(2).max(1200),
@@ -732,6 +744,8 @@ export function formatToolVerb(toolName: string, args: Record<string, unknown>):
       return 'Organizing windows…';
     case 'quick_read_screen':
       return `Reading ${String(args.source ?? 'screen').replace(/_/g, ' ')}…`;
+    case 'deep_think':
+      return args.paste_into_active_app ? 'Thinking deeply & pasting…' : 'Thinking deeply…';
     case 'agent_status':
       return 'Checking status…';
     case 'agent_stop':
@@ -1042,6 +1056,42 @@ const BASE_TOOL_DECLARATIONS = [
         monitor_index: { type: 'INTEGER' },
       },
       required: ['source'],
+    },
+  },
+  {
+    name: 'deep_think',
+    description:
+      'High-thinking worker (gemini-3.5-flash-lite with ThinkingLevel.HIGH) for long-form writing (detailed prompts, specs, emails, reports, code) and deep multi-step reasoning/analysis. Always renders the full output in Chat with a Copy button, and optionally pastes it into the active app when paste_into_active_app=true.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        prompt: {
+          type: 'STRING',
+          description: 'Complete task instructions for the high-thinking worker, including all user requirements, tone, length, and constraints.',
+        },
+        context: {
+          type: 'STRING',
+          description: 'Optional extra background context or reference text from the conversation.',
+        },
+        include_screen: {
+          type: 'BOOLEAN',
+          description: 'Attach the current screen screenshot when the task depends on what is visible on screen.',
+        },
+        include_clipboard: {
+          type: 'BOOLEAN',
+          description: 'Include current clipboard text when the user references copied text.',
+        },
+        paste_into_active_app: {
+          type: 'BOOLEAN',
+          description: 'Set true ONLY when the user asked to write or paste the generated text directly into the currently focused app/input box.',
+        },
+        press_enter: {
+          type: 'BOOLEAN',
+          description: 'Keep false by default. Set true ONLY if the user explicitly asked to submit/send after pasting.',
+        },
+        monitor_index: { type: 'INTEGER' },
+      },
+      required: ['prompt'],
     },
   },
   {
@@ -1488,6 +1538,7 @@ export function buildSystemInstruction(input: number | SystemInstructionOptions)
     '   - Direct OS / native UIA actions (open_url, web_search, launch_app, focus_window, manage_window, click_ui_element for NATIVE Windows/taskbar controls ONLY, uia_set_value, media_control, file_action, open_windows_setting, organize_windows, get_system_info, draw_on_screen, mouse_click(at_cursor=true)) -> call directly.',
     '   - Real browser tabs & webpages (switch tab, read page, search/click inside YouTube/GitHub/Gmail/Docs) -> FIRST try browser_tabs / browser_read_page / browser_act (instant <100 ms DOM control via Companion Extension, zero screenshots, same tab!). If the extension is not connected, fall back cleanly to open_url/web_search(same_tab=true) or computer_use(goal="..."). NEVER use click_ui_element for webpage DOM.',
     '   - Reading/summarizing active window, screen, clipboard, or local file -> quick_read_screen.',
+    '   - DEEP THINKING & LONG-FORM WRITING (AUTO-DELEGATE): Whenever the user asks to write a long or detailed prompt, spec, email, essay, report, code, architecture plan, or deep analysis — OR explicitly says "think deeply" / "take your time" / "write a thorough..." — ALWAYS call deep_think(prompt=...) instead of giving a shallow fast reply. Set paste_into_active_app=true ONLY if they asked to write/paste it into the active app or input box (and keep press_enter=false unless explicitly asked to send/submit). Full output appears in Chat with a Copy button, so give only a brief 1-2 sentence spoken confirmation instead of reading the whole text aloud.',
     '   - For opening a named text editor and writing content, launch_app with wait_for_window=true, then call keyboard_type with target_window set to that editor after the launch succeeds. For simple arithmetic in Windows Calculator, use calculator_compute directly.',
     '   - For research, shopping, or comparisons, use browser_task with the entire goal so it can verify the requested count, source pages, and budget. For an explicit already-open tab, use browser_read_page and browser_act to inspect source pages. web_search only opens results; keep working until choices and constraints are checked, then give the comparison with source URLs. Never count a result above a stated budget.',
     '   - Unfamiliar desktop app -> call inspect_app_capabilities once to map its UIA controls and keyboard shortcuts into persistent memory.',

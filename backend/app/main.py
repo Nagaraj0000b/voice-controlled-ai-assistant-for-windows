@@ -104,6 +104,7 @@ from .voice_approval import (
 from .outcomes import extract_provider_diagnostic, scrub_sensitive_text
 from .policy import evaluate_policy
 from .privacy_shield import PrivacyShield, PrivacyShieldConfig
+from .deep_thinker import run_deep_think
 from .quick_reader import quick_read
 from .rea_bridge import ReaBridge, probe_re_tools
 from .routine_runner import RoutineRunner
@@ -147,6 +148,7 @@ from .schemas import (
     OpenUrlArgs,
     OpenWindowsSettingArgs,
     OrganizeWindowsArgs,
+    DeepThinkArgs,
     QuickReadScreenArgs,
     RecordCorrectionArgs,
     RoutineManageArgs,
@@ -177,7 +179,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller, resolve_app_executable
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.13.0"
+BRIDGE_VERSION = "1.14.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -2602,6 +2604,36 @@ class BridgeRuntime:
                             "v": 2,
                             "type": "telemetry_update",
                             "source": "quick_read_screen",
+                            **data["telemetry"],
+                        }
+                    )
+            elif name == "deep_think":
+                parsed_dt = DeepThinkArgs.model_validate(raw_args)
+                dt_key = self._resolve_api_key(req)
+                mem_brief = self.memory.build_execution_brief(
+                    parsed_dt.prompt,
+                    app_process=active_proc or None,
+                    max_chars=1600,
+                )
+                data = run_deep_think(
+                    prompt=parsed_dt.prompt,
+                    context=parsed_dt.context,
+                    include_screen=parsed_dt.include_screen,
+                    include_clipboard=parsed_dt.include_clipboard,
+                    paste_into_active_app=parsed_dt.paste_into_active_app,
+                    press_enter=parsed_dt.press_enter,
+                    monitor_index=parsed_dt.monitor_index,
+                    api_key=dt_key,
+                    controller=self.controller,
+                    screen_service=self.screen,
+                    memory_brief=mem_brief,
+                )
+                if isinstance(data.get("telemetry"), dict):
+                    self._emit_async_event(
+                        {
+                            "v": 2,
+                            "type": "telemetry_update",
+                            "source": "deep_think",
                             **data["telemetry"],
                         }
                     )
