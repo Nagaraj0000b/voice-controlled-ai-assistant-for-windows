@@ -1132,9 +1132,8 @@ function createDashboardWindow() {
   });
   dashboardWindow = child;
   child.on('page-title-updated', (event) => event.preventDefault());
-  if (process.env.PILL_ALLOW_CAPTURE !== '1') {
-    try { child.setContentProtection(true); } catch {}
-  }
+  // Keep the Dashboard capturable by OS screenshot tools for debugging;
+  // backend PrivacyShield masks "Gemini Live Dashboard" out of agent frames.
   const origin = new URL(IS_DEV ? DEV_URL : bridgeUrl).origin;
   child.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   child.webContents.on('will-navigate', (event, url) => {

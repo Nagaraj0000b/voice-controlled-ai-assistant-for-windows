@@ -62,6 +62,10 @@ DEFAULT_BLOCKED_DOMAINS: tuple[str, ...] = (
     "keepassxc.org",
 )
 
+# Always masked from agent capture (even when PrivacyShield is disabled or in pause_frame mode)
+# so the Dashboard can stay visible in OS screenshots for debugging without leaking to the agent.
+_SELF_APP_EXACT_TITLES: tuple[str, ...] = ("gemini live dashboard",)
+
 RedactionMode = Literal["mask_rects", "pause_frame"]
 
 # Matte dark slate matching Pill aesthetic — completely opaque, zero pixel leakage.
@@ -263,13 +267,14 @@ def apply_privacy_mask(
         return RedactionReport(redacted_count=0, reasons=(), frame_paused=False)
 
     draw = ImageDraw.Draw(img)
-    reasons = tuple(dict.fromkeys(r.reason for r in rects))
+    privacy_rects = [r for r in rects if not r.reason.startswith("self_app:")]
+    reasons = tuple(dict.fromkeys(r.reason for r in privacy_rects))
 
-    if redaction_mode == "pause_frame" and any(r.reason.startswith("blocked_") for r in rects):
+    if redaction_mode == "pause_frame" and any(r.reason.startswith("blocked_") for r in privacy_rects):
         draw.rectangle([0, 0, img.width, img.height], fill=_MASK_FILL)
         label = "PRIVACY SHIELD · CAPTURE PAUSED"
         draw.text((max(16, img.width // 2 - 110), max(16, img.height // 2 - 8)), label, fill=_MASK_TEXT)
-        return RedactionReport(redacted_count=len(rects), reasons=reasons, frame_paused=True)
+        return RedactionReport(redacted_count=len(privacy_rects), reasons=reasons, frame_paused=True)
 
     scale_x = img.width / float(max(1, monitor.width))
     scale_y = img.height / float(max(1, monitor.height))
@@ -281,6 +286,9 @@ def apply_privacy_mask(
         x2 = max(0, min(img.width, int(round((rect.right - monitor.left) * scale_x))))
         y2 = max(0, min(img.height, int(round((rect.bottom - monitor.top) * scale_y))))
         if x2 <= x1 or y2 <= y1:
+            continue
+        if rect.reason.startswith("self_app:"):
+            draw.rectangle([x1, y1, x2, y2], fill=_MASK_FILL)
             continue
         draw.rectangle([x1, y1, x2, y2], fill=_MASK_FILL, outline=_MASK_BORDER, width=2)
         if (x2 - x1) >= 120 and (y2 - y1) >= 24:
@@ -388,13 +396,11 @@ class PrivacyShield:
         """Compute physical screen rectangles to mask on `monitor` with Z-order occlusion awareness."""
         with self._lock:
             cfg = self._config
-        if not cfg.enabled:
-            return []
 
         mon_rect = (monitor.left, monitor.top, monitor.left + monitor.width, monitor.top + monitor.height)
-        blocked_procs = {p.strip().lower() for p in cfg.blocked_processes if p.strip()}
-        title_keywords = [k.strip().lower() for k in cfg.blocked_title_keywords if k.strip()]
-        if not cfg.mask_incognito_windows:
+        blocked_procs = {p.strip().lower() for p in cfg.blocked_processes if p.strip()} if cfg.enabled else set()
+        title_keywords = [k.strip().lower() for k in cfg.blocked_title_keywords if k.strip()] if cfg.enabled else []
+        if cfg.enabled and not cfg.mask_incognito_windows:
             title_keywords = [k for k in title_keywords if k not in ("inprivate", "incognito", "private browsing")]
 
         results: list[PrivacyRect] = []
@@ -419,7 +425,9 @@ class PrivacyShield:
             title_low = (title or "").lower()
 
             matched_reason: str | None = None
-            if proc_low and proc_low in blocked_procs:
+            if title_low in _SELF_APP_EXACT_TITLES:
+                matched_reason = "self_app:dashboard"
+            elif proc_low and proc_low in blocked_procs:
                 matched_reason = f"blocked_process:{proc_low}"
             else:
                 for kw in title_keywords:
@@ -433,10 +441,14 @@ class PrivacyShield:
                 covering_rects.append(inter)
 
         # Mask password inputs on the visible foreground window (even if not in blocklist!)
-        if cfg.mask_password_fields and fg_entry is not None:
+        if cfg.enabled and cfg.mask_password_fields and fg_entry is not None:
             fg_hwnd, fg_rect = fg_entry
             # Skip redundant UIA query if the entire foreground window is already masked
-            if not any(r.reason.startswith("blocked_") and _rect_covers((r.left, r.top, r.right, r.bottom), fg_rect) for r in results):
+            if not any(
+                r.reason.startswith(("blocked_", "self_app:"))
+                and _rect_covers((r.left, r.top, r.right, r.bottom), fg_rect)
+                for r in results
+            ):
                 for pr in self._get_password_rects_cached(fg_hwnd, fg_rect, monitor):
                     clipped = _intersect_rect(pr, mon_rect)
                     if clipped is not None:
@@ -447,14 +459,16 @@ class PrivacyShield:
         return results
 
     def redact_image(self, img: Image.Image, monitor: MonitorInfo) -> RedactionReport:
-        """Apply active privacy redactions to `img` in-place and record telemetry."""
+        """Apply active privacy redactions and always-on self-app masking to `img` in-place."""
         with self._lock:
             cfg = self._config
-        if not cfg.enabled:
-            report = RedactionReport()
-        else:
-            rects = self.get_redaction_rects(monitor)
-            report = apply_privacy_mask(img, monitor, rects, redaction_mode=cfg.redaction_mode)
+        rects = self.get_redaction_rects(monitor)
+        report = apply_privacy_mask(
+            img,
+            monitor,
+            rects,
+            redaction_mode=cfg.redaction_mode if cfg.enabled else "mask_rects",
+        )
         with self._lock:
             self._last_report = report
             self._last_update_ts = time.monotonic()

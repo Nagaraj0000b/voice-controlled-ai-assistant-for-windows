@@ -128,3 +128,46 @@ def test_privacy_domain_blocking_and_rest_round_trip() -> None:
         finally:
             runtime.memory.update_preferences(orig_prefs)
             runtime.apply_preferences(runtime.memory.get_preferences())
+
+
+def test_dashboard_always_masked_from_agent_without_triggering_pause_or_badge() -> None:
+    """Gemini Live Dashboard stays capturable by OS tools but is always masked in agent frames."""
+    fake_windows = [
+        (401, "electron.exe", "Gemini Live Dashboard", (540, 20, 990, 580), True),
+        (402, "notepad.exe", "notes.txt - Notepad", (0, 0, 500, 600), False),
+    ]
+
+    # Even in pause_frame mode, the dashboard is masked cleanly without blanking the whole screen
+    shield_pause = PrivacyShield(
+        config=PrivacyShieldConfig(enabled=True, mask_password_fields=False, redaction_mode="pause_frame"),
+        window_enumerator=lambda: fake_windows,
+    )
+    img = Image.new("RGB", (1000, 600), (220, 220, 220))
+    rep = shield_pause.redact_image(img, _mon())
+    assert rep.frame_paused is False
+    assert rep.redacted_count == 0
+    assert img.getpixel((700, 300)) == (9, 9, 11)
+    assert img.getpixel((200, 300)) == (220, 220, 220)
+
+    # Even when PrivacyShield is disabled, the dashboard is still masked from the agent
+    shield_off = PrivacyShield(
+        config=PrivacyShieldConfig(enabled=False, mask_password_fields=False),
+        window_enumerator=lambda: fake_windows,
+    )
+    img2 = Image.new("RGB", (1000, 600), (220, 220, 220))
+    rep2 = shield_off.redact_image(img2, _mon())
+    assert rep2.redacted_count == 0
+    assert img2.getpixel((700, 300)) == (9, 9, 11)
+    assert img2.getpixel((200, 300)) == (220, 220, 220)
+
+    # When occluded by a higher Z-order foreground window, the foreground window is untouched
+    shield_occluded = PrivacyShield(
+        config=PrivacyShieldConfig(enabled=True, mask_password_fields=False),
+        window_enumerator=lambda: [
+            (403, "code.exe", "main.py - Visual Studio Code", (0, 0, 1000, 600), True),
+            (401, "electron.exe", "Gemini Live Dashboard", (540, 20, 990, 580), False),
+        ],
+    )
+    img3 = Image.new("RGB", (1000, 600), (180, 190, 200))
+    shield_occluded.redact_image(img3, _mon())
+    assert img3.getpixel((700, 300)) == (180, 190, 200)
