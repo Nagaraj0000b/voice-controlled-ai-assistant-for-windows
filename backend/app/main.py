@@ -177,7 +177,7 @@ from .task_store import TaskCheckpointStore
 from .win32_controller import Win32Controller, resolve_app_executable
 from .workflows import CreateWorkflowRequest, WorkflowStore
 
-BRIDGE_VERSION = "1.12.0"
+BRIDGE_VERSION = "1.13.0"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
@@ -1479,6 +1479,56 @@ class BridgeRuntime:
                 self.events.append(lease.run_id, result.model_dump(), state=state, clear_approval=True, terminal_result=result.model_dump())
                 self.run_manager.finalize_lease(lease.run_id, status=state, terminal_result=result.model_dump())
                 return result
+
+            # v1.13.0 Saved Routine Replay: run exact/trigger-matched non-parameterized saved routines locally
+            if not parsed.resume and not parsed.task_id:
+                goal_low = (parsed.goal or "").strip().lower()
+                matched_routine = None
+                if goal_low:
+                    for cand in self.memory.list_routines(limit=50):
+                        if cand.parameters:
+                            continue
+                        if goal_low == cand.name.lower() or any(
+                            t.strip() and (goal_low == t.strip().lower() or t.strip().lower() in goal_low)
+                            for t in cand.trigger_phrases
+                        ):
+                            matched_routine = cand
+                            break
+                if matched_routine is not None and matched_routine.steps:
+                    _on_step({"phase": "acting", "intent": f"Running saved routine: {matched_routine.name}", "step": 1})
+                    rt_res = self.routine_runner.run(
+                        matched_routine,
+                        api_key=api_key,
+                        safety_mode=req.safety_mode,
+                        cancel_event=lease.cancel_event,
+                        on_step=_on_step,
+                        on_confirm=_on_confirm,
+                    )
+                    if rt_res.get("ok"):
+                        self.memory.record_routine_run(matched_routine.id)
+                        elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+                        out_rt = {
+                            "run_id": lease.run_id,
+                            "task_id": checkpoint.task_id,
+                            "state": "succeeded",
+                            "ok": True,
+                            "completed": True,
+                            "mode": "routine_replay",
+                            "routine_id": matched_routine.id,
+                            "summary": rt_res.get("summary") or f"Completed saved routine '{matched_routine.name}'.",
+                            "verified_actions": int(rt_res.get("completed_steps", 0)),
+                            "steps_taken": int(rt_res.get("completed_steps", 0)),
+                        }
+                        result = ToolExecutionResult(
+                            request_id=req.request_id,
+                            tool_name="computer_use",
+                            ok=True,
+                            execution_ms=elapsed,
+                            data=out_rt,
+                        )
+                        self.events.append(lease.run_id, result.model_dump(), state="succeeded", clear_approval=True, terminal_result=result.model_dump())
+                        self.run_manager.finalize_lease(lease.run_id, status="succeeded", terminal_result=result.model_dump())
+                        return result
 
             # v1.3.0 Graduated Playbook Replay: run verified deterministic playbooks locally in <1s
             if not parsed.resume and not parsed.task_id:

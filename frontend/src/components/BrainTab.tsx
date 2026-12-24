@@ -1,24 +1,24 @@
 /**
- * Dedicated Dashboard "Brain / Teach" tab (v1.10.0).
+ * Redesigned Routines & Memory panel (v1.13.0).
  *
- * Splits the heavy learning, installed-apps map, Teach-by-Demonstration recorder,
- * memory/preferences, and error-log analysis tools out of Setup into four focused
- * sub-views: Teach, Apps, Memory, and Logs.
+ * Clean, uncluttered desktop utility UI with zero duplicate buckets:
+ * - Routines: Saved vs Detected tabs + collapsible New Routine (Teach-by-Demo or Quick Routine).
+ * - Memory: Rules (with collapsible Add Rule + search), Context (standing preferences + guardrails),
+ *   and Apps (searchable installed apps + voice aliases).
  */
 
 import React, { useMemo, useState } from 'react';
 import {
-  Activity,
   AppWindow,
-  Brain,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Circle,
   Pin,
   Play,
   Plus,
   RefreshCw,
   Search,
-  ShieldAlert,
   Square,
   Trash2,
   X,
@@ -33,6 +33,7 @@ import type {
   MemoryStats,
   Playbook,
   Routine,
+  RoutineStep,
   TeachTaskStatus,
   UserPreferences,
 } from '../types/app';
@@ -48,6 +49,7 @@ export interface BrainTabProps {
 
   routines: Routine[];
   onRunRoutine: (id: string, params?: Record<string, string>) => void;
+  onCreateQuickRoutine?: (name: string, steps: RoutineStep[]) => void;
   onDeleteRoutine: (id: string) => void;
 
   playbooks: Playbook[];
@@ -83,21 +85,29 @@ export interface BrainTabProps {
   onDeleteErrorLesson: (id: string) => void;
 }
 
-/**
- * Modular Brain & Teach panel providing full inspection and control over:
- * 1. Show-Once Teach Mode + Parameterized Routines/Playbooks
- * 2. Ground-Truth Synced Installed Apps Map + Learned Aliases
- * 3. Memory, Preferences & Instant Correction Rules
- * 4. RunTrace Reliability Metrics + Scored Error Lessons
- */
 export const BrainTab: React.FC<BrainTabProps> = (props) => {
   const [subTab, setSubTab] = useState<BrainSubTab>(props.section === 'memory' ? 'memory' : 'teach');
+  const [routineTab, setRoutineTab] = useState<'saved' | 'detected'>('saved');
+  const [memoryTab, setMemoryTab] = useState<'rules' | 'context' | 'apps'>('rules');
 
-  // Teach Mode state
+  // Routines creation state
+  const [showNewRoutine, setShowNewRoutine] = useState(false);
+  const [newRoutineMode, setNewRoutineMode] = useState<'teach' | 'quick'>('teach');
   const [teachName, setTeachName] = useState('');
   const [teachNarration, setTeachNarration] = useState('');
   const [teachBusy, setTeachBusy] = useState(false);
+  const [quickName, setQuickName] = useState('');
+  const [quickKind, setQuickKind] = useState<'open_url' | 'launch_app' | 'web_search'>('open_url');
+  const [quickTarget, setQuickTarget] = useState('');
+  const [expandedRoutineId, setExpandedRoutineId] = useState<string | null>(null);
   const [routineParams, setRoutineParams] = useState<Record<string, Record<string, string>>>({});
+
+  // Memory state
+  const [memoryQuery, setMemoryQuery] = useState('');
+  const [showAddRule, setShowAddRule] = useState(false);
+  const [mistakeDraft, setMistakeDraft] = useState('');
+  const [fixDraft, setFixDraft] = useState('');
+  const [savingRule, setSavingRule] = useState(false);
 
   // Installed Apps state
   const [appQuery, setAppQuery] = useState('');
@@ -105,13 +115,21 @@ export const BrainTab: React.FC<BrainTabProps> = (props) => {
   const [bindingAppId, setBindingAppId] = useState<string | null>(null);
   const [aliasDraft, setAliasDraft] = useState('');
 
-  // Correction / Rule form
-  const [mistakeDraft, setMistakeDraft] = useState('');
-  const [fixDraft, setFixDraft] = useState('');
-  const [savingRule, setSavingRule] = useState(false);
-
-  // Log analysis busy state
+  // Log analysis state
   const [analyzingLogs, setAnalyzingLogs] = useState(false);
+
+  const filteredMemory = useMemo(() => {
+    const q = memoryQuery.trim().toLowerCase();
+    if (!q) return props.memoryItems.slice(0, 40);
+    return props.memoryItems
+      .filter(
+        (m) =>
+          m.title.toLowerCase().includes(q) ||
+          m.content.toLowerCase().includes(q) ||
+          m.category.toLowerCase().includes(q)
+      )
+      .slice(0, 40);
+  }, [props.memoryItems, memoryQuery]);
 
   const filteredInstalled = useMemo(() => {
     const q = appQuery.trim().toLowerCase();
@@ -142,9 +160,27 @@ export const BrainTab: React.FC<BrainTabProps> = (props) => {
       await props.onStopTeach(teachName.trim() || undefined);
       setTeachName('');
       setTeachNarration('');
+      setShowNewRoutine(false);
     } finally {
       setTeachBusy(false);
     }
+  };
+
+  const handleCreateQuick = (e: React.FormEvent) => {
+    e.preventDefault();
+    const n = quickName.trim();
+    const t = quickTarget.trim();
+    if (!n || !t || !props.onCreateQuickRoutine) return;
+    const step: RoutineStep =
+      quickKind === 'open_url'
+        ? { kind: 'open_url', args: { url: t, same_tab: false }, label: `Open ${t}` }
+        : quickKind === 'launch_app'
+          ? { kind: 'launch_app', args: { target: t }, label: `Launch ${t}` }
+          : { kind: 'web_search', args: { query: t, engine: 'youtube', same_tab: true }, label: `YouTube: ${t}` };
+    props.onCreateQuickRoutine(n, [step]);
+    setQuickName('');
+    setQuickTarget('');
+    setShowNewRoutine(false);
   };
 
   const handleRescan = async () => {
@@ -167,635 +203,861 @@ export const BrainTab: React.FC<BrainTabProps> = (props) => {
 
   const handleAddRule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!mistakeDraft.trim() || !fixDraft.trim()) return;
+    if (!fixDraft.trim()) return;
     setSavingRule(true);
     try {
       await props.onRecordCorrection({
-        mistake: mistakeDraft.trim(),
+        mistake: mistakeDraft.trim() || 'Default behavior',
         correct_behavior: fixDraft.trim(),
       });
       setMistakeDraft('');
       setFixDraft('');
+      setShowAddRule(false);
     } finally {
       setSavingRule(false);
     }
   };
 
-  const subTabs: Array<{ id: BrainSubTab; label: string; count?: number }> = [
-    { id: 'teach', label: 'Teach', count: props.routines.length },
-    { id: 'apps', label: 'Apps Map', count: props.installedApps.length },
-    { id: 'memory', label: 'Memory', count: props.memoryItems.length },
-    { id: 'logs', label: 'Logs & Rules', count: props.errorLessons.length },
-  ];
+  const showRoutinesView = props.section === 'routines' || (!props.section && subTab === 'teach');
+  const showMemoryView = props.section === 'memory' || (!props.section && subTab !== 'teach');
+
+  const activeMemoryTab = props.section
+    ? memoryTab
+    : subTab === 'apps'
+      ? 'apps'
+      : subTab === 'logs'
+        ? 'context'
+        : 'rules';
 
   return (
-    <div className="space-y-3 text-[11px]">
-      {/* Sub-navigation bar */}
-      <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.025] p-1">
-        {subTabs.filter(t => !props.section || (props.section === 'routines' ? t.id === 'teach' : t.id !== 'teach')).map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setSubTab(t.id)}
-            className={`flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-medium transition-colors ${
-              subTab === t.id
-                ? 'bg-zinc-100 text-zinc-950'
-                : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100'
-            }`}
-          >
-            <span>{t.label}</span>
-            {typeof t.count === 'number' && (
-              <span
-                className={`rounded-full px-1.5 py-0.2 text-[9px] ${
-                  subTab === t.id ? 'bg-zinc-900/15 text-zinc-900' : 'bg-white/[0.08] text-zinc-400'
-                }`}
-              >
-                {t.count}
-              </span>
-            )}
-          </button>
-        ))}
-      </div>
-
-      {/* 1. TEACH MODE & PARAMETERIZED ROUTINES */}
-      {subTab === 'teach' && (
-        <div className="space-y-3">
-          <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-3 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                <Brain className="h-3.5 w-3.5 text-cyan-400" />
-                <span className="font-semibold text-zinc-100">Show-Once Teach Mode</span>
-              </div>
-              {props.teachStatus.recording ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/20 px-2 py-0.5 text-[10px] font-medium text-rose-300">
-                  <Circle className="h-2 w-2 animate-pulse fill-rose-400 text-rose-400" />
-                  Recording · {props.teachStatus.step_count} steps
-                </span>
-              ) : (
-                <span className="text-[10px] text-zinc-500">PrivacyShield auto-redacts secrets</span>
-              )}
-            </div>
-
-            {!props.teachStatus.recording ? (
-              <div className="space-y-2">
-                <input
-                  type="text"
-                  value={teachName}
-                  onChange={(e) => setTeachName(e.target.value)}
-                  placeholder="Task name (e.g. Play Song on Spotify, Export Weekly Report)"
-                  className="w-full rounded-lg border border-white/[0.09] bg-black/30 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder-zinc-500 focus:border-cyan-400/50 focus:outline-none"
-                />
-                <input
-                  type="text"
-                  value={teachNarration}
-                  onChange={(e) => setTeachNarration(e.target.value)}
-                  placeholder="Optional hint (e.g. search song name and click first play button)"
-                  className="w-full rounded-lg border border-white/[0.09] bg-black/30 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder-zinc-500 focus:border-cyan-400/50 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  disabled={teachBusy}
-                  onClick={handleStartTeach}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-500/20 px-3 py-1.5 font-medium text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50"
-                >
-                  <Circle className="h-3 w-3 fill-cyan-300 text-cyan-300" />
-                  Start Teaching (Show Once)
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <div className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-2 text-[10.5px] text-rose-100">
-                  Demonstrating <span className="font-semibold">{props.teachStatus.task_name}</span>. Perform the task
-                  normally on Windows, then click Stop &amp; Save (or say &ldquo;I&apos;m done showing you&rdquo;).
-                </div>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    disabled={teachBusy}
-                    onClick={handleStopTeach}
-                    className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-500/25 px-3 py-1.5 font-medium text-emerald-200 hover:bg-emerald-500/35 disabled:opacity-50"
-                  >
-                    <Square className="h-3 w-3 fill-current" />
-                    Stop &amp; Save Task
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => props.onCancelTeach()}
-                    className="flex items-center justify-center gap-1 rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-zinc-400 hover:text-zinc-100"
-                  >
-                    <X className="h-3 w-3" />
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Taught & Saved Routines */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between px-0.5">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Taught Tasks &amp; Routines ({props.routines.length})
-              </span>
-            </div>
-            {props.routines.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-white/[0.08] p-3 text-center text-zinc-500">
-                No taught tasks yet. Click &ldquo;Start Teaching&rdquo; or say &ldquo;Watch me do X&rdquo;.
-              </div>
-            ) : (
-              props.routines.map((rt) => {
-                const paramMap = routineParams[rt.id] ?? {};
-                return (
-                  <div
-                    key={rt.id}
-                    className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-2.5 space-y-2"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate font-medium text-zinc-100">{rt.name}</span>
-                          {rt.source === 'user_demo' && (
-                            <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-medium text-cyan-300">
-                              TAUGHT
-                            </span>
-                          )}
-                          <span className="text-[10px] text-zinc-500">
-                            {rt.steps.length} step{rt.steps.length === 1 ? '' : 's'}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 truncate text-[10px] text-zinc-500">
-                          {rt.steps.map((s) => s.label || s.kind).join(' → ')}
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => props.onRunRoutine(rt.id, paramMap)}
-                          title="Run task"
-                          className="rounded-lg bg-emerald-500/20 p-1.5 text-emerald-300 hover:bg-emerald-500/30"
-                        >
-                          <Play className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => props.onDeleteRoutine(rt.id)}
-                          title="Delete task"
-                          className="rounded-lg p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </div>
-                    {rt.parameters && rt.parameters.length > 0 && (
-                      <div className="grid grid-cols-1 gap-1.5 border-t border-white/[0.06] pt-2">
-                        {rt.parameters.map((p) => (
-                          <div key={p.name} className="flex items-center gap-1.5">
-                            <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9.5px] text-cyan-300">
-                              {`{{${p.name}}}`}
-                            </span>
-                            <input
-                              type="text"
-                              value={paramMap[p.name] ?? ''}
-                              onChange={(e) =>
-                                setRoutineParams((prev) => ({
-                                  ...prev,
-                                  [rt.id]: { ...(prev[rt.id] ?? {}), [p.name]: e.target.value },
-                                }))
-                              }
-                              placeholder={p.description || `Value for ${p.name}`}
-                              className="min-w-0 flex-1 rounded border border-white/[0.08] bg-black/30 px-2 py-0.5 text-[10px] text-zinc-100 placeholder-zinc-500 focus:border-cyan-400/40 focus:outline-none"
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          {props.playbooks.length > 0 && (
-            <div className="space-y-1.5">
-              <span className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Auto-Learned Playbooks ({props.playbooks.length})
-              </span>
-              {props.playbooks.slice(0, 6).map((pb) => (
-                <div
-                  key={pb.id}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.02] px-2.5 py-2"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-zinc-200">{pb.name}</div>
-                    <div className="text-[10px] text-zinc-500">
-                      conf {Math.round(pb.confidence * 100)}% · ok {pb.success_count}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => props.onRunPlaybook(pb.id)}
-                      className="rounded-lg bg-white/[0.06] px-2 py-1 text-[10px] text-zinc-200 hover:bg-white/[0.12]"
-                    >
-                      Run
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => props.onPromotePlaybook(pb.id)}
-                      className="rounded-lg bg-cyan-500/15 px-2 py-1 text-[10px] text-cyan-300 hover:bg-cyan-500/25"
-                    >
-                      Save
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => props.onDeletePlaybook(pb.id)}
-                      className="rounded-lg p-1 text-zinc-500 hover:text-rose-300"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
+    <div className="space-y-3.5 text-[12.5px]">
+      {/* Legacy pill-sheet sub-nav (only when section is not scoped) */}
+      {!props.section && (
+        <div className="flex items-center gap-4 border-b border-white/[0.08]">
+          {(
+            [
+              { id: 'teach', label: 'Routines', count: props.routines.length },
+              { id: 'memory', label: 'Rules', count: props.memoryItems.length },
+              { id: 'logs', label: 'Context', count: props.errorLessons.length },
+              { id: 'apps', label: 'Apps', count: props.installedApps.length },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSubTab(t.id)}
+              className={`pb-2 text-[12px] font-medium border-b-2 transition-colors ${
+                subTab === t.id
+                  ? 'border-[#60a5fa] text-[#eceef2]'
+                  : 'border-transparent text-[#8e95a4] hover:text-[#eceef2]'
+              }`}
+            >
+              {t.label} <span className="text-[#5d6472] ml-0.5">{t.count}</span>
+            </button>
+          ))}
         </div>
       )}
 
-      {/* 2. INSTALLED APPS MAP & LEARNED ALIASES */}
-      {subTab === 'apps' && (
-        <div className="space-y-3">
-          <div className="flex items-center gap-1.5">
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3 w-3 text-zinc-500" />
-              <input
-                type="text"
-                value={appQuery}
-                onChange={(e) => setAppQuery(e.target.value)}
-                placeholder="Search installed Windows apps..."
-                className="w-full rounded-lg border border-white/[0.09] bg-black/30 py-1.5 pl-7 pr-2.5 text-[11px] text-zinc-100 placeholder-zinc-500 focus:border-cyan-400/50 focus:outline-none"
-              />
+      {/* ================================================================= */}
+      {/* ROUTINES VIEW                                                     */}
+      {/* ================================================================= */}
+      {showRoutinesView && (
+        <div className="space-y-3.5">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#eceef2]">Routines</h2>
+              <p className="text-[12px] text-[#8e95a4] mt-0.5">
+                Show Gemini a repeatable task once, then replay it anytime.
+              </p>
             </div>
-            <button
-              type="button"
-              disabled={rescanning}
-              onClick={handleRescan}
-              className="flex shrink-0 items-center gap-1 rounded-lg bg-cyan-500/20 px-2.5 py-1.5 font-medium text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3 w-3 ${rescanning ? 'animate-spin' : ''}`} />
-              Rescan
-            </button>
+            {!props.teachStatus.recording && (
+              <button
+                type="button"
+                onClick={() => setShowNewRoutine((v) => !v)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#2563eb] px-2.5 py-1.5 text-[12px] font-medium text-white hover:bg-[#1d4ed8] transition-colors"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>New routine</span>
+              </button>
+            )}
           </div>
 
-          {props.appBindings.length > 0 && (
-            <div className="space-y-1.5">
-              <span className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Pinned Voice Aliases ({props.appBindings.length})
-              </span>
-              {props.appBindings.map((b) => (
-                <div
-                  key={b.id}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-cyan-500/20 bg-cyan-500/[0.06] px-2.5 py-2"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-zinc-100">{b.canonical_name}</div>
-                    <div className="truncate text-[10px] text-cyan-300/80">
-                      Aliases: {b.aliases.join(', ')} · {b.process_name || b.launch_kind}
-                    </div>
+          {/* Active recording state OR collapsible creation panel */}
+          {(props.teachStatus.recording || showNewRoutine) && (
+            <div className="rounded-lg border border-white/[0.08] bg-[#171a21] p-3.5 space-y-3">
+              {props.teachStatus.recording ? (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-[#eceef2]">Recording demonstration</span>
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-300">
+                      <Circle className="h-2 w-2 animate-pulse fill-rose-400 text-rose-400" />
+                      Recording · {props.teachStatus.step_count} steps
+                    </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => props.onDeleteAppBinding(b.id)}
-                    title="Delete alias"
-                    className="rounded-lg p-1 text-zinc-400 hover:text-rose-300"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
+                  <p className="text-[12px] text-[#8e95a4]">
+                    Demonstrating <span className="font-medium text-[#eceef2]">{props.teachStatus.task_name}</span>.
+                    Perform the task normally on Windows, then click Stop &amp; Save.
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={teachBusy}
+                      onClick={handleStopTeach}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      Stop &amp; Save Task
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => props.onCancelTeach()}
+                      className="inline-flex items-center justify-center gap-1 rounded-md border border-white/[0.1] px-3 py-1.5 text-[12px] text-[#8e95a4] hover:text-[#eceef2]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      Cancel
+                    </button>
+                  </div>
                 </div>
-              ))}
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setNewRoutineMode('teach')}
+                        className={`rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors ${
+                          newRoutineMode === 'teach'
+                            ? 'bg-white/[0.08] text-[#eceef2]'
+                            : 'text-[#8e95a4] hover:text-[#eceef2]'
+                        }`}
+                      >
+                        Record by showing
+                      </button>
+                      {props.onCreateQuickRoutine && (
+                        <button
+                          type="button"
+                          onClick={() => setNewRoutineMode('quick')}
+                          className={`rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors ${
+                            newRoutineMode === 'quick'
+                              ? 'bg-white/[0.08] text-[#eceef2]'
+                              : 'text-[#8e95a4] hover:text-[#eceef2]'
+                          }`}
+                        >
+                          Quick action
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowNewRoutine(false)}
+                      className="text-[#8e95a4] hover:text-[#eceef2]"
+                      aria-label="Close new routine panel"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {newRoutineMode === 'teach' ? (
+                    <div className="space-y-2.5">
+                      <input
+                        type="text"
+                        value={teachName}
+                        onChange={(e) => setTeachName(e.target.value)}
+                        placeholder="Routine name (e.g. Export Weekly Report)"
+                        className="w-full rounded-md border border-white/[0.09] bg-[#111318] px-2.5 py-1.5 text-[12px] text-[#eceef2] placeholder-[#5d6472] focus:border-[#60a5fa] focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={teachNarration}
+                        onChange={(e) => setTeachNarration(e.target.value)}
+                        placeholder="Optional hint (e.g. search song and click play)"
+                        className="w-full rounded-md border border-white/[0.09] bg-[#111318] px-2.5 py-1.5 text-[12px] text-[#eceef2] placeholder-[#5d6472] focus:border-[#60a5fa] focus:outline-none"
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowNewRoutine(false)}
+                          className="rounded-md px-3 py-1.5 text-[12px] text-[#8e95a4] hover:text-[#eceef2]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={teachBusy}
+                          onClick={handleStartTeach}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-[#2563eb] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1d4ed8] disabled:opacity-50"
+                        >
+                          <Circle className="h-2.5 w-2.5 fill-white text-white" />
+                          Start recording
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <form onSubmit={handleCreateQuick} className="space-y-2.5">
+                      <input
+                        type="text"
+                        value={quickName}
+                        onChange={(e) => setQuickName(e.target.value)}
+                        placeholder="Routine name (e.g. Morning Docs)"
+                        className="w-full rounded-md border border-white/[0.09] bg-[#111318] px-2.5 py-1.5 text-[12px] text-[#eceef2] placeholder-[#5d6472] focus:border-[#60a5fa] focus:outline-none"
+                      />
+                      <div className="flex gap-2">
+                        <select
+                          value={quickKind}
+                          onChange={(e) => setQuickKind(e.target.value as 'open_url' | 'launch_app' | 'web_search')}
+                          className="rounded-md border border-white/[0.09] bg-[#111318] px-2 py-1.5 text-[12px] text-[#eceef2] focus:border-[#60a5fa] focus:outline-none"
+                        >
+                          <option value="open_url">Open URL</option>
+                          <option value="launch_app">Launch App</option>
+                          <option value="web_search">YouTube Search</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={quickTarget}
+                          onChange={(e) => setQuickTarget(e.target.value)}
+                          placeholder={
+                            quickKind === 'open_url'
+                              ? 'https://example.com'
+                              : quickKind === 'launch_app'
+                                ? 'Spotify'
+                                : 'lofi beats'
+                          }
+                          className="min-w-0 flex-1 rounded-md border border-white/[0.09] bg-[#111318] px-2.5 py-1.5 text-[12px] text-[#eceef2] placeholder-[#5d6472] focus:border-[#60a5fa] focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowNewRoutine(false)}
+                          className="rounded-md px-3 py-1.5 text-[12px] text-[#8e95a4] hover:text-[#eceef2]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={!quickName.trim() || !quickTarget.trim()}
+                          className="rounded-md bg-[#2563eb] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1d4ed8] disabled:opacity-40"
+                        >
+                          Save routine
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between px-0.5">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Ground-Truth Installed Apps ({props.installedApps.length})
-              </span>
-              <span className="text-[10px] text-zinc-500">Pin favorite apps to prioritize in Live</span>
-            </div>
-            {filteredInstalled.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-white/[0.08] p-3 text-center text-zinc-500">
-                No synced apps match. Click &ldquo;Rescan&rdquo; to index your Windows apps.
+          {/* Clean Underline Tabs: Saved vs Detected */}
+          <div className="flex items-center gap-4 border-b border-white/[0.08]">
+            <button
+              type="button"
+              onClick={() => setRoutineTab('saved')}
+              className={`pb-2 text-[12.5px] font-medium border-b-2 transition-colors ${
+                routineTab === 'saved'
+                  ? 'border-[#60a5fa] text-[#eceef2]'
+                  : 'border-transparent text-[#8e95a4] hover:text-[#eceef2]'
+              }`}
+            >
+              Saved <span className="text-[#5d6472] ml-0.5">{props.routines.length}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRoutineTab('detected')}
+              className={`pb-2 text-[12.5px] font-medium border-b-2 transition-colors ${
+                routineTab === 'detected'
+                  ? 'border-[#60a5fa] text-[#eceef2]'
+                  : 'border-transparent text-[#8e95a4] hover:text-[#eceef2]'
+              }`}
+            >
+              Detected <span className="text-[#5d6472] ml-0.5">{props.playbooks.length}</span>
+            </button>
+          </div>
+
+          {/* Saved Routines List */}
+          {routineTab === 'saved' && (
+            props.routines.length === 0 ? (
+              <div className="rounded-lg border border-white/[0.08] bg-[#171a21] p-5 text-center">
+                <p className="text-[13px] font-medium text-[#eceef2]">No saved routines</p>
+                <p className="text-[12px] text-[#8e95a4] mt-1">
+                  Click New routine to show Gemini a repeatable task once, or say &ldquo;Watch me do X&rdquo;.
+                </p>
               </div>
             ) : (
-              <div className="space-y-1.5">
-                {filteredInstalled.map((app) => (
-                  <div
-                    key={app.id}
-                    className="rounded-xl border border-white/[0.07] bg-white/[0.02] px-2.5 py-2 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0 flex items-center gap-2">
-                        <AppWindow className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-zinc-100">{app.display_name}</div>
-                          <div className="truncate text-[10px] text-zinc-500">
-                            {app.process_name || app.launch_kind} · {app.source}
+              <div className="rounded-lg border border-white/[0.08] bg-[#171a21] divide-y divide-white/[0.06] overflow-hidden">
+                {props.routines.map((rt) => {
+                  const paramMap = routineParams[rt.id] ?? {};
+                  const expanded = expandedRoutineId === rt.id;
+                  return (
+                    <div key={rt.id} className="p-3 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedRoutineId(expanded ? null : rt.id)}
+                          className="min-w-0 flex-1 text-left group"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            {expanded ? (
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#5d6472] group-hover:text-[#eceef2]" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#5d6472] group-hover:text-[#eceef2]" />
+                            )}
+                            <span className="truncate text-[13px] font-medium text-[#eceef2]">{rt.name}</span>
                           </div>
+                          <div className="pl-5 mt-0.5 text-[11.5px] text-[#8e95a4] truncate">
+                            {rt.steps.length} {rt.steps.length === 1 ? 'step' : 'steps'}
+                            {rt.trigger_phrases && rt.trigger_phrases.length > 0
+                              ? ` · “${rt.trigger_phrases[0]}”`
+                              : ''}
+                          </div>
+                        </button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => props.onRunRoutine(rt.id, paramMap)}
+                            className="inline-flex h-7 items-center gap-1 rounded-md bg-white/[0.06] px-2.5 text-[12px] font-medium text-[#eceef2] hover:bg-[#2563eb] transition-colors"
+                          >
+                            <Play className="h-3 w-3" />
+                            <span>Run</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => props.onDeleteRoutine(rt.id)}
+                            title="Delete routine"
+                            className="flex h-7 w-7 items-center justify-center rounded-md text-[#5d6472] hover:bg-red-500/10 hover:text-red-400 transition-colors"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
                         </div>
                       </div>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => props.onPinInstalledApp(app.id, !app.pinned)}
-                          title={app.pinned ? 'Unpin app' : 'Pin app in Live context'}
-                          className={`rounded-lg p-1.5 transition-colors ${
-                            app.pinned
-                              ? 'bg-amber-500/20 text-amber-300'
-                              : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200'
-                          }`}
-                        >
-                          <Pin className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setBindingAppId(bindingAppId === app.id ? null : app.id);
-                            setAliasDraft('');
-                          }}
-                          className="rounded-lg bg-white/[0.06] px-2 py-1 text-[10px] text-zinc-200 hover:bg-white/[0.12]"
-                        >
-                          Alias
-                        </button>
-                      </div>
+
+                      {expanded && rt.steps.length > 0 && (
+                        <ol className="ml-1.5 border-l border-white/[0.08] pl-4 space-y-1">
+                          {rt.steps.map((st, idx) => (
+                            <li key={idx} className="text-[11.5px] text-[#8e95a4]">
+                              <span className="font-mono text-[#5d6472] mr-1.5">{idx + 1}.</span>
+                              {st.label || st.kind}
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+
+                      {rt.parameters && rt.parameters.length > 0 && (
+                        <div className="space-y-1.5 border-t border-white/[0.06] pt-2 pl-5">
+                          {rt.parameters.map((p) => (
+                            <div key={p.name} className="flex items-center gap-2">
+                              <span className="shrink-0 font-mono text-[11px] text-[#60a5fa]">
+                                {`{{${p.name}}}`}
+                              </span>
+                              <input
+                                type="text"
+                                value={paramMap[p.name] ?? ''}
+                                onChange={(e) =>
+                                  setRoutineParams((prev) => ({
+                                    ...prev,
+                                    [rt.id]: { ...(prev[rt.id] ?? {}), [p.name]: e.target.value },
+                                  }))
+                                }
+                                placeholder={p.description || `Value for ${p.name}`}
+                                className="min-w-0 flex-1 rounded-md border border-white/[0.09] bg-[#111318] px-2 py-1 text-[11.5px] text-[#eceef2] placeholder-[#5d6472] focus:border-[#60a5fa] focus:outline-none"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    {bindingAppId === app.id && (
-                      <div className="flex items-center gap-1.5 pt-1">
-                        <input
-                          type="text"
-                          value={aliasDraft}
-                          onChange={(e) => setAliasDraft(e.target.value)}
-                          placeholder={`Voice alias for ${app.display_name}`}
-                          className="min-w-0 flex-1 rounded border border-white/[0.1] bg-black/30 px-2 py-1 text-[10.5px] text-zinc-100 focus:border-cyan-400/50 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            if (!aliasDraft.trim()) return;
-                            await props.onBindInstalledAppAlias(app, aliasDraft.trim());
-                            setBindingAppId(null);
-                            setAliasDraft('');
-                          }}
-                          className="rounded bg-cyan-500/25 px-2.5 py-1 text-[10px] font-medium text-cyan-200 hover:bg-cyan-500/35"
-                        >
-                          Bind
-                        </button>
-                      </div>
-                    )}
+                  );
+                })}
+              </div>
+            )
+          )}
+
+          {/* Detected Patterns (Auto-learned Playbooks) */}
+          {routineTab === 'detected' && (
+            props.playbooks.length === 0 ? (
+              <div className="rounded-lg border border-white/[0.08] bg-[#171a21] p-5 text-center">
+                <p className="text-[13px] font-medium text-[#eceef2]">No detected patterns</p>
+                <p className="text-[12px] text-[#8e95a4] mt-1">
+                  Verified multi-step actions Gemini completes will appear here so you can save them in one click.
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-white/[0.08] bg-[#171a21] divide-y divide-white/[0.06] overflow-hidden">
+                {props.playbooks.slice(0, 12).map((pb) => (
+                  <div key={pb.id} className="p-3 space-y-2.5">
+                    <div className="min-w-0">
+                      <p className="text-[13px] font-medium text-[#eceef2] leading-snug">{pb.name}</p>
+                      <p className="text-[11.5px] text-[#8e95a4] mt-0.5">
+                        {pb.steps.length} {pb.steps.length === 1 ? 'step' : 'steps'}
+                        {pb.app_process ? ` · ${pb.app_process}` : ''}
+                        {pb.success_count > 0 ? ` · Completed ${pb.success_count}×` : ''}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => props.onRunPlaybook(pb.id)}
+                        className="inline-flex h-7 items-center gap-1 rounded-md bg-white/[0.06] px-2.5 text-[12px] font-medium text-[#eceef2] hover:bg-white/[0.12] transition-colors"
+                      >
+                        <Play className="h-3 w-3" />
+                        Run
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => props.onPromotePlaybook(pb.id)}
+                        className="h-7 rounded-md bg-[#2563eb] px-2.5 text-[12px] font-medium text-white hover:bg-[#1d4ed8] transition-colors"
+                      >
+                        Save as routine
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => props.onDeletePlaybook(pb.id)}
+                        className="h-7 rounded-md border border-white/[0.08] px-2.5 text-[12px] text-[#8e95a4] hover:text-[#eceef2] hover:bg-white/[0.05] transition-colors"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
-            )}
-          </div>
+            )
+          )}
         </div>
       )}
 
-      {/* 3. MEMORY, PREFERENCES & CORRECTIONS */}
-      {subTab === 'memory' && (
-        <div className="space-y-3">
-          <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-2.5 space-y-1">
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-              Active Standing Preferences
+      {/* ================================================================= */}
+      {/* MEMORY VIEW (Rules · Context · Apps)                              */}
+      {/* ================================================================= */}
+      {showMemoryView && (
+        <div className="space-y-3.5">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#eceef2]">Memory</h2>
+              <p className="text-[12px] text-[#8e95a4] mt-0.5">
+                Rules, context, and apps Gemini uses across sessions.
+              </p>
             </div>
-            <div className="flex flex-wrap gap-1.5 pt-1">
-              <span className="rounded-md bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-200">
-                Browser: {props.preferences.preferred_browser}
-              </span>
-              <span className="rounded-md bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-200">
-                Speed: {props.preferences.action_speed}
-              </span>
-              <span className="rounded-md bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-200">
-                Focus: {props.preferences.keep_focus_mode}
-              </span>
-              <span className="rounded-md bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-200">
-                Language: {props.preferences.preferred_language_label}
-              </span>
-            </div>
-          </div>
-
-          <form
-            onSubmit={handleAddRule}
-            className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-2.5 space-y-2"
-          >
-            <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-zinc-200">
-              <Plus className="h-3.5 w-3.5 text-cyan-400" />
-              Teach a Permanent Rule / Correction
-            </div>
-            <input
-              type="text"
-              value={mistakeDraft}
-              onChange={(e) => setMistakeDraft(e.target.value)}
-              placeholder="Mistake to avoid (e.g. Opening Edge instead of Chrome)"
-              className="w-full rounded-lg border border-white/[0.09] bg-black/30 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder-zinc-500 focus:border-cyan-400/50 focus:outline-none"
-            />
-            <input
-              type="text"
-              value={fixDraft}
-              onChange={(e) => setFixDraft(e.target.value)}
-              placeholder="Correct behavior (e.g. Always open web links in Chrome)"
-              className="w-full rounded-lg border border-white/[0.09] bg-black/30 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder-zinc-500 focus:border-cyan-400/50 focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={savingRule || !mistakeDraft.trim() || !fixDraft.trim()}
-              className="w-full rounded-lg bg-cyan-500/20 px-3 py-1.5 font-medium text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-40"
-            >
-              Pin Rule Forever
-            </button>
-          </form>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between px-0.5">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Memory Items ({props.memoryItems.length})
-              </span>
-              {props.memoryItems.length > 0 && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              {activeMemoryTab === 'rules' && props.memoryItems.length > 0 && (
                 <button
                   type="button"
                   onClick={() => props.onResetMemory('facts')}
-                  className="text-[10px] text-zinc-500 hover:text-rose-300"
+                  className="h-7 rounded-md px-2 text-[11.5px] text-[#8e95a4] hover:bg-red-500/10 hover:text-red-400 transition-colors"
                 >
-                  Clear facts
+                  Clear
                 </button>
               )}
-            </div>
-            {props.memoryItems.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-white/[0.08] p-3 text-center text-zinc-500">
-                No saved memory items yet.
-              </div>
-            ) : (
-              props.memoryItems.slice(0, 25).map((m) => (
-                <div
-                  key={m.id}
-                  className="flex items-start justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.02] px-2.5 py-2"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[9px] uppercase text-zinc-400">
-                        {m.category.replace('_', ' ')}
-                      </span>
-                      <span className="truncate font-medium text-zinc-100">{m.title}</span>
-                    </div>
-                    <p className="mt-0.5 line-clamp-2 text-[10.5px] text-zinc-400">{m.content}</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => props.onForgetMemory(m.id)}
-                    className="rounded-lg p-1 text-zinc-500 hover:text-rose-300"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 4. ERROR LOGS & SELF-IMPROVEMENT */}
-      {subTab === 'logs' && (
-        <div className="space-y-3">
-          <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                <Activity className="h-3.5 w-3.5 text-emerald-400" />
-                <span className="font-semibold text-zinc-100">Reliability &amp; Log Analysis</span>
-              </div>
               <button
                 type="button"
-                disabled={analyzingLogs}
-                onClick={handleAnalyze}
-                className="flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
+                onClick={() => {
+                  if (props.section) setMemoryTab('rules');
+                  else setSubTab('memory');
+                  setShowAddRule((v) => !v);
+                }}
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-[#2563eb] px-2.5 text-[12px] font-medium text-white hover:bg-[#1d4ed8] transition-colors"
               >
-                <RefreshCw className={`h-3 w-3 ${analyzingLogs ? 'animate-spin' : ''}`} />
-                Analyze Logs
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add rule</span>
               </button>
             </div>
-            {props.logAnalysis ? (
-              <div className="grid grid-cols-3 gap-1.5 pt-1 text-center">
-                <div className="rounded-lg bg-black/25 px-2 py-1.5">
-                  <div className="text-[13px] font-semibold text-emerald-300">
-                    {props.logAnalysis.success_rate_pct}%
-                  </div>
-                  <div className="text-[9.5px] text-zinc-500">
-                    Verified ({props.logAnalysis.succeeded_runs}/{props.logAnalysis.total_runs})
-                  </div>
-                </div>
-                <div className="rounded-lg bg-black/25 px-2 py-1.5">
-                  <div className="text-[13px] font-semibold text-amber-300">
-                    {props.logAnalysis.verification_failures}
-                  </div>
-                  <div className="text-[9.5px] text-zinc-500">False-Done Caught</div>
-                </div>
-                <div className="rounded-lg bg-black/25 px-2 py-1.5">
-                  <div className="text-[13px] font-semibold text-cyan-300">
-                    {props.errorLessons.length}
-                  </div>
-                  <div className="text-[9.5px] text-zinc-500">Active Guardrails</div>
-                </div>
-              </div>
-            ) : (
-              <p className="text-[10.5px] text-zinc-500">
-                Click &ldquo;Analyze Logs&rdquo; to mine recent RunTrace logs for recurring mistakes and update
-                guardrails.
-              </p>
-            )}
           </div>
 
-          <div className="space-y-1.5">
-            <span className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-              Learned Mistake Guardrails ({props.errorLessons.length})
-            </span>
-            {props.errorLessons.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-white/[0.08] p-3 text-center text-zinc-500">
-                No error lessons recorded yet — failures and verbal corrections automatically appear here.
-              </div>
-            ) : (
-              props.errorLessons.map((les) => (
-                <div
-                  key={les.id}
-                  className={`rounded-xl border px-2.5 py-2 space-y-1 ${
-                    les.pinned
-                      ? 'border-amber-500/30 bg-amber-500/[0.06]'
-                      : les.status === 'resolved'
-                        ? 'border-white/[0.05] bg-white/[0.015] opacity-75'
-                        : 'border-white/[0.08] bg-white/[0.025]'
-                  }`}
+          {/* Collapsible Add Rule Form */}
+          {showAddRule && (
+            <form
+              onSubmit={handleAddRule}
+              className="rounded-lg border border-white/[0.08] bg-[#171a21] p-3.5 space-y-2.5"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[12.5px] font-medium text-[#eceef2]">Add a standing rule</span>
+                <button
+                  type="button"
+                  onClick={() => setShowAddRule(false)}
+                  className="text-[#8e95a4] hover:text-[#eceef2]"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 flex items-center flex-wrap gap-1">
-                      <ShieldAlert className="h-3 w-3 shrink-0 text-amber-400" />
-                      <span className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[9px] uppercase text-zinc-300">
-                        {les.severity} · x{les.occurrence_count}
-                      </span>
-                      {typeof les.confidence === 'number' && (
-                        <span className="text-[9.5px] text-zinc-500">
-                          {Math.round(les.confidence * 100)}%
-                        </span>
-                      )}
-                      {les.prevented_count > 0 && (
-                        <span className="text-[9.5px] text-emerald-400">
-                          prevented {les.prevented_count}x
-                        </span>
-                      )}
-                      {les.source && (
-                        <span className="rounded bg-cyan-500/10 px-1 py-0.5 text-[9px] text-cyan-300">
-                          {les.source.replace('_', ' ')}
-                        </span>
-                      )}
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <input
+                type="text"
+                value={fixDraft}
+                onChange={(e) => setFixDraft(e.target.value)}
+                placeholder="Always do this (e.g. Always open web links in Chrome)"
+                className="w-full rounded-md border border-white/[0.09] bg-[#111318] px-2.5 py-1.5 text-[12px] text-[#eceef2] placeholder-[#5d6472] focus:border-[#60a5fa] focus:outline-none"
+              />
+              <input
+                type="text"
+                value={mistakeDraft}
+                onChange={(e) => setMistakeDraft(e.target.value)}
+                placeholder="Instead of / avoid (optional, e.g. Opening Edge)"
+                className="w-full rounded-md border border-white/[0.09] bg-[#111318] px-2.5 py-1.5 text-[12px] text-[#eceef2] placeholder-[#5d6472] focus:border-[#60a5fa] focus:outline-none"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddRule(false)}
+                  className="rounded-md px-3 py-1.5 text-[12px] text-[#8e95a4] hover:text-[#eceef2]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingRule || !fixDraft.trim()}
+                  className="rounded-md bg-[#2563eb] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#1d4ed8] disabled:opacity-40"
+                >
+                  Save rule
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Clean Underline Tabs for Memory */}
+          {props.section === 'memory' && (
+            <div className="flex items-center gap-4 border-b border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => setMemoryTab('rules')}
+                className={`pb-2 text-[12.5px] font-medium border-b-2 transition-colors ${
+                  memoryTab === 'rules'
+                    ? 'border-[#60a5fa] text-[#eceef2]'
+                    : 'border-transparent text-[#8e95a4] hover:text-[#eceef2]'
+                }`}
+              >
+                Rules <span className="text-[#5d6472] ml-0.5">{props.memoryItems.length}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMemoryTab('context')}
+                className={`pb-2 text-[12.5px] font-medium border-b-2 transition-colors ${
+                  memoryTab === 'context'
+                    ? 'border-[#60a5fa] text-[#eceef2]'
+                    : 'border-transparent text-[#8e95a4] hover:text-[#eceef2]'
+                }`}
+              >
+                Context
+              </button>
+              <button
+                type="button"
+                onClick={() => setMemoryTab('apps')}
+                className={`pb-2 text-[12.5px] font-medium border-b-2 transition-colors ${
+                  memoryTab === 'apps'
+                    ? 'border-[#60a5fa] text-[#eceef2]'
+                    : 'border-transparent text-[#8e95a4] hover:text-[#eceef2]'
+                }`}
+              >
+                Apps <span className="text-[#5d6472] ml-0.5">{props.installedApps.length}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Tab 1: Rules & Memory Items */}
+          {activeMemoryTab === 'rules' && (
+            <div className="space-y-2.5">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5d6472]" />
+                <input
+                  type="text"
+                  value={memoryQuery}
+                  onChange={(e) => setMemoryQuery(e.target.value)}
+                  placeholder="Filter saved rules and memory..."
+                  className="w-full rounded-md border border-white/[0.08] bg-[#14171d] py-1.5 pl-8 pr-2.5 text-[12px] text-[#eceef2] placeholder-[#5d6472] focus:border-[#60a5fa] focus:outline-none"
+                />
+              </div>
+
+              {filteredMemory.length === 0 ? (
+                <div className="rounded-lg border border-white/[0.08] bg-[#171a21] p-5 text-center">
+                  <p className="text-[13px] font-medium text-[#eceef2]">
+                    {memoryQuery.trim() ? 'No matching rules' : 'No saved rules yet'}
+                  </p>
+                  <p className="text-[12px] text-[#8e95a4] mt-1">
+                    Add rules to guide Gemini across sessions, or say &ldquo;remember that...&rdquo;.
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-white/[0.08] bg-[#171a21] divide-y divide-white/[0.06] overflow-hidden">
+                  {filteredMemory.map((m) => (
+                    <div key={m.id} className="px-3.5 py-2.5 flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[12.5px] font-medium text-[#eceef2] leading-snug">{m.title}</p>
+                        {m.content && (
+                          <p className="mt-0.5 line-clamp-2 text-[11.5px] text-[#8e95a4]">{m.content}</p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => props.onForgetMemory(m.id)}
+                        title="Remove rule"
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[#5d6472] hover:bg-red-500/10 hover:text-red-400 transition-colors"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => props.onUpdateErrorLesson(les.id, { pinned: !les.pinned })}
-                        title={les.pinned ? 'Unpin guardrail' : 'Pin guardrail'}
-                        className={`rounded p-1 ${
-                          les.pinned ? 'text-amber-300' : 'text-zinc-500 hover:text-zinc-200'
-                        }`}
-                      >
-                        <Pin className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          props.onUpdateErrorLesson(les.id, {
-                            status: les.status === 'resolved' ? 'active' : 'resolved',
-                          })
-                        }
-                        title={les.status === 'resolved' ? 'Reactivate lesson' : 'Mark resolved'}
-                        className={`rounded p-1 ${
-                          les.status === 'resolved' ? 'text-emerald-400' : 'text-zinc-500 hover:text-emerald-300'
-                        }`}
-                      >
-                        <CheckCircle2 className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => props.onDeleteErrorLesson(les.id)}
-                        title="Delete lesson"
-                        className="rounded p-1 text-zinc-500 hover:text-rose-300"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Tab 2: Context (Standing Preferences + Guardrails) */}
+          {activeMemoryTab === 'context' && (
+            <div className="space-y-3.5">
+              <div className="rounded-lg border border-white/[0.08] bg-[#171a21] divide-y divide-white/[0.06] overflow-hidden">
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                  <span className="text-[12px] text-[#8e95a4]">Browser</span>
+                  <span className="text-[12px] font-medium text-[#eceef2] capitalize">
+                    {props.preferences.preferred_browser}
+                  </span>
+                </div>
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                  <span className="text-[12px] text-[#8e95a4]">Language</span>
+                  <span className="text-[12px] font-medium text-[#eceef2]">
+                    {props.preferences.preferred_language_label}
+                  </span>
+                </div>
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                  <span className="text-[12px] text-[#8e95a4]">Focus</span>
+                  <span className="text-[12px] font-medium text-[#eceef2] capitalize">
+                    {props.preferences.keep_focus_mode.replace('_', ' ')}
+                  </span>
+                </div>
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                  <span className="text-[12px] text-[#8e95a4]">Action speed</span>
+                  <span className="text-[12px] font-medium text-[#eceef2] capitalize">
+                    {props.preferences.action_speed}
+                  </span>
+                </div>
+              </div>
+
+              {/* Guardrails & Log Analysis */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[12px] font-medium text-[#eceef2]">
+                    Learned guardrails ({props.errorLessons.length})
+                  </span>
+                  <button
+                    type="button"
+                    disabled={analyzingLogs}
+                    onClick={handleAnalyze}
+                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.03] px-2.5 py-1 text-[11.5px] text-[#cfd4de] hover:bg-white/[0.07] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${analyzingLogs ? 'animate-spin' : ''}`} />
+                    Analyze logs
+                  </button>
+                </div>
+
+                {props.logAnalysis && (
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="rounded-lg border border-white/[0.08] bg-[#171a21] p-2.5">
+                      <div className="text-[10.5px] text-[#8e95a4]">Verified</div>
+                      <div className="font-mono text-[13.5px] font-medium text-emerald-400 mt-0.5">
+                        {props.logAnalysis.success_rate_pct}%
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-white/[0.08] bg-[#171a21] p-2.5">
+                      <div className="text-[10.5px] text-[#8e95a4]">Caught</div>
+                      <div className="font-mono text-[13.5px] font-medium text-amber-300 mt-0.5">
+                        {props.logAnalysis.verification_failures}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-white/[0.08] bg-[#171a21] p-2.5">
+                      <div className="text-[10.5px] text-[#8e95a4]">Guardrails</div>
+                      <div className="font-mono text-[13.5px] font-medium text-[#eceef2] mt-0.5">
+                        {props.errorLessons.length}
+                      </div>
                     </div>
                   </div>
-                  <div className="text-[10.5px] font-medium text-zinc-200">{les.avoid_rule}</div>
-                  {les.resolution && (
-                    <div className="text-[10px] text-emerald-300/90">Fix: {les.resolution}</div>
-                  )}
+                )}
+
+                {props.errorLessons.length === 0 ? (
+                  <div className="rounded-lg border border-white/[0.08] bg-[#171a21] p-4 text-center text-[12px] text-[#8e95a4]">
+                    No mistake guardrails recorded yet.
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-white/[0.08] bg-[#171a21] divide-y divide-white/[0.06] overflow-hidden">
+                    {props.errorLessons.map((les) => (
+                      <div
+                        key={les.id}
+                        className={`px-3.5 py-2.5 flex items-start justify-between gap-2.5 ${
+                          les.status === 'resolved' ? 'opacity-55' : ''
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[12px] font-medium text-[#eceef2] leading-snug">{les.avoid_rule}</p>
+                          {les.resolution && (
+                            <p className="text-[11.5px] text-[#8e95a4] mt-0.5">Fix: {les.resolution}</p>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => props.onUpdateErrorLesson(les.id, { pinned: !les.pinned })}
+                            title={les.pinned ? 'Unpin guardrail' : 'Pin guardrail'}
+                            className={`flex h-6 w-6 items-center justify-center rounded transition-colors ${
+                              les.pinned
+                                ? 'bg-amber-500/15 text-amber-300'
+                                : 'text-[#5d6472] hover:bg-white/[0.06] hover:text-[#eceef2]'
+                            }`}
+                          >
+                            <Pin className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              props.onUpdateErrorLesson(les.id, {
+                                status: les.status === 'resolved' ? 'active' : 'resolved',
+                              })
+                            }
+                            title={les.status === 'resolved' ? 'Re-activate' : 'Mark resolved'}
+                            className="flex h-6 w-6 items-center justify-center rounded text-[#5d6472] hover:bg-white/[0.06] hover:text-emerald-400"
+                          >
+                            <CheckCircle2 className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => props.onDeleteErrorLesson(les.id)}
+                            title="Delete guardrail"
+                            className="flex h-6 w-6 items-center justify-center rounded text-[#5d6472] hover:bg-red-500/10 hover:text-red-400"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Tab 3: Apps Map & Voice Aliases */}
+          {activeMemoryTab === 'apps' && (
+            <div className="space-y-3">
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5d6472]" />
+                  <input
+                    type="text"
+                    value={appQuery}
+                    onChange={(e) => setAppQuery(e.target.value)}
+                    placeholder="Search installed Windows apps..."
+                    className="w-full rounded-md border border-white/[0.08] bg-[#14171d] py-1.5 pl-8 pr-2.5 text-[12px] text-[#eceef2] placeholder-[#5d6472] focus:border-[#60a5fa] focus:outline-none"
+                  />
                 </div>
-              ))
-            )}
-          </div>
+                <button
+                  type="button"
+                  disabled={rescanning}
+                  onClick={handleRescan}
+                  className="inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-md border border-white/[0.09] bg-white/[0.03] px-2.5 text-[12px] text-[#cfd4de] hover:bg-white/[0.07] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin' : ''}`} />
+                  Rescan
+                </button>
+              </div>
+
+              {props.appBindings.length > 0 && (
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-medium text-[#8e95a4]">
+                    Voice aliases ({props.appBindings.length})
+                  </span>
+                  <div className="rounded-lg border border-white/[0.08] bg-[#171a21] divide-y divide-white/[0.06] overflow-hidden">
+                    {props.appBindings.map((b) => (
+                      <div key={b.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate text-[12.5px] font-medium text-[#eceef2]">
+                            {b.canonical_name}
+                          </div>
+                          <div className="truncate text-[11px] text-[#8e95a4]">
+                            {b.aliases.join(', ')} · {b.process_name || b.launch_kind}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => props.onDeleteAppBinding(b.id)}
+                          title="Delete alias"
+                          className="flex h-6 w-6 items-center justify-center rounded text-[#5d6472] hover:bg-red-500/10 hover:text-red-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {filteredInstalled.length === 0 ? (
+                <div className="rounded-lg border border-white/[0.08] bg-[#171a21] p-5 text-center text-[12px] text-[#8e95a4]">
+                  No synced apps match. Click Rescan to index your Windows apps.
+                </div>
+              ) : (
+                <div className="rounded-lg border border-white/[0.08] bg-[#171a21] divide-y divide-white/[0.06] overflow-hidden">
+                  {filteredInstalled.map((app) => (
+                    <div key={app.id} className="px-3.5 py-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex items-center gap-2.5">
+                          <AppWindow className="h-4 w-4 shrink-0 text-[#5d6472]" />
+                          <div className="min-w-0">
+                            <div className="truncate text-[12.5px] font-medium text-[#eceef2]">
+                              {app.display_name}
+                            </div>
+                            <div className="truncate font-mono text-[11px] text-[#5d6472]">
+                              {app.process_name || app.launch_kind}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => props.onPinInstalledApp(app.id, !app.pinned)}
+                            title={app.pinned ? 'Unpin app' : 'Pin app in Live context'}
+                            className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+                              app.pinned
+                                ? 'bg-amber-500/15 text-amber-300'
+                                : 'text-[#5d6472] hover:bg-white/[0.06] hover:text-[#eceef2]'
+                            }`}
+                          >
+                            <Pin className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBindingAppId(bindingAppId === app.id ? null : app.id);
+                              setAliasDraft('');
+                            }}
+                            className="h-7 rounded-md bg-white/[0.05] px-2 text-[11.5px] text-[#cfd4de] hover:bg-white/[0.1]"
+                          >
+                            Alias
+                          </button>
+                        </div>
+                      </div>
+                      {bindingAppId === app.id && (
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <input
+                            type="text"
+                            value={aliasDraft}
+                            onChange={(e) => setAliasDraft(e.target.value)}
+                            placeholder={`Voice alias for ${app.display_name}`}
+                            className="min-w-0 flex-1 rounded-md border border-white/[0.1] bg-[#111318] px-2.5 py-1 text-[11.5px] text-[#eceef2] focus:border-[#60a5fa] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!aliasDraft.trim()) return;
+                              await props.onBindInstalledAppAlias(app, aliasDraft.trim());
+                              setBindingAppId(null);
+                              setAliasDraft('');
+                            }}
+                            className="rounded-md bg-[#2563eb] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#1d4ed8]"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

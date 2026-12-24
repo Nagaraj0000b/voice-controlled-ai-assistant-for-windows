@@ -3,12 +3,16 @@
  */
 
 import {
+  Activity,
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  Cpu,
+  KeyRound,
   ListTree,
   MessageSquare,
   Repeat2,
+  SlidersHorizontal,
   Bug,
   Camera,
   Check,
@@ -28,7 +32,6 @@ import {
   ScanSearch,
   Send,
   Settings,
-  ShieldCheck,
   Trash2,
   Volume2,
   VolumeX,
@@ -40,7 +43,6 @@ import type { MonitorInfo, VoicePreset, WindowInfo } from '../lib/bridgeClient';
 import type { SurfaceBindingState, VirtualCursorState } from '../lib/cursorStore';
 import {
   LIVE_MODELS,
-  VAD_PRESETS,
   getModelSpec,
   type ConnectionState,
   type ReasoningLevel,
@@ -313,10 +315,6 @@ export function CommandSheet(props: CommandSheetProps) {
   const [addingMacro, setAddingMacro] = useState(false);
   const [macroLabel, setMacroLabel] = useState('');
   const [macroPrompt, setMacroPrompt] = useState('');
-  const [memorySearch, setMemorySearch] = useState('');
-  const [routineName, setRoutineName] = useState('');
-  const [routineTarget, setRoutineTarget] = useState('');
-  const [routineKind, setRoutineKind] = useState<'open_url' | 'launch_app' | 'web_search'>('open_url');
   const [customDraft, setCustomDraft] = useState(props.preferences.custom_instructions);
   const [headerDebugCopied, setHeaderDebugCopied] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -372,28 +370,19 @@ export function CommandSheet(props: CommandSheetProps) {
   }, [activeTab]);
   const settingsOpen = activeTab === 'connection' ? 'connection' : settingsSection;
   const settingsGroup = (id: string, children: React.ReactNode) =>
-    !props.dashboard || (activeTab === 'memory' ? id === 'memory' : activeTab === 'routines' ? id === 'routines' : settingsOpen === id) ? children : null;
+    !props.dashboard || settingsOpen === id ? children : null;
   const dashboardNav = [
     { id: 'chat', label: 'Chat', icon: MessageSquare, tabs: ['chat'] },
     { id: 'steps', label: 'Steps', icon: ListTree, tabs: ['steps'] },
-    { id: 'tools', label: 'Tools', icon: LayoutGrid, tabs: ['tools', 'agent', 'windows', 'vision', 'shortcuts'] },
     { id: 'routines', label: 'Routines', icon: Repeat2, tabs: ['routines', 'brain'] },
     { id: 'memory', label: 'Memory', icon: BookOpen, tabs: ['memory'] },
-    { id: 'setup', label: 'Settings', icon: Settings, tabs: ['setup', 'connection'] },
   ] as const;
-  const toolLinks: Array<{id: SheetTab; label: string; description: string; icon: typeof Zap}> = [
-    {id:'shortcuts', label:'Quick actions', description:'Shortcuts and custom workflows', icon:Zap},
-    {id:'vision', label:'Screen', description:'Share, capture or scan', icon:Eye},
-    {id:'windows', label:'Windows & sound', description:'Arrange windows and adjust volume', icon:LayoutGrid},
-    {id:'agent', label:'Agent browser', description:'View and control browser tasks', icon:Globe},
-  ];
   const settingsLinks = [
-    ['connection', 'Gemini connection', 'API key and verification'],
-    ['voice', 'Voice & language', 'Voice, microphone and turn detection'],
-    ['privacy', 'Privacy & safety', 'Screen protection and permissions'],
-    ['preferences', 'Preferences', 'Browser, language and startup'],
-    ['advanced', 'Advanced', 'Model, reasoning and control speed'],
-    ['diagnostics', 'Diagnostics', 'Performance, errors and debug logs'],
+    { id: 'connection', label: 'Gemini connection', description: 'API key, verification and browser companion', icon: KeyRound },
+    { id: 'voice', label: 'Voice & language', description: 'Assistant voice and language policy', icon: Volume2 },
+    { id: 'preferences', label: 'Preferences', description: 'Browser, speed, focus and startup', icon: SlidersHorizontal },
+    { id: 'advanced', label: 'Advanced', description: 'Live model, computer use model and protocol', icon: Cpu },
+    { id: 'diagnostics', label: 'Diagnostics', description: 'Performance, errors and debug logs', icon: Activity },
   ] as const;
   const currentLangPresetId = `${props.preferences.language_mode}:${props.preferences.preferred_language_code}`;
 
@@ -402,10 +391,27 @@ export function CommandSheet(props: CommandSheetProps) {
       {props.dashboard && <nav className="dash-rail" aria-label="Dashboard">
         {dashboardNav.map(({id, label, icon: Icon, tabs}) => <button key={id} type="button"
           aria-current={(tabs as readonly string[]).includes(activeTab) ? 'page' : undefined}
-          onClick={() => { if (id === 'setup') setSettingsSection(null); if (id === 'steps') props.onSelectStepRun?.(null); onTabChange(id); }}>
-          <Icon size={21} /><span>{label}</span>
-          {((id === 'routines' && props.teachStatus.recording) || (id === 'tools' && !!props.surfaceState)) && <span className="dash-nav-indicator" aria-label="Active" />}
+          onClick={() => { if (id === 'steps') props.onSelectStepRun?.(null); onTabChange(id); }}>
+          <Icon size={20} /><span>{label}</span>
+          {id === 'routines' && props.teachStatus.recording && <span className="dash-nav-indicator" aria-label="Active" />}
         </button>)}
+        <div className="dash-rail-bottom">
+          <button
+            type="button"
+            aria-current={activeTab === 'setup' || activeTab === 'connection' ? 'page' : undefined}
+            onClick={() => { setSettingsSection(null); onTabChange('setup'); }}
+          >
+            <Settings size={20} /><span>Settings</span>
+          </button>
+          <button
+            type="button"
+            className="dash-rail-quit"
+            onClick={props.onQuit}
+            title="Quit Gemini Live"
+          >
+            <Power size={18} /><span>Quit</span>
+          </button>
+        </div>
       </nav>}
       <div className="dash-content flex min-h-0 min-w-0 flex-1 flex-col">
       {/* Header (empty space is draggable; interactive tabs & buttons stay clickable) */}
@@ -493,10 +499,6 @@ export function CommandSheet(props: CommandSheetProps) {
         followChatRef.current = body.scrollHeight - body.scrollTop - body.clientHeight < 48;
       }} className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
         {props.dashboard && activeTab === 'steps' && props.sessionSteps}
-        {props.dashboard && activeTab === 'tools' && <div className="dash-directory"><h2>Tools</h2>{toolLinks.map(({id,label,description,icon: Icon}) =>
-          <button key={id} type="button" className="dash-directory-row" onClick={() => onTabChange(id)}><Icon size={18}/><span><strong>{label}</strong><small>{description}</small></span><ChevronRight size={15}/></button>
-        )}</div>}
-        {props.dashboard && toolLinks.some(link => link.id === activeTab) && <button type="button" className="dash-back" onClick={() => onTabChange('tools')}><ChevronLeft size={16}/> Tools</button>}
         {props.dashboard && activeTab === 'chat' && <div className="dash-session-bar">
           <span className={isLive ? 'text-emerald-300' : 'text-zinc-400'}>{isLive ? '● Live session' : connectionState === 'connecting' ? 'Connecting…' : 'Session idle'}</span>
           {(isLive || feed.length > 0) && <button type="button" disabled={connectionState === 'connecting'} onClick={props.onStartStop}>{isLive ? 'End session' : props.hasApiKey ? 'Start session' : 'Set up Gemini'}</button>}
@@ -654,7 +656,6 @@ export function CommandSheet(props: CommandSheetProps) {
                 <h2>{isLive ? 'How can I help?' : props.credentialsReady === false && !props.hasApiKey ? 'Checking connection…' : props.hasApiKey ? 'Start a conversation' : 'Connect Gemini'}</h2>
                 <p>{isLive ? 'Speak or type a message.' : props.hasApiKey ? 'Uses your microphone and desktop context.' : 'Add your Gemini API key to get started.'}</p>
                 {!isLive && <button type="button" className="dash-primary" disabled={connectionState === 'connecting' || (props.credentialsReady === false && !props.hasApiKey)} onClick={props.onStartStop}>{connectionState === 'connecting' ? 'Connecting…' : props.hasApiKey ? 'Start session' : 'Set up Gemini'}</button>}
-                <button type="button" className="dash-text-link" onClick={() => onTabChange('tools')}>Browse tools <ChevronRight size={14}/></button>
               </div>
             ) : displayedFeed.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center text-center text-[11px] text-zinc-500">
@@ -715,6 +716,7 @@ export function CommandSheet(props: CommandSheetProps) {
             onCancelTeach={props.onCancelTeach}
             routines={props.routines}
             onRunRoutine={props.onRunRoutine}
+            onCreateQuickRoutine={props.onCreateQuickRoutine}
             onDeleteRoutine={props.onDeleteRoutine}
             playbooks={props.playbooks}
             onRunPlaybook={props.onRunPlaybook}
@@ -970,299 +972,207 @@ export function CommandSheet(props: CommandSheetProps) {
         )}
 
         {/* SETUP TAB */}
-        {(activeTab === 'setup' || activeTab === 'connection' || (props.dashboard && (activeTab === 'memory' || activeTab === 'routines'))) && (
+        {(activeTab === 'setup' || activeTab === 'connection') && (
           <div className="space-y-3 text-[11px]">
-            {props.dashboard && (activeTab === 'setup' || activeTab === 'connection') && (!settingsOpen ? <div className="dash-directory"><h2>Settings</h2>{settingsLinks.map(([id,label,description]) =>
-              <button key={id} type="button" className="dash-directory-row" onClick={() => {setSettingsSection(id); if (bodyRef.current) bodyRef.current.scrollTop=0;}}><Settings size={18}/><span><strong>{label}</strong><small>{description}</small></span><ChevronRight size={15}/></button>
-            )}</div> : <><button type="button" className="dash-back" onClick={() => {setSettingsSection(null); onTabChange('setup');}}><ChevronLeft size={16}/> Settings</button><h2 className="dash-heading">{settingsLinks.find(([id]) => id === settingsOpen)?.[1]}</h2></>)}
-            {props.dashboard && activeTab === 'setup' && settingsOpen === 'diagnostics' && <TelemetryHud telemetry={props.telemetry}/>}
-            {settingsGroup('connection', <>
-            <div className="space-y-1.5">
-              <label className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                AI Studio API Key
-              </label>
-              <div className="relative">
-                <input
-                  type={showKey ? 'text' : 'password'}
-                  value={props.apiKey}
-                  onChange={(e) => props.onApiKeyChange(e.target.value)}
-                  placeholder="AIza..."
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="w-full rounded-lg border border-white/10 bg-zinc-900 py-1.5 pl-2.5 pr-8 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-white/30 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowKey((s) => !s)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
-                >
-                  {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                </button>
-              </div>
-              <div className="flex items-center justify-between">
-                <label className="flex cursor-pointer items-center gap-1.5 text-zinc-400">
-                  <input
-                    type="checkbox"
-                    checked={props.rememberKey}
-                    onChange={(e) => props.onRememberKeyChange(e.target.checked)}
-                    className="h-3 w-3 accent-white"
-                  />
-                  Remember
-                </label>
-                <button
-                  type="button"
-                  disabled={!props.apiKey.trim() || props.keyStatus === 'verifying'}
-                  onClick={props.onVerifyKey}
-                  className="inline-flex items-center gap-1 rounded-md bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-950 hover:bg-zinc-200 disabled:opacity-40"
-                >
-                  {props.keyStatus === 'verifying' ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : props.keyStatus === 'valid' ? (
-                    <Check className="h-3 w-3" />
-                  ) : null}
-                  Verify
-                </button>
-              </div>
-              {props.keyStatusMessage && (
-                <div
-                  className={`font-mono text-[10px] ${
-                    props.keyStatus === 'valid'
-                      ? 'text-emerald-400'
-                      : props.keyStatus === 'invalid'
-                        ? 'text-red-400'
-                        : 'text-zinc-400'
-                  }`}
-                >
-                  {props.keyStatusMessage}
+            {props.dashboard && (!settingsOpen ? (
+              <div className="dash-directory">
+                <h2>Settings</h2>
+                <div className="dash-directory-list">
+                  {settingsLinks.map(({ id, label, description, icon: Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className="dash-directory-row"
+                      onClick={() => {
+                        setSettingsSection(id);
+                        if (bodyRef.current) bodyRef.current.scrollTop = 0;
+                      }}
+                    >
+                      <span className="dash-directory-icon">
+                        <Icon size={16} />
+                      </span>
+                      <span>
+                        <strong>{label}</strong>
+                        <small>{description}</small>
+                      </span>
+                      <ChevronRight size={15} />
+                    </button>
+                  ))}
                 </div>
-              )}
-            </div>
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="dash-back"
+                  onClick={() => {
+                    setSettingsSection(null);
+                    onTabChange('setup');
+                  }}
+                >
+                  <ChevronLeft size={16} /> Settings
+                </button>
+                <h2 className="dash-heading">{settingsLinks.find((item) => item.id === settingsOpen)?.label}</h2>
+              </>
+            ))}
 
-            </>)}
-            {settingsGroup('advanced', <>
-              <div className="space-y-1">
-                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                  Model
-                </span>
-                <select
-                  value={props.model}
-                  disabled={isLive}
-                  onChange={(e) => props.onModelChange(e.target.value)}
-                  className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none disabled:opacity-50"
-                >
-                  {LIVE_MODELS.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </>)}
-            {settingsGroup('voice', <>
-            <div className="grid grid-cols-2 gap-2">
-              <div className="space-y-1">
-                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                  Voice
-                </span>
-                <select
-                  value={props.selectedVoice}
-                  disabled={isLive}
-                  onChange={(e) => props.onSelectVoice(e.target.value)}
-                  className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none disabled:opacity-50"
-                >
-                  {filteredVoices.map((v) => (
-                    <option key={v.name} value={v.name}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-            {props.voices.length > 12 && (
-              <input
-                type="text"
-                value={voiceFilter}
-                onChange={(e) => setVoiceFilter(e.target.value)}
-                placeholder="Filter preset voices..."
-                className="w-full rounded-md border border-white/10 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-300 outline-none"
-              />
+            {props.dashboard && activeTab === 'setup' && settingsOpen === 'diagnostics' && (
+              <TelemetryHud telemetry={props.telemetry} />
             )}
 
-            </>)}
-            {settingsGroup('advanced', <>
-            <div className="grid grid-cols-2 gap-2">
-              <div className="space-y-1">
-                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                  Computer Use Model
-                </span>
-                <select
-                  value={props.computerUseModel}
-                  onChange={(e) => props.onComputerUseModelChange(e.target.value)}
-                  className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none"
-                >
-                  {COMPUTER_USE_MODELS.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-1">
-                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                  CU Protocol
-                </span>
-                <select
-                  value={props.cuProvider}
-                  onChange={(e) =>
-                    props.onCuProviderChange(
-                      e.target.value as 'generate' | 'generate_ref' | 'interactions' | 'vision'
-                    )
-                  }
-                  className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none"
-                >
-                  <option value="generate">GenerateContent (Control)</option>
-                  <option value="generate_ref">GenerateContent ($ref)</option>
-                  <option value="interactions">Interactions (Stateful)</option>
-                  <option value="vision">Vision Tools (Fallback)</option>
-                </select>
-              </div>
-            </div>
-            </>)}
-            {settingsGroup('privacy', <>
-            {props.cuProvider === 'interactions' && (
-              <label className="flex cursor-pointer items-center justify-between rounded-lg border border-amber-500/25 bg-amber-950/20 px-2.5 py-1.5 text-[10px] text-amber-200">
-                <span>Allow server-managed screen history (store=True)</span>
-                <input
-                  type="checkbox"
-                  checked={props.allowServerStorage}
-                  onChange={(e) => props.onAllowServerStorageChange(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-amber-400"
-                />
-              </label>
-            )}
-
-            </>)}
-            {settingsGroup('advanced', <>
-            <div className="space-y-1">
-              <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                CU Speed Mode
-              </span>
-              <div className="grid grid-cols-3 gap-1 rounded-lg bg-white/[0.04] p-0.5">
-                {(
-                  [
-                    { id: 'turbo', label: 'Turbo · Adaptive' },
-                    { id: 'balanced', label: 'Balanced' },
-                    { id: 'precise', label: 'Precise' },
-                  ] as const
-                ).map((m) => (
+            {settingsGroup('connection', <>
+              <div className="space-y-2.5 rounded-xl border border-white/[0.08] bg-[#171a21] p-3">
+                <label className="block text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                  AI Studio API Key
+                </label>
+                <div className="relative">
+                  <input
+                    type={showKey ? 'text' : 'password'}
+                    value={props.apiKey}
+                    onChange={(e) => props.onApiKeyChange(e.target.value)}
+                    placeholder="AIza..."
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="w-full rounded-lg border border-white/10 bg-[#0d0f13] py-1.5 pl-2.5 pr-8 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none"
+                  />
                   <button
-                    key={m.id}
                     type="button"
-                    onClick={() => props.onCuSpeedModeChange(m.id)}
-                    className={`rounded-md py-1 text-[10px] font-medium ${
-                      props.cuSpeedMode === m.id
-                        ? 'bg-emerald-400 text-zinc-950'
-                        : 'text-zinc-400 hover:text-zinc-200'
+                    onClick={() => setShowKey((s) => !s)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                  >
+                    {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+                <div className="flex items-center justify-between pt-0.5">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-zinc-400">
+                    <input
+                      type="checkbox"
+                      checked={props.rememberKey}
+                      onChange={(e) => props.onRememberKeyChange(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-white"
+                    />
+                    Remember key on this device
+                  </label>
+                  <button
+                    type="button"
+                    disabled={!props.apiKey.trim() || props.keyStatus === 'verifying'}
+                    onClick={props.onVerifyKey}
+                    className="inline-flex items-center gap-1 rounded-md bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-950 hover:bg-zinc-200 disabled:opacity-40"
+                  >
+                    {props.keyStatus === 'verifying' ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : props.keyStatus === 'valid' ? (
+                      <Check className="h-3 w-3" />
+                    ) : null}
+                    Verify
+                  </button>
+                </div>
+                {props.keyStatusMessage && (
+                  <div
+                    className={`font-mono text-[10px] ${
+                      props.keyStatus === 'valid'
+                        ? 'text-emerald-400'
+                        : props.keyStatus === 'invalid'
+                          ? 'text-red-400'
+                          : 'text-zinc-400'
                     }`}
                   >
-                    {m.label}
-                  </button>
-                ))}
+                    {props.keyStatusMessage}
+                  </div>
+                )}
               </div>
-            </div>
 
-            </>)}
-            {settingsGroup('voice', <>
-            <div className="space-y-1">
-              <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                Turn Detection Speed
-              </span>
-              <div className="grid grid-cols-3 gap-1 rounded-lg bg-white/[0.04] p-0.5">
-                {(['snap', 'balanced', 'patient'] as const).map((speed) => (
+              <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#171a21] p-3 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    <Globe className="h-3.5 w-3.5 text-zinc-400" />
+                    Browser Companion (MV3)
+                  </span>
+                  <span
+                    className={`rounded-md px-2 py-0.5 font-mono text-[10px] ${
+                      props.browserExtStatus?.connected
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-white/[0.06] text-zinc-400'
+                    }`}
+                  >
+                    {props.browserExtStatus?.connected
+                      ? `Connected · ${props.browserExtStatus.browser ?? 'browser'} · ${props.browserExtStatus.tab_count} tabs`
+                      : 'Disconnected'}
+                  </span>
+                </div>
+                {props.browserExtStatus?.pairing_token && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="password"
+                      readOnly
+                      value={props.browserExtStatus.pairing_token}
+                      aria-label="Browser extension pairing token"
+                      className="flex-1 rounded-lg border border-white/10 bg-[#0d0f13] px-2 py-1 font-mono text-[10px] text-zinc-300 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(props.browserExtStatus?.pairing_token ?? '')}
+                      className="rounded-md border border-white/10 px-2 py-1 text-[10px] text-zinc-300 hover:bg-white/[0.08]"
+                    >
+                      Copy Token
+                    </button>
+                    <button
+                      type="button"
+                      onClick={props.onRotateBrowserExtToken}
+                      className="rounded-md border border-white/10 px-2 py-1 text-[10px] text-zinc-400 hover:text-white"
+                      title="Rotate pairing token"
+                    >
+                      Rotate
+                    </button>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-500">
+                  <span className="truncate" title={props.browserExtStatus?.extension_dir}>
+                    Load unpacked: {props.browserExtStatus?.extension_dir || 'extension/'}
+                  </span>
                   <button
-                    key={speed}
                     type="button"
+                    onClick={props.onRefreshBrowserExt}
+                    className="shrink-0 rounded p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-white"
+                    title="Refresh extension status"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </>)}
+
+            {settingsGroup('voice', <>
+              <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#171a21] p-3">
+                <div className="space-y-1.5">
+                  <span className="block text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                    Voice
+                  </span>
+                  <select
+                    value={props.selectedVoice}
                     disabled={isLive}
-                    onClick={() => props.onVadSpeedChange(speed)}
-                    className={`rounded-md py-1 text-[11px] font-medium ${
-                      props.vadSpeed === speed
-                        ? 'bg-zinc-100 text-zinc-950'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    } disabled:opacity-50`}
+                    onChange={(e) => props.onSelectVoice(e.target.value)}
+                    className="w-full rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-200 outline-none disabled:opacity-50"
                   >
-                    {VAD_PRESETS[speed].label} · {VAD_PRESETS[speed].silenceMs}ms
-                  </button>
-                ))}
-              </div>
-            </div>
-            </>)}
-            {settingsGroup('advanced', <>
+                    {filteredVoices.map((v) => (
+                      <option key={v.name} value={v.name}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                  {props.voices.length > 12 && (
+                    <input
+                      type="text"
+                      value={voiceFilter}
+                      onChange={(e) => setVoiceFilter(e.target.value)}
+                      placeholder="Filter preset voices..."
+                      className="w-full rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-1 text-[11px] text-zinc-300 placeholder:text-zinc-600 outline-none"
+                    />
+                  )}
+                </div>
 
-            <div className="space-y-1">
-              <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                Reasoning {modelSpec.supportsThinkingLevel ? '(Fast = Blocking tools)' : '(Auto on 2.5)'}
-              </span>
-              <div className="grid grid-cols-4 gap-1 rounded-lg bg-white/[0.04] p-0.5">
-                {(['minimal', 'low', 'medium', 'high'] as const).map((lvl) => (
-                  <button
-                    key={lvl}
-                    type="button"
-                    disabled={isLive || !modelSpec.supportsThinkingLevel}
-                    onClick={() => props.onReasoningLevelChange(lvl)}
-                    className={`rounded-md py-1 text-[11px] font-medium capitalize ${
-                      props.reasoningLevel === lvl && modelSpec.supportsThinkingLevel
-                        ? 'bg-zinc-100 text-zinc-950'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    } disabled:opacity-40`}
-                  >
-                    {lvl === 'minimal' ? 'Fast' : lvl}
-                  </button>
-                ))}
-              </div>
-            </div>
-            </>)}
-            {settingsGroup('privacy', <>
-              <div className="space-y-1">
-                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                  Safety
-                </span>
-                <select
-                  value={props.safetyMode}
-                  onChange={(e) => props.onSafetyModeChange(e.target.value as SafetyMode)}
-                  className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none"
-                >
-                  <option value="tiered">Tiered</option>
-                  <option value="auto">Full Auto</option>
-                  <option value="confirm_all">Confirm All</option>
-                </select>
-              </div>
-            </>)}
-            {settingsGroup('voice', <>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div className="space-y-1">
-                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                  Mic Mode
-                </span>
-                <select
-                  value={props.triggerMode}
-                  onChange={(e) => props.onTriggerModeChange(e.target.value as 'vad' | 'ptt')}
-                  className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none"
-                >
-                  <option value="vad">Hands-Free VAD</option>
-                  <option value="ptt">Push-to-Talk</option>
-                </select>
-                <p className="text-[10px] leading-tight text-zinc-500">
-                  Hold <kbd className="rounded bg-white/10 px-1 text-[9px] text-zinc-300">RAlt+,</kbd> PTT ·{' '}
-                  <kbd className="rounded bg-white/10 px-1 text-[9px] text-zinc-300">RAlt+.</kbd> Session ·{' '}
-                  <kbd className="rounded bg-white/10 px-1 text-[9px] text-zinc-300">Ctrl+Shift+Space</kbd> Mute
-                </p>
-              </div>
-            </div>
-            </>)}
-            {settingsGroup('voice', <>
-                <div className="space-y-1">
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                <div className="space-y-1.5 border-t border-white/[0.06] pt-3">
+                  <span className="block text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                     Language Policy
                   </span>
                   <select
@@ -1281,7 +1191,7 @@ export function CommandSheet(props: CommandSheetProps) {
                         });
                       }
                     }}
-                    className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none"
+                    className="w-full rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-200 outline-none"
                   >
                     {LANGUAGE_PRESETS.map((p) => (
                       <option key={p.id} value={p.id}>
@@ -1290,11 +1200,13 @@ export function CommandSheet(props: CommandSheetProps) {
                     ))}
                   </select>
                 </div>
+              </div>
             </>)}
+
             {settingsGroup('preferences', <>
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+              <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#171a21] p-3">
+                <div className="space-y-1.5">
+                  <span className="block text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                     Preferred Browser
                   </span>
                   <select
@@ -1302,7 +1214,7 @@ export function CommandSheet(props: CommandSheetProps) {
                     onChange={(e) =>
                       props.onUpdatePreferences({ preferred_browser: e.target.value as BrowserChoice })
                     }
-                    className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none"
+                    className="w-full rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-200 outline-none"
                   >
                     <option value="default">Windows Default</option>
                     <option value="chrome">Google Chrome</option>
@@ -1311,679 +1223,229 @@ export function CommandSheet(props: CommandSheetProps) {
                     <option value="firefox">Firefox</option>
                   </select>
                 </div>
-              </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                    Action Speed (Decoupled)
-                  </span>
-                  <select
-                    value={props.preferences.action_speed}
-                    onChange={(e) =>
-                      props.onUpdatePreferences({ action_speed: e.target.value as ActionSpeedPreset })
-                    }
-                    className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none"
-                  >
-                    <option value="deliberate">Deliberate</option>
-                    <option value="balanced">Balanced</option>
-                    <option value="fast">Fast</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                    Keep Focus
-                  </span>
-                  <select
-                    value={props.preferences.keep_focus_mode}
-                    onChange={(e) =>
-                      props.onUpdatePreferences({ keep_focus_mode: e.target.value as KeepFocusMode })
-                    }
-                    className="w-full rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 outline-none"
-                  >
-                    <option value="automatic">Automatic</option>
-                    <option value="always_pill">Always Pill</option>
-                    <option value="yield_to_target">Yield to Target</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/10 bg-white/[0.02] px-2 py-1.5 text-[10px] text-zinc-300">
-                  <span>Ghost Agent Cursor</span>
-                  <input
-                    type="checkbox"
-                    checked={props.preferences.show_ghost_cursor}
-                    onChange={(e) => props.onUpdatePreferences({ show_ghost_cursor: e.target.checked })}
-                    className="h-3.5 w-3.5 accent-cyan-400"
-                  />
-                </label>
-                <div className="flex items-center justify-between gap-1.5 rounded-lg border border-white/10 bg-white/[0.02] px-2 py-1 text-[10px] text-zinc-300">
-                  <span>Budget $</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={500}
-                    step={0.5}
-                    value={props.preferences.session_budget_usd}
-                    onChange={(e) =>
-                      props.onUpdatePreferences({
-                        session_budget_usd: Math.max(0, Number(e.target.value) || 0),
-                      })
-                    }
-                    className="w-14 rounded border border-white/10 bg-zinc-950 px-1.5 py-0.5 text-right font-mono text-[10px] text-zinc-100 outline-none"
-                    title="0 = disabled; alerts at 10/25/50/75/90%"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                    Custom Instructions (Persisted)
-                  </span>
-                  {customDraft !== props.preferences.custom_instructions && (
-                    <button
-                      type="button"
-                      onClick={() => props.onUpdatePreferences({ custom_instructions: customDraft })}
-                      className="rounded bg-white px-2 py-0.5 text-[9px] font-semibold text-zinc-950 hover:bg-zinc-200"
-                    >
-                      Save
-                    </button>
-                  )}
-                </div>
-                <textarea
-                  rows={2}
-                  value={customDraft}
-                  maxLength={2000}
-                  onChange={(e) => setCustomDraft(e.target.value)}
-                  onBlur={() => {
-                    if (customDraft !== props.preferences.custom_instructions) {
-                      props.onUpdatePreferences({ custom_instructions: customDraft });
-                    }
-                  }}
-                  placeholder="E.g. Always keep replies concise, prefer VS Code shortcuts, never auto-send emails…"
-                  className="w-full resize-none rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 placeholder:text-zinc-600 outline-none"
-                />
-              </div>
-
-            </>)}
-            {settingsGroup('memory', <>
-              {/* Persistent Memory & REA App Cards Browser */}
-              <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-white/[0.02] p-2">
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                    Memory &amp; App Cards
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={props.onInspectActiveApp}
-                      className="rounded border border-cyan-400/30 bg-cyan-950/30 px-1.5 py-0.5 text-[9px] font-medium text-cyan-200 hover:bg-cyan-900/40"
-                      title="Map the active window's UIA tree, shortcuts & UI stack into an App Card"
-                    >
-                      Inspect App
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => props.onResetMemory('procedures')}
-                      className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-zinc-400 hover:text-zinc-100"
-                      title="Clear learned procedures & failure notes"
-                    >
-                      Clear Steps
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => props.onResetMemory('all')}
-                      className="rounded border border-red-500/30 px-1.5 py-0.5 text-[9px] text-red-300 hover:bg-red-500/20"
-                      title="Reset all stored memory items immediately"
-                    >
-                      Reset All
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={memorySearch}
-                    onChange={(e) => {
-                      setMemorySearch(e.target.value);
-                      props.onRefreshMemory(e.target.value);
-                    }}
-                    placeholder="Search memory, shortcuts, App Cards…"
-                    className="flex-1 rounded border border-white/10 bg-zinc-950 px-2 py-1 text-[10px] text-zinc-200 placeholder:text-zinc-600 outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => props.onRefreshMemory(memorySearch)}
-                    className="rounded border border-white/10 p-1 text-zinc-400 hover:text-white"
-                    title="Refresh memory list"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                  </button>
-                </div>
-
-                {props.memoryItems.length === 0 ? (
-                  <div className="py-2 text-center text-[10px] text-zinc-500">
-                    No memory items yet. Say &ldquo;remember that…&rdquo; or click Inspect App.
-                  </div>
-                ) : (
-                  <div className="max-h-28 space-y-1 overflow-y-auto">
-                    {props.memoryItems.slice(0, 12).map((item) => (
-                      <div
-                        key={item.id}
-                        className="flex items-start justify-between gap-1.5 rounded border border-white/[0.06] bg-zinc-950/70 px-2 py-1"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1">
-                            <span className="rounded bg-white/10 px-1 font-mono text-[8px] uppercase text-zinc-300">
-                              {item.category.replace('_', ' ')}
-                            </span>
-                            <span className="truncate text-[10px] font-medium text-zinc-200">
-                              {item.title}
-                            </span>
-                          </div>
-                          <p className="truncate text-[9px] text-zinc-500" title={item.content}>
-                            {item.content}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => props.onDeleteMemoryItem(item.id)}
-                          className="shrink-0 rounded p-0.5 text-zinc-500 hover:text-red-400"
-                          title="Forget this item"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {props.reaTools && (
-                  <div className="flex items-center justify-between pt-0.5 font-mono text-[9px] text-zinc-500">
-                    <span>
-                      REA Engine: {props.reaTools.builtin_inspector_ready ? 'Built-in Ready' : 'Off'}
-                      {props.reaTools.rea_cli_available ? ' · rea CLI' : ''}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="space-y-1.5">
+                    <span className="block text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                      Action Speed
                     </span>
-                    <span>
-                      Apps: {props.memoryStats.app_binding ?? props.appBindings.length} · Cards: {props.memoryStats.app_card ?? 0} · Procs: {props.memoryStats.playbook ?? props.memoryStats.procedure ?? 0} · Lessons: {props.memoryStats.error_lesson ?? 0}
+                    <select
+                      value={props.preferences.action_speed}
+                      onChange={(e) =>
+                        props.onUpdatePreferences({ action_speed: e.target.value as ActionSpeedPreset })
+                      }
+                      className="w-full rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-200 outline-none"
+                    >
+                      <option value="deliberate">Deliberate</option>
+                      <option value="balanced">Balanced</option>
+                      <option value="fast">Fast</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <span className="block text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                      Keep Focus
                     </span>
+                    <select
+                      value={props.preferences.keep_focus_mode}
+                      onChange={(e) =>
+                        props.onUpdatePreferences({ keep_focus_mode: e.target.value as KeepFocusMode })
+                      }
+                      className="w-full rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-200 outline-none"
+                    >
+                      <option value="automatic">Automatic</option>
+                      <option value="always_pill">Always Pill</option>
+                      <option value="yield_to_target">Yield to Target</option>
+                    </select>
                   </div>
-                )}
-              </div>
-
-              {/* v1.10.0 Learned App Aliases (Teach-by-Demonstration) */}
-              <div className="space-y-1.5 rounded-lg border border-cyan-500/20 bg-cyan-950/10 p-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-cyan-300">
-                    Learned App Aliases ({props.appBindings.length})
-                  </span>
                 </div>
-                {props.appBindings.length === 0 ? (
-                  <div className="py-1 text-center text-[9px] text-zinc-500">
-                    No learned app aliases yet. Open any app and say &ldquo;this app is called…&rdquo; to bind it.
-                  </div>
-                ) : (
-                  <div className="max-h-24 space-y-1 overflow-y-auto">
-                    {props.appBindings.slice(0, 12).map((b) => (
-                      <div
-                        key={b.id}
-                        className="flex items-start justify-between gap-1.5 rounded border border-white/[0.06] bg-zinc-950/70 px-2 py-1"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1">
-                            <span className="rounded bg-cyan-500/20 px-1 font-mono text-[8px] uppercase text-cyan-200">
-                              {b.launch_kind}
-                            </span>
-                            <span className="truncate text-[10px] font-medium text-zinc-200">
-                              {b.canonical_name}
-                            </span>
-                          </div>
-                          <p
-                            className="truncate text-[9px] text-zinc-400"
-                            title={`${b.launch_target}${b.window_title_hint ? ` [${b.window_title_hint}]` : ''}`}
-                          >
-                            {b.aliases.map((a) => `"${a}"`).join(', ')} → {b.process_name || b.launch_target}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => props.onDeleteAppBinding(b.id)}
-                          className="shrink-0 rounded p-0.5 text-zinc-500 hover:text-red-400"
-                          title="Remove learned app alias"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
 
-              {/* v1.3.0 Errors Avoided (Error Lessons) */}
-              <div className="space-y-1.5 rounded-lg border border-amber-500/20 bg-amber-950/10 p-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-amber-300">
-                    Errors Avoided ({props.errorLessons.length})
-                  </span>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/[0.08] bg-[#0d0f13] px-2.5 py-2 text-[11px] text-zinc-300">
+                    <span>Ghost Agent Cursor</span>
+                    <input
+                      type="checkbox"
+                      checked={props.preferences.show_ghost_cursor}
+                      onChange={(e) => props.onUpdatePreferences({ show_ghost_cursor: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-white"
+                    />
+                  </label>
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-300">
+                    <span>Budget $</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={500}
+                      step={0.5}
+                      value={props.preferences.session_budget_usd}
+                      onChange={(e) =>
+                        props.onUpdatePreferences({
+                          session_budget_usd: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                      className="w-16 rounded border border-white/10 bg-[#171a21] px-1.5 py-0.5 text-right font-mono text-[11px] text-zinc-100 outline-none"
+                      title="0 = disabled; alerts at 10/25/50/75/90%"
+                    />
+                  </div>
                 </div>
-                {props.errorLessons.length === 0 ? (
-                  <div className="py-1 text-center text-[9px] text-zinc-500">
-                    No recurring error lessons yet. Failures &amp; fixes auto-record here.
-                  </div>
-                ) : (
-                  <div className="max-h-24 space-y-1 overflow-y-auto">
-                    {props.errorLessons.slice(0, 10).map((les) => (
-                      <div
-                        key={les.id}
-                        className="flex items-start justify-between gap-1.5 rounded border border-white/[0.06] bg-zinc-950/70 px-2 py-1"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1">
-                            <span
-                              className={`rounded px-1 font-mono text-[8px] uppercase ${
-                                les.severity === 'high'
-                                  ? 'bg-red-500/20 text-red-300'
-                                  : les.severity === 'medium'
-                                    ? 'bg-amber-500/20 text-amber-300'
-                                    : 'bg-zinc-700/50 text-zinc-300'
-                              }`}
-                            >
-                              {les.severity} ×{les.occurrence_count}
-                            </span>
-                            <span className="truncate text-[9px] font-medium text-zinc-200" title={les.avoid_rule}>
-                              {les.avoid_rule}
-                            </span>
-                          </div>
-                          {les.resolution && (
-                            <p className="truncate text-[9px] text-emerald-400/90" title={les.resolution}>
-                              Fix: {les.resolution}
-                            </p>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => props.onDeleteLesson(les.id)}
-                          className="shrink-0 rounded p-0.5 text-zinc-500 hover:text-red-400"
-                          title="Delete error lesson"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
 
-            </>)}
-            {settingsGroup('routines', <>
-              {/* v1.3.0 Verified Processes (Playbooks) */}
-              <div className="space-y-1.5 rounded-lg border border-cyan-500/20 bg-cyan-950/10 p-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-medium uppercase tracking-wider text-cyan-300">
-                    Verified Processes ({props.playbooks.length})
-                  </span>
-                </div>
-                {props.playbooks.length === 0 ? (
-                  <div className="py-1 text-center text-[9px] text-zinc-500">
-                    Verified runs auto-compile here. Say &ldquo;save that process&rdquo; anytime.
-                  </div>
-                ) : (
-                  <div className="max-h-28 space-y-1 overflow-y-auto">
-                    {props.playbooks.slice(0, 10).map((pb) => (
-                      <div
-                        key={pb.id}
-                        className="flex items-center justify-between gap-1.5 rounded border border-white/[0.06] bg-zinc-950/70 px-2 py-1"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1">
-                            <span
-                              className={`rounded px-1 font-mono text-[8px] uppercase ${
-                                pb.deterministic_ready
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-cyan-500/20 text-cyan-300'
-                              }`}
-                            >
-                              {pb.deterministic_ready ? 'replay' : 'guide'} · {pb.success_count}✓
-                            </span>
-                            <span className="truncate text-[10px] font-medium text-zinc-200" title={pb.name}>
-                              {pb.name}
-                            </span>
-                          </div>
-                          <p className="truncate text-[9px] text-zinc-500">
-                            {pb.steps.length} step(s) · {Math.round(pb.confidence * 100)}% conf{pb.app_process ? ` · ${pb.app_process}` : ''}
-                          </p>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => props.onRunPlaybook(pb.id)}
-                            className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-medium text-cyan-200 hover:bg-cyan-500/35"
-                            title="Run verified process"
-                          >
-                            Run
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => props.onPromotePlaybook(pb.id)}
-                            className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-white/10"
-                            title="Promote to One-Voice Routine"
-                          >
-                            Routine
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => props.onDeletePlaybook(pb.id)}
-                            className="rounded p-0.5 text-zinc-500 hover:text-red-400"
-                            title="Delete playbook"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </>)}
-            {settingsGroup('privacy', <>
-              <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                <span className="inline-flex items-center gap-1">
-                  <ShieldCheck className="h-3 w-3 text-emerald-400" />
-                  Privacy Shield
-                </span>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 font-normal normal-case tracking-normal text-zinc-300">
-                  <input
-                    type="checkbox"
-                    checked={props.preferences.privacy_shield_enabled !== false}
-                    onChange={(e) => props.onUpdatePreferences({ privacy_shield_enabled: e.target.checked })}
-                    className="h-3 w-3 accent-emerald-400"
-                  />
-                  On
-                </label>
-              </div>
-              <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/70 p-2 text-[10px]">
-                <label className="flex cursor-pointer items-center justify-between text-zinc-300">
-                  <span>Mask password boxes (UIA IsPassword)</span>
-                  <input
-                    type="checkbox"
-                    checked={props.preferences.privacy_mask_passwords !== false}
-                    onChange={(e) => props.onUpdatePreferences({ privacy_mask_passwords: e.target.checked })}
-                    className="h-3 w-3 accent-emerald-400"
-                  />
-                </label>
-                <label className="flex cursor-pointer items-center justify-between text-zinc-300">
-                  <span>Mask Incognito / InPrivate windows</span>
-                  <input
-                    type="checkbox"
-                    checked={props.preferences.privacy_mask_incognito !== false}
-                    onChange={(e) => props.onUpdatePreferences({ privacy_mask_incognito: e.target.checked })}
-                    className="h-3 w-3 accent-emerald-400"
-                  />
-                </label>
-                <div className="flex items-center justify-between text-zinc-400">
-                  <span>Redaction mode</span>
-                  <div className="flex gap-1 rounded bg-white/[0.05] p-0.5">
-                    {(['mask_rects', 'pause_frame'] as const).map((m) => (
+                <div className="space-y-1.5 border-t border-white/[0.06] pt-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                      Custom Instructions
+                    </span>
+                    {customDraft !== props.preferences.custom_instructions && (
                       <button
-                        key={m}
                         type="button"
-                        onClick={() => props.onUpdatePreferences({ privacy_redaction_mode: m })}
-                        className={`rounded px-1.5 py-0.5 text-[9px] ${
-                          (props.preferences.privacy_redaction_mode ?? 'mask_rects') === m
-                            ? 'bg-emerald-400/20 text-emerald-300'
-                            : 'text-zinc-500'
+                        onClick={() => props.onUpdatePreferences({ custom_instructions: customDraft })}
+                        className="rounded bg-white px-2 py-0.5 text-[10px] font-semibold text-zinc-950 hover:bg-zinc-200"
+                      >
+                        Save
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={customDraft}
+                    maxLength={2000}
+                    onChange={(e) => setCustomDraft(e.target.value)}
+                    onBlur={() => {
+                      if (customDraft !== props.preferences.custom_instructions) {
+                        props.onUpdatePreferences({ custom_instructions: customDraft });
+                      }
+                    }}
+                    placeholder="E.g. Always keep replies concise, prefer VS Code shortcuts, never auto-send emails…"
+                    className="w-full resize-none rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-2 text-[11px] text-zinc-200 placeholder:text-zinc-600 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.08] bg-[#171a21] px-3 text-zinc-300">
+                <label className="flex cursor-pointer items-center justify-between py-2.5">
+                  <span>Ephemeral token auth (v1beta)</span>
+                  <input
+                    type="checkbox"
+                    checked={props.useEphemeralTokens}
+                    disabled={isLive}
+                    onChange={(e) => props.onUseEphemeralTokensChange(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-white"
+                  />
+                </label>
+                {window.pillBridge?.isElectron && (
+                  <>
+                    <label className="flex cursor-pointer items-center justify-between py-2.5">
+                      <span>Start with Windows (silent tray)</span>
+                      <input
+                        type="checkbox"
+                        checked={props.autostartEnabled}
+                        onChange={(e) => props.onToggleAutostart(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-white"
+                      />
+                    </label>
+                    <div className="flex items-center justify-between py-2.5">
+                      <span>Console-free Windows shortcuts</span>
+                      <button
+                        type="button"
+                        onClick={props.onInstallShortcuts}
+                        className="rounded-md border border-white/10 bg-white/[0.05] px-2.5 py-1 text-[10px] text-zinc-200 hover:bg-white/[0.12]"
+                      >
+                        Install Start Menu & Desktop
+                      </button>
+                    </div>
+                  </>
+                )}
+                <div className="flex items-center justify-between py-2.5">
+                  <span>Pill dock position</span>
+                  <div className="flex gap-1 rounded-md bg-[#0d0f13] p-0.5">
+                    {(['top', 'bottom'] as const).map((pos) => (
+                      <button
+                        key={pos}
+                        type="button"
+                        onClick={() => props.onDockPositionChange(pos)}
+                        className={`rounded px-2.5 py-0.5 text-[10px] capitalize ${
+                          props.dockPosition === pos ? 'bg-zinc-100 text-zinc-950 font-medium' : 'text-zinc-400 hover:text-zinc-200'
                         }`}
                       >
-                        {m === 'mask_rects' ? 'Mask Rects' : 'Blank Frame'}
+                        {pos}
                       </button>
                     ))}
                   </div>
                 </div>
               </div>
-
             </>)}
-            {settingsGroup('preferences', <>
-              <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/70 p-2 text-[10px]">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1 font-medium uppercase tracking-wider text-zinc-400">
-                    <Globe className="h-3 w-3 text-cyan-400" />
-                    Browser Companion (MV3)
-                  </span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 font-mono text-[9px] ${
-                      props.browserExtStatus?.connected
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'bg-white/[0.06] text-zinc-400'
-                    }`}
-                  >
-                    {props.browserExtStatus?.connected
-                      ? `Connected · ${props.browserExtStatus.browser ?? 'browser'} · ${props.browserExtStatus.tab_count} tabs`
-                      : 'Disconnected'}
-                  </span>
-                </div>
-                {props.browserExtStatus?.pairing_token && (
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="password"
-                      readOnly
-                      value={props.browserExtStatus.pairing_token}
-                      aria-label="Browser extension pairing token"
-                      className="flex-1 rounded border border-white/10 bg-zinc-950 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300 outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void navigator.clipboard?.writeText(props.browserExtStatus?.pairing_token ?? '')}
-                      className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-white/10"
-                    >
-                      Copy Token
-                    </button>
-                    <button
-                      type="button"
-                      onClick={props.onRotateBrowserExtToken}
-                      className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-zinc-400 hover:text-white"
-                      title="Rotate pairing token"
-                    >
-                      Rotate
-                    </button>
-                  </div>
-                )}
-                <div className="flex items-center justify-between gap-1 text-[9px] text-zinc-500">
-                  <span className="truncate" title={props.browserExtStatus?.extension_dir}>
-                    Load unpacked: {props.browserExtStatus?.extension_dir || 'extension/'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={props.onRefreshBrowserExt}
-                    className="shrink-0 rounded p-0.5 text-zinc-400 hover:text-white"
-                    title="Refresh extension status"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                  </button>
-                </div>
-              </div>
 
-            </>)}
-            {settingsGroup('routines', <>
-              {/* v1.2.0 Deterministic One-Voice Routines */}
-              <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/70 p-2 text-[10px]">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1 font-medium uppercase tracking-wider text-zinc-400">
-                    <Zap className="h-3 w-3 text-amber-300" />
-                    One-Voice Routines ({props.routines.length})
+            {settingsGroup('advanced', <>
+              <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#171a21] p-3">
+                <div className="space-y-1.5">
+                  <span className="block text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                    Live Model
                   </span>
-                  <span className="font-mono text-[9px] text-zinc-500">&lt;1s local</span>
-                </div>
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={routineName}
-                    onChange={(e) => setRoutineName(e.target.value)}
-                    placeholder="Name (e.g. Morning)"
-                    className="w-24 rounded border border-white/10 bg-zinc-950 px-1.5 py-0.5 text-[9px] text-zinc-200 placeholder:text-zinc-600 outline-none"
-                  />
                   <select
-                    value={routineKind}
-                    onChange={(e) => setRoutineKind(e.target.value as 'open_url' | 'launch_app' | 'web_search')}
-                    className="rounded border border-white/10 bg-zinc-950 px-1 py-0.5 text-[9px] text-zinc-200 outline-none"
+                    value={props.model}
+                    disabled={isLive}
+                    onChange={(e) => props.onModelChange(e.target.value)}
+                    className="w-full rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-200 outline-none disabled:opacity-50"
                   >
-                    <option value="open_url">URL</option>
-                    <option value="launch_app">App</option>
-                    <option value="web_search">YouTube</option>
-                  </select>
-                  <input
-                    type="text"
-                    value={routineTarget}
-                    onChange={(e) => setRoutineTarget(e.target.value)}
-                    placeholder={routineKind === 'open_url' ? 'youtube.com' : routineKind === 'launch_app' ? 'blender' : 'lofi beats'}
-                    className="min-w-0 flex-1 rounded border border-white/10 bg-zinc-950 px-1.5 py-0.5 text-[9px] text-zinc-200 placeholder:text-zinc-600 outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const n = routineName.trim();
-                      const t = routineTarget.trim();
-                      if (!n || !t) return;
-                      const step: RoutineStep =
-                        routineKind === 'open_url'
-                          ? { kind: 'open_url', args: { url: t, same_tab: false }, label: `Open ${t}` }
-                          : routineKind === 'launch_app'
-                            ? { kind: 'launch_app', args: { target: t }, label: `Launch ${t}` }
-                            : { kind: 'web_search', args: { query: t, engine: 'youtube', same_tab: true }, label: `YouTube: ${t}` };
-                      props.onCreateQuickRoutine(n, [step]);
-                      setRoutineName('');
-                      setRoutineTarget('');
-                    }}
-                    className="rounded border border-white/10 bg-white/10 px-1.5 py-0.5 text-[9px] text-zinc-100 hover:bg-white/20"
-                  >
-                    Add
-                  </button>
-                </div>
-                {props.routines.length > 0 && (
-                  <div className="max-h-24 space-y-1 overflow-y-auto">
-                    {props.routines.slice(0, 8).map((r) => (
-                      <div key={r.id} className="flex items-center justify-between gap-1 rounded border border-white/[0.06] bg-zinc-950/70 px-1.5 py-0.5">
-                        <span className="truncate text-[10px] text-zinc-200" title={`${r.name} (${r.steps.length} steps)`}>
-                          {r.name} <span className="text-[9px] text-zinc-500">· {r.steps.length} step{r.steps.length === 1 ? '' : 's'}</span>
-                        </span>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => props.onRunRoutine(r.id)}
-                            className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] text-emerald-300 hover:bg-emerald-500/30"
-                          >
-                            Run
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => props.onDeleteRoutine(r.id)}
-                            className="rounded p-0.5 text-zinc-500 hover:text-red-400"
-                            title="Delete routine"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </div>
+                    {LIVE_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
                     ))}
-                  </div>
-                )}
-              </div>
-            </>)}
-            {settingsGroup('preferences', <>
-            <div className="space-y-1.5 border-t border-white/[0.08] pt-2.5 text-zinc-400">
-              <label className="flex cursor-pointer items-center justify-between">
-                <span>Ephemeral token auth (v1beta)</span>
-                <input
-                  type="checkbox"
-                  checked={props.useEphemeralTokens}
-                  disabled={isLive}
-                  onChange={(e) => props.onUseEphemeralTokensChange(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-white"
-                />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between">
-                <span>Google Search grounding</span>
-                <input
-                  type="checkbox"
-                  checked={props.enableGoogleSearch}
-                  disabled={isLive}
-                  onChange={(e) => props.onEnableGoogleSearchChange(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-white"
-                />
-              </label>
-              {window.pillBridge?.isElectron && (
-                <>
-                  <label className="flex cursor-pointer items-center justify-between">
-                    <span>Start with Windows (silent tray)</span>
-                    <input
-                      type="checkbox"
-                      checked={props.autostartEnabled}
-                      onChange={(e) => props.onToggleAutostart(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-emerald-400"
-                    />
-                  </label>
-                  <div className="flex items-center justify-between">
-                    <span>Console-free Windows shortcuts</span>
-                    <button
-                      type="button"
-                      onClick={props.onInstallShortcuts}
-                      className="rounded border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-200 hover:bg-white/15"
-                    >
-                      Install Start Menu & Desktop
-                    </button>
-                  </div>
-                </>
-              )}
-              <div className="flex items-center justify-between">
-                <span>Pill dock position</span>
-                <div className="flex gap-1 rounded-md bg-white/[0.05] p-0.5">
-                  {(['top', 'bottom'] as const).map((pos) => (
-                    <button
-                      key={pos}
-                      type="button"
-                      onClick={() => props.onDockPositionChange(pos)}
-                      className={`rounded px-2 py-0.5 text-[10px] capitalize ${
-                        props.dockPosition === pos ? 'bg-zinc-100 text-zinc-950' : 'text-zinc-400'
-                      }`}
-                    >
-                      {pos}
-                    </button>
-                  ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5 border-t border-white/[0.06] pt-3">
+                  <span className="block text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                    Computer Use Model
+                  </span>
+                  <select
+                    value={props.computerUseModel}
+                    onChange={(e) => props.onComputerUseModelChange(e.target.value)}
+                    className="w-full rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-200 outline-none"
+                  >
+                    {COMPUTER_USE_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5 border-t border-white/[0.06] pt-3">
+                  <span className="block text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                    CU Protocol
+                  </span>
+                  <select
+                    value={props.cuProvider}
+                    onChange={(e) =>
+                      props.onCuProviderChange(
+                        e.target.value as 'generate' | 'generate_ref' | 'interactions' | 'vision'
+                      )
+                    }
+                    className="w-full rounded-lg border border-white/10 bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-200 outline-none"
+                  >
+                    <option value="generate">GenerateContent (Control)</option>
+                    <option value="generate_ref">GenerateContent ($ref)</option>
+                    <option value="interactions">Interactions (Stateful)</option>
+                    <option value="vision">Vision Tools (Fallback)</option>
+                  </select>
                 </div>
               </div>
-            </div>
-
             </>)}
+
             {settingsGroup('diagnostics', <>
-            <DebugLogPanel
-              sessionId={props.debugSessionId}
-              eventCount={props.debugEventCount}
-              errorCount={props.debugErrorCount}
-              warnCount={props.debugWarnCount}
-              loggingHealthy={props.debugLoggingHealthy}
-              onCopy={props.onCopyDebugLog}
-              onDownload={props.onDownloadDebugLog}
-              onFetchPreview={props.onFetchDebugLogPreview}
-              onNewSession={props.onNewDebugSession}
-              onClear={props.onClearDebugLog}
-            />
-
+              <DebugLogPanel
+                sessionId={props.debugSessionId}
+                eventCount={props.debugEventCount}
+                errorCount={props.debugErrorCount}
+                warnCount={props.debugWarnCount}
+                loggingHealthy={props.debugLoggingHealthy}
+                onCopy={props.onCopyDebugLog}
+                onDownload={props.onDownloadDebugLog}
+                onFetchPreview={props.onFetchDebugLogPreview}
+                onNewSession={props.onNewDebugSession}
+                onClear={props.onClearDebugLog}
+              />
             </>)}
-            {(!props.dashboard || activeTab === 'setup') && <div className="flex items-center justify-between border-t border-white/[0.08] pt-2.5 font-mono text-[10px] text-zinc-500">
-              <span>Ctrl+D · Esc×2 · Ctrl+⇧+Space · Ctrl+⇧+L</span>
-              {window.pillBridge?.isElectron && (
-                <button
-                  type="button"
-                  onClick={props.onQuit}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-zinc-400 hover:bg-red-500/20 hover:text-red-400"
-                >
-                  <Power className="h-3 w-3" />
-                  Quit
-                </button>
-              )}
-            </div>}
           </div>
         )}
       </div>
@@ -2005,7 +1467,7 @@ export function CommandSheet(props: CommandSheetProps) {
               props.computerUseActive
                 ? 'Steer active task (Enter)…'
                 : isLive
-                  ? 'Type command… (Ctrl+D)'
+                  ? 'Type command…'
                   : 'Start session to chat'
             }
             className="flex-1 rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none disabled:opacity-50"
