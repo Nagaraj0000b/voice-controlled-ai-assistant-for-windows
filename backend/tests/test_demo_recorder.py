@@ -205,7 +205,15 @@ def test_demo_recorder_snapshot_unpacks_privacy_tuples_and_allows_normal_urls(tm
 
     with patch(
         "app.demo_recorder.introspect_window_identity",
-        return_value=WindowIdentity(process_name="chrome.exe", exe_path=r"C:\Chrome\chrome.exe", aumid=""),
+        return_value=WindowIdentity(
+            hwnd=42,
+            pid=4242,
+            effective_pid=4242,
+            title="YouTube Music - Google Chrome",
+            process_name="chrome.exe",
+            exe_path=r"C:\Chrome\chrome.exe",
+            aumid="",
+        ),
     ):
         ctx_ok = recorder._snapshot_window_context()
         assert ctx_ok["blocked"] == ""
@@ -219,7 +227,15 @@ def test_demo_recorder_snapshot_unpacks_privacy_tuples_and_allows_normal_urls(tm
 
     with patch(
         "app.demo_recorder.introspect_window_identity",
-        return_value=WindowIdentity(process_name="bitwarden.exe", exe_path=r"C:\BW\bitwarden.exe", aumid=""),
+        return_value=WindowIdentity(
+            hwnd=42,
+            pid=4242,
+            effective_pid=4242,
+            title="Bitwarden Vault",
+            process_name="bitwarden.exe",
+            exe_path=r"C:\BW\bitwarden.exe",
+            aumid="",
+        ),
     ):
         ctrl._get_window_title.return_value = "Bitwarden Vault"
         ctx_blocked_win = recorder._snapshot_window_context()

@@ -329,4 +329,4 @@ def test_demo_recorder_fixed_routine_without_auto_parameterize() -> None:
         auto_parameterize=False,
     )
     assert req.parameters == []
-    assert req.steps[0].args["text"] == "YouTube Music"
+    assert any(s.kind == "browser_act" and s.args.get("text") == "YouTube Music" for s in req.steps)
