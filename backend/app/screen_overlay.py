@@ -23,6 +23,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from functools import lru_cache
+import logging
 import math
 import os
 from pathlib import Path
@@ -35,9 +36,17 @@ from PIL import Image, ImageDraw, ImageFont
 from .desktop_session import attach_thread_to_input_desktop, ensure_dpi_awareness
 from .schemas import MonitorInfo
 
+logger = logging.getLogger(__name__)
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_MAX_ACTIVE_SHAPES = 256
+_MAX_DIB_DIMENSION = 16384
+_MAX_FREEHAND_POINTS = 4096
+_HGDI_ERROR = ctypes.c_void_p(-1).value
 
 WS_POPUP = 0x80000000
 WS_EX_LAYERED = 0x00080000
@@ -90,18 +99,37 @@ COLOR_PALETTE: dict[str, tuple[int, int, int]] = {
 
 
 def resolve_color(name_or_hex: str | None, default: tuple[int, int, int] = (34, 197, 94)) -> tuple[int, int, int]:
-    """Resolve a named palette color or `#RRGGBB` hex string to an `(R, G, B)` tuple."""
-    if not name_or_hex:
+    """Resolve a named palette color or `#RGB` / `#RRGGBB` hex string to an `(R, G, B)` tuple."""
+    if not isinstance(name_or_hex, str) or not name_or_hex:
         return default
     key = name_or_hex.strip().lower()
     if key in COLOR_PALETTE:
         return COLOR_PALETTE[key]
-    if key.startswith("#") and len(key) == 7:
-        try:
-            return (int(key[1:3], 16), int(key[3:5], 16), int(key[5:7], 16))
-        except ValueError:
-            pass
+    if key.startswith("#"):
+        if len(key) == 7:
+            try:
+                return (int(key[1:3], 16), int(key[3:5], 16), int(key[5:7], 16))
+            except ValueError:
+                pass
+        elif len(key) == 4:
+            try:
+                return (int(key[1] * 2, 16), int(key[2] * 2, 16), int(key[3] * 2, 16))
+            except ValueError:
+                pass
     return default
+
+
+def _safe_opacity(value: Any, default: float = 0.22) -> float:
+    """Return a finite opacity clamped to `[0.0, 1.0]`."""
+    if isinstance(value, bool):
+        return default
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(fval):
+        return default
+    return max(0.0, min(1.0, fval))
 
 
 def relative_luminance(rgb: tuple[int, int, int]) -> float:
@@ -476,7 +504,8 @@ def render_overlay_rgba(
     for shape in render_list:
         r, g, b = shape.color
         stroke = (r, g, b, 245)
-        alpha_fill = max(0, min(255, int(round(shape.fill_opacity * 255))))
+        safe_op = _safe_opacity(shape.fill_opacity, default=0.22)
+        alpha_fill = max(0, min(255, int(round(safe_op * 255))))
         fill_rgba = (r, g, b, alpha_fill) if (shape.filled or shape.kind in ("highlight_box", "circle", "ellipse")) else None
         thick = max(1, min(32, int(shape.thickness)))
 
@@ -514,7 +543,7 @@ def render_overlay_rgba(
             shape.bounds_rel = (x1, y1, x2, y2)
             shape.dismiss_rect_rel = (max(0, x1 - 6), max(0, y1 - 6), min(w, x1 + 20), min(h, y1 + 20))
             bg_rgb = shape.bg_color if shape.bg_color is not None else (r, g, b)
-            bg_alpha = max(180, min(252, int(round((shape.fill_opacity if shape.fill_opacity >= 0.5 else 0.92) * 255))))
+            bg_alpha = max(180, min(252, int(round((safe_op if safe_op >= 0.5 else 0.92) * 255))))
             border_rgba = (255, 255, 255, 210) if bg_rgb == (r, g, b) else stroke
             corner = min(28, max(12, min(x2 - x1, y2 - y1) // 10))
 
@@ -656,18 +685,28 @@ def render_overlay_rgba(
         elif shape.kind == "line":
             draw.line([(shape.x, shape.y), (shape.x2, shape.y2)], fill=stroke, width=thick)
         elif shape.kind == "arrow":
-            draw.line([(shape.x, shape.y), (shape.x2, shape.y2)], fill=stroke, width=thick)
-            angle = math.atan2(shape.y2 - shape.y, shape.x2 - shape.x)
-            head_len = max(18, thick * 4)
-            a1 = angle + math.radians(150)
-            a2 = angle - math.radians(150)
-            p1 = (shape.x2 + head_len * math.cos(a1), shape.y2 + head_len * math.sin(a1))
-            p2 = (shape.x2 + head_len * math.cos(a2), shape.y2 + head_len * math.sin(a2))
-            draw.polygon([(shape.x2, shape.y2), p1, p2], fill=stroke)
+            dx = shape.x2 - shape.x
+            dy = shape.y2 - shape.y
+            if math.hypot(dx, dy) < 2.0:
+                rad_cap = max(3, thick)
+                draw.ellipse(
+                    [shape.x - rad_cap, shape.y - rad_cap, shape.x + rad_cap, shape.y + rad_cap],
+                    fill=stroke,
+                )
+            else:
+                draw.line([(shape.x, shape.y), (shape.x2, shape.y2)], fill=stroke, width=thick)
+                angle = math.atan2(dy, dx)
+                head_len = max(18, thick * 4)
+                a1 = angle + math.radians(150)
+                a2 = angle - math.radians(150)
+                p1 = (shape.x2 + head_len * math.cos(a1), shape.y2 + head_len * math.sin(a1))
+                p2 = (shape.x2 + head_len * math.cos(a2), shape.y2 + head_len * math.sin(a2))
+                draw.polygon([(shape.x2, shape.y2), p1, p2], fill=stroke)
         elif shape.kind == "freehand" and len(shape.points) >= 2:
-            draw.line(shape.points, fill=stroke, width=thick, joint="curve")
+            pts = shape.points[:_MAX_FREEHAND_POINTS]
+            draw.line(pts, fill=stroke, width=thick, joint="curve")
             rad_cap = max(2, thick // 2)
-            for px, py in (shape.points[0], shape.points[-1]):
+            for px, py in (pts[0], pts[-1]):
                 draw.ellipse([px - rad_cap, py - rad_cap, px + rad_cap, py + rad_cap], fill=stroke)
 
         # Optional crisp scalable label attached to boxes / circles / arrows / lines
@@ -721,10 +760,13 @@ def render_overlay_rgba(
 
 
 def _rgba_to_premultiplied_bgra(img: Image.Image) -> bytes:
-    """Convert Pillow RGBA image into Win32 pre-multiplied BGRA in native C (~15-35 ms at 1080p)."""
+    """Convert Pillow RGBA image into Win32 pre-multiplied BGRA in native C (~15-20 ms at 1080p)."""
     premul = img.convert("RGBa")
-    r, g, b, a = premul.split()
-    return Image.merge("RGBA", (b, g, r, a)).tobytes()
+    try:
+        return premul.tobytes("raw", "BGRa")
+    except ValueError:
+        r, g, b, a = premul.split()
+        return Image.merge("RGBA", (b, g, r, a)).tobytes()
 
 
 class ScreenOverlayService:
@@ -732,6 +774,7 @@ class ScreenOverlayService:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._start_lock = threading.Lock()
         self._shapes: list[OverlayShape] = []
         self._agent_cursor: OverlayShape | None = None
         self._hovered_shape_id: str | None = None
@@ -761,6 +804,18 @@ class ScreenOverlayService:
         self._dib_size: tuple[int, int] = (0, 0)
         self._wndproc_ref: Any = None
 
+        # Privacy-safe testing-mode telemetry counters (zero label text)
+        self._paints_ok: int = 0
+        self._paints_failed: int = 0
+        self._paint_timeouts: int = 0
+        self._total_paint_ms: float = 0.0
+        self._redraws_coalesced: int = 0
+        self._shapes_added: int = 0
+        self._shapes_removed: int = 0
+        self._shapes_evicted: int = 0
+        self._hover_dismisses: int = 0
+        self._dib_allocations: int = 0
+
     def capture_exclusion_status(self) -> dict[str, Any]:
         """Return whether the overlay is verified excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`)."""
         with self._lock:
@@ -768,6 +823,61 @@ class ScreenOverlayService:
                 "capture_excluded": self._capture_excluded,
                 "error": self._capture_exclusion_error,
             }
+
+    def debug_snapshot(self) -> dict[str, Any]:
+        """Return privacy-safe testing-mode telemetry (never exposes annotation text)."""
+        with self._lock:
+            total_paints = self._paints_ok + self._paints_failed
+            avg_ms = round(self._total_paint_ms / total_paints, 2) if total_paints > 0 else 0.0
+            return {
+                "running": bool(self._thread and self._thread.is_alive() and self._hwnd),
+                "hwnd_active": bool(self._hwnd),
+                "capture_excluded": self._capture_excluded,
+                "capture_exclusion_error": self._capture_exclusion_error,
+                "active_shapes": len(self._shapes),
+                "has_agent_cursor": self._agent_cursor is not None,
+                "paint_gen": self._paint_gen,
+                "paints_ok": self._paints_ok,
+                "paints_failed": self._paints_failed,
+                "paint_timeouts": self._paint_timeouts,
+                "redraws_coalesced": self._redraws_coalesced,
+                "shapes_added": self._shapes_added,
+                "shapes_removed": self._shapes_removed,
+                "shapes_evicted": self._shapes_evicted,
+                "hover_dismisses": self._hover_dismisses,
+                "dib_allocations": self._dib_allocations,
+                "dib_size": list(self._dib_size),
+                "last_paint_ok": self._last_paint_ok,
+                "last_paint_ms": self._last_paint_ms,
+                "avg_paint_ms": avg_ms,
+                "last_paint_error": self._last_paint_error,
+            }
+
+    def format_debug_report(self) -> str:
+        """Render a compact one-line diagnostic summary for testing-mode observability."""
+        s = self.debug_snapshot()
+        return (
+            f"ScreenOverlay[run={s['running']} wda={s['capture_excluded']} shapes={s['active_shapes']} "
+            f"paints={s['paints_ok']}ok/{s['paints_failed']}err/{s['paint_timeouts']}to "
+            f"coalesced={s['redraws_coalesced']} evict={s['shapes_evicted']} "
+            f"dib={s['dib_size'][0]}x{s['dib_size'][1]}({s['dib_allocations']}) "
+            f"ms={s['last_paint_ms']}(avg={s['avg_paint_ms']})]"
+        )
+
+    def _evict_if_full_locked(self, now: float | None = None) -> None:
+        """Bound active shape count to `_MAX_ACTIVE_SHAPES` (expired -> ripples -> oldest)."""
+        if len(self._shapes) < _MAX_ACTIVE_SHAPES:
+            return
+        ts = time.monotonic() if now is None else now
+        before = len(self._shapes)
+        self._shapes = [s for s in self._shapes if s.expires_at is None or s.expires_at > ts]
+        evicted = before - len(self._shapes)
+        if evicted > 0:
+            self._shapes_evicted += evicted
+        while len(self._shapes) >= _MAX_ACTIVE_SHAPES:
+            ripple_idx = next((i for i, s in enumerate(self._shapes) if s.kind == "ripple"), None)
+            self._shapes.pop(ripple_idx if ripple_idx is not None else 0)
+            self._shapes_evicted += 1
 
     def _release_dib(self) -> None:
         """Free any cached GDI DIBSection and memory DC owned by the overlay thread."""
@@ -788,7 +898,11 @@ class ScreenOverlayService:
 
     def _ensure_dib(self, width: int, height: int) -> bool:
         """Create or reuse the full-monitor 32-bpp top-down DIBSection on the overlay thread."""
-        target_size = (int(width), int(height))
+        w = int(width)
+        h = int(height)
+        if w <= 0 or h <= 0 or w > _MAX_DIB_DIMENSION or h > _MAX_DIB_DIMENSION:
+            return False
+        target_size = (w, h)
         if (
             self._dib_size == target_size
             and self._dib_screen_dc
@@ -815,16 +929,25 @@ class ScreenOverlayService:
         bits_ptr = ctypes.c_void_p(0)
         hbmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0)
         if not hbmp or not bits_ptr.value:
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
             gdi32.DeleteDC(mem_dc)
             user32.ReleaseDC(None, screen_dc)
             return False
         old_obj = gdi32.SelectObject(mem_dc, hbmp)
+        if not old_obj or old_obj == _HGDI_ERROR:
+            gdi32.DeleteObject(hbmp)
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(None, screen_dc)
+            return False
         self._dib_screen_dc = screen_dc
         self._dib_mem_dc = mem_dc
         self._dib_hbmp = hbmp
         self._dib_old_obj = old_obj
         self._dib_bits_ptr = bits_ptr
         self._dib_size = target_size
+        with self._lock:
+            self._dib_allocations += 1
         return True
 
     def set_theme(
@@ -917,7 +1040,11 @@ class ScreenOverlayService:
             target_id = self._hovered_shape_id
             if not target_id:
                 return
+            before = len(self._shapes)
             self._shapes = [s for s in self._shapes if s.shape_id != target_id]
+            if len(self._shapes) < before:
+                self._hover_dismisses += 1
+                self._shapes_removed += before - len(self._shapes)
             self._hovered_shape_id = None
         self._set_click_through(True)
         self._paint_now()
@@ -925,7 +1052,10 @@ class ScreenOverlayService:
     def _queue_redraw(self) -> None:
         """Coalesce pointer animations into at most one queued redraw."""
         with self._lock:
-            if not self._hwnd or self._redraw_pending:
+            if not self._hwnd:
+                return
+            if self._redraw_pending:
+                self._redraws_coalesced += 1
                 return
             self._redraw_pending = True
             hwnd = self._hwnd
@@ -936,10 +1066,13 @@ class ScreenOverlayService:
     def _ensure_started(self) -> None:
         if self._thread and self._thread.is_alive() and self._hwnd:
             return
-        self._ready.clear()
-        self._thread = threading.Thread(target=self._run_loop, name="win32-screen-overlay", daemon=True)
-        self._thread.start()
-        self._ready.wait(timeout=2.0)
+        with self._start_lock:
+            if self._thread and self._thread.is_alive() and self._hwnd:
+                return
+            self._ready.clear()
+            self._thread = threading.Thread(target=self._run_loop, name="win32-screen-overlay", daemon=True)
+            self._thread.start()
+            self._ready.wait(timeout=2.0)
 
     def _run_loop(self) -> None:
         ensure_dpi_awareness()
@@ -952,7 +1085,15 @@ class ScreenOverlayService:
                 with self._lock:
                     gen = self._paint_gen
                     self._redraw_pending = False
-                ok = self._paint_now()
+                try:
+                    ok = self._paint_now()
+                except Exception as exc:
+                    ok = False
+                    logger.warning("screen_overlay: repaint exception: %s", exc)
+                    with self._lock:
+                        self._last_paint_ok = False
+                        self._last_paint_error = f"Repaint exception: {exc}"
+                        self._paints_failed += 1
                 with self._lock:
                     result = {
                         "painted": ok,
@@ -962,6 +1103,10 @@ class ScreenOverlayService:
                     waiters = [(n, self._paint_waiters.pop(n)) for n in list(self._paint_waiters) if n <= gen]
                     for n, _event in waiters:
                         self._paint_results[n] = result
+                    if len(self._paint_results) > 64:
+                        cutoff = gen - 32
+                        for stale_k in [k for k in self._paint_results if k < cutoff]:
+                            self._paint_results.pop(stale_k, None)
                 for _, ev in waiters:
                     ev.set()
                 return 0
@@ -976,13 +1121,19 @@ class ScreenOverlayService:
             if msg == WM_MOUSEACTIVATE:
                 return MA_NOACTIVATE
             if msg == WM_LBUTTONDOWN:
-                self._dismiss_at_cursor()
+                try:
+                    self._dismiss_at_cursor()
+                except Exception as exc:
+                    logger.debug("screen_overlay: hover dismiss failed: %s", exc)
                 return 0
             if msg == WM_TIMER:
-                if int(wparam) == TIMER_PRUNE_ID:
-                    self._prune_expired()
-                elif int(wparam) == TIMER_HOVER_ID:
-                    self._poll_hover_dismiss()
+                try:
+                    if int(wparam) == TIMER_PRUNE_ID:
+                        self._prune_expired()
+                    elif int(wparam) == TIMER_HOVER_ID:
+                        self._poll_hover_dismiss()
+                except Exception as exc:
+                    logger.debug("screen_overlay: timer handler error: %s", exc)
                 return 0
             return int(user32.DefWindowProcW(hwnd, msg, wparam, lparam))
 
@@ -1013,7 +1164,7 @@ class ScreenOverlayService:
         if self._hwnd:
             # The agent must observe application pixels, not its own cursor or annotations.
             ctypes.set_last_error(0)
-            excluded_ok = bool(user32.SetWindowDisplayAffinity(self._hwnd, 0x00000011))  # WDA_EXCLUDEFROMCAPTURE
+            excluded_ok = bool(user32.SetWindowDisplayAffinity(self._hwnd, WDA_EXCLUDEFROMCAPTURE))
             with self._lock:
                 self._capture_excluded = excluded_ok
                 if excluded_ok:
@@ -1063,8 +1214,10 @@ class ScreenOverlayService:
     def _paint_now(self) -> bool:
         started = time.perf_counter()
         if not self._hwnd:
-            self._last_paint_ok = False
-            self._last_paint_error = "Overlay window handle not initialized."
+            with self._lock:
+                self._last_paint_ok = False
+                self._last_paint_error = "Overlay window handle not initialized."
+                self._paints_failed += 1
             return False
 
         with self._lock:
@@ -1076,23 +1229,45 @@ class ScreenOverlayService:
         if not shapes and cursor is None:
             self._set_click_through(True)
             user32.ShowWindow(self._hwnd, SW_HIDE)
-            self._last_paint_ok = True
-            self._last_paint_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            self._last_paint_error = None
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            with self._lock:
+                self._last_paint_ok = True
+                self._last_paint_ms = elapsed_ms
+                self._last_paint_error = None
+                self._paints_ok += 1
+                self._total_paint_ms += elapsed_ms
             return True
 
-        img = render_overlay_rgba(mon.width, mon.height, shapes, hovered_shape_id=hovered, agent_cursor=cursor)
-        bgra = _rgba_to_premultiplied_bgra(img)
-
-        if not self._ensure_dib(mon.width, mon.height):
-            self._last_paint_ok = False
-            self._last_paint_error = "CreateDIBSection failed."
+        w = int(mon.width)
+        h = int(mon.height)
+        if not self._ensure_dib(w, h):
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            with self._lock:
+                self._last_paint_ok = False
+                self._last_paint_ms = elapsed_ms
+                self._last_paint_error = "CreateDIBSection failed."
+                self._paints_failed += 1
+                self._total_paint_ms += elapsed_ms
             return False
 
-        ok = False
-        ctypes.memmove(self._dib_bits_ptr.value, bgra, len(bgra))
+        img = render_overlay_rgba(w, h, shapes, hovered_shape_id=hovered, agent_cursor=cursor)
+        bgra = _rgba_to_premultiplied_bgra(img)
+        expected_bytes = w * h * 4
+        if len(bgra) != expected_bytes:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            with self._lock:
+                self._last_paint_ok = False
+                self._last_paint_ms = elapsed_ms
+                self._last_paint_error = (
+                    f"DIB buffer size mismatch ({len(bgra)} != {expected_bytes})."
+                )
+                self._paints_failed += 1
+                self._total_paint_ms += elapsed_ms
+            return False
+
+        ctypes.memmove(self._dib_bits_ptr.value, bgra, expected_bytes)
         pt_dst = POINT(mon.left, mon.top)
-        sz = SIZE(mon.width, mon.height)
+        sz = SIZE(w, h)
         pt_src = POINT(0, 0)
         blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
 
@@ -1113,14 +1288,22 @@ class ScreenOverlayService:
         err_code = ctypes.get_last_error() if not ok else 0
         if ok:
             user32.SetWindowPos(
-                self._hwnd, HWND_TOPMOST, mon.left, mon.top, mon.width, mon.height, SWP_NOACTIVATE | SWP_SHOWWINDOW
+                self._hwnd, HWND_TOPMOST, mon.left, mon.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW
             )
             user32.ShowWindow(self._hwnd, SW_SHOWNOACTIVATE)
-            self._last_paint_error = None
+            err_msg = None
         else:
-            self._last_paint_error = f"UpdateLayeredWindow failed (Win32 error {err_code})."
-        self._last_paint_ok = ok
-        self._last_paint_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            err_msg = f"UpdateLayeredWindow failed (Win32 error {err_code})."
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        with self._lock:
+            self._last_paint_ok = ok
+            self._last_paint_ms = elapsed_ms
+            self._last_paint_error = err_msg
+            if ok:
+                self._paints_ok += 1
+            else:
+                self._paints_failed += 1
+            self._total_paint_ms += elapsed_ms
         return ok
 
     def add_shape(self, monitor: MonitorInfo, shape: OverlayShape, wait_for_paint: bool = True) -> dict[str, Any]:
@@ -1129,10 +1312,12 @@ class ScreenOverlayService:
         wait_ev = threading.Event() if wait_for_paint else None
         with self._lock:
             self._monitor = monitor
+            self._evict_if_full_locked()
             if not shape.shape_id:
                 self._shape_seq += 1
                 shape.shape_id = f"sh_{self._shape_seq}"
             self._shapes.append(shape)
+            self._shapes_added += 1
             count = len(self._shapes)
             self._paint_gen += 1
             gen = self._paint_gen
@@ -1156,6 +1341,8 @@ class ScreenOverlayService:
             with self._lock:
                 self._paint_waiters.pop(gen, None)
                 res = self._paint_results.pop(gen, None)
+                if not completed or not res:
+                    self._paint_timeouts += 1
             if not completed or not res:
                 return {
                     "painted": False,
@@ -1193,14 +1380,17 @@ class ScreenOverlayService:
         self._ensure_started()
         wait_ev = threading.Event() if wait_for_paint else None
         shape_ids: list[str] = []
+        now = time.monotonic()
         with self._lock:
             self._monitor = monitor
             for sh in shapes:
+                self._evict_if_full_locked(now)
                 if not sh.shape_id:
                     self._shape_seq += 1
                     sh.shape_id = f"sh_{self._shape_seq}"
                 shape_ids.append(sh.shape_id)
                 self._shapes.append(sh)
+                self._shapes_added += 1
             count = len(self._shapes)
             self._paint_gen += 1
             gen = self._paint_gen
@@ -1225,6 +1415,8 @@ class ScreenOverlayService:
             with self._lock:
                 self._paint_waiters.pop(gen, None)
                 res = self._paint_results.pop(gen, None)
+                if not completed or not res:
+                    self._paint_timeouts += 1
             if not completed or not res:
                 return {
                     "painted": False,
@@ -1253,7 +1445,10 @@ class ScreenOverlayService:
         with self._lock:
             before = len(self._shapes)
             self._shapes = [s for s in self._shapes if s.shape_id != target]
-            removed = len(self._shapes) < before
+            removed_n = before - len(self._shapes)
+            removed = removed_n > 0
+            if removed:
+                self._shapes_removed += removed_n
             if self._hovered_shape_id == target:
                 self._hovered_shape_id = None
             count = len(self._shapes)
@@ -1353,8 +1548,21 @@ class ScreenOverlayService:
             return sum(1 for s in self._shapes if s.expires_at is None or s.expires_at > now)
 
     def stop(self) -> None:
-        if self._hwnd:
-            user32.PostMessageW(self._hwnd, WM_QUIT, 0, 0)
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
+        with self._lock:
+            hwnd = self._hwnd
+            waiters = list(self._paint_waiters.items())
+            self._paint_waiters.clear()
+            for gen, _ev in waiters:
+                self._paint_results[gen] = {
+                    "painted": False,
+                    "paint_ms": 0.0,
+                    "error": "Overlay service stopped.",
+                }
+        for _gen, ev in waiters:
+            ev.set()
+        if hwnd:
+            user32.PostMessageW(hwnd, WM_QUIT, 0, 0)
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=1.0)
         self._thread = None
