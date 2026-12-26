@@ -196,3 +196,81 @@ def test_release_ptt_if_held_safety_helper() -> None:
     assert arb.release_ptt_if_held() is True
     assert arb.release_ptt_if_held() is False
     assert events == ["ptt_down", "ptt_up"]
+
+
+def test_get_state_and_wait_if_preempted_auto_resume_at_exact_mouse_cooldown() -> None:
+    resumes: list[str] = []
+    arb = InputArbiter(on_resume=resumes.append, mouse_cooldown_ms=300, auto_resume_mouse=True, debug_mode=True)
+    arb.set_agent_active(True)
+
+    # Trigger physical click preemption
+    now = time.monotonic()
+    assert arb.process_mouse_event(msg=WM_LBUTTONDOWN, x=100, y=100, flags=0, now_mono=now) == "preempted:physical_mouse"
+    # Before cooldown expires, get_state reports preempted=True with positive remaining ms
+    st_mid = arb.get_state(now_mono=now + 0.1)
+    assert st_mid.preempted is True and st_mid.cooldown_remaining_ms > 0
+    # After cooldown expires, get_state truthfully reports preempted=False (consistent with is_preempted!)
+    st_after = arb.get_state(now_mono=now + 0.35)
+    assert st_after.preempted is False and st_after.trigger is None and st_after.cooldown_remaining_ms == 0
+
+    # wait_if_preempted without external cancel_event waits precisely for cooldown and auto-resumes
+    t0 = time.perf_counter()
+    assert arb.wait_if_preempted(cancel_event=None, max_wait_s=1.0) == "ready"
+    waited_ms = (time.perf_counter() - t0) * 1000.0
+    assert 250.0 <= waited_ms < 500.0
+    assert resumes == ["physical_input_idle"]
+
+
+def test_independent_mode_suppresses_callbacks_and_callback_exceptions_are_tracked() -> None:
+    def _boom(*_args) -> None:
+        raise RuntimeError("callback failure")
+
+    # Independent mode suppresses on_preempt callback while still tracking preemption state
+    arb = InputArbiter(on_preempt=_boom, debug_mode=True)
+    arb.set_agent_active(True)
+    arb.set_independent_mode(True)
+    assert arb.process_mouse_event(msg=WM_LBUTTONDOWN, x=50, y=50, flags=0) == "preempted:physical_mouse"
+    assert arb.debug_snapshot()["stats"]["callback_errors"] == 0
+
+    # Non-independent mode invokes callback; exception is isolated and counted without crashing hook
+    arb.set_independent_mode(False)
+    assert arb.process_key_event(msg=WM_KEYDOWN, vk_code=0x41, flags=0) == "preempted:physical_keyboard"
+    snap = arb.debug_snapshot()
+    assert snap["stats"]["callback_errors"] == 1
+    assert snap["stats"]["preemptions_mouse"] == 1
+    assert snap["stats"]["preemptions_keyboard"] == 1
+    assert "[InputArbiter]" in arb.format_debug_report()
+    # Privacy invariant: raw VK code 0x41 ('A') is NOT stored in recent_trace
+    assert "65" not in str(snap["recent_trace"])
+
+
+def test_arbiter_multithreaded_mouse_and_mode_switching_stress() -> None:
+    arb = InputArbiter(mouse_jitter_px=10, mouse_cooldown_ms=300, debug_mode=True)
+    arb.set_agent_active(True)
+    errors: list[Exception] = []
+
+    def _mouse_flood() -> None:
+        try:
+            for i in range(400):
+                arb.process_mouse_event(msg=WM_MOUSEMOVE, x=i * 3, y=i * 2, flags=0)
+        except Exception as exc:
+            errors.append(exc)
+
+    def _mode_toggler() -> None:
+        try:
+            for i in range(200):
+                arb.set_independent_mode(bool(i & 1))
+                arb.get_state()
+                if i % 25 == 0:
+                    arb.resume("stress")
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_mouse_flood, daemon=True)
+    t2 = threading.Thread(target=_mode_toggler, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert errors == []
+    assert arb.debug_snapshot()["stats"]["mouse_events"] == 400
