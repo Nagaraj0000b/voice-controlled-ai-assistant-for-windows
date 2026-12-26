@@ -11,6 +11,9 @@ Phase 0A/0B foundation:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import math
 import re
 from typing import Any, Literal
 
@@ -41,6 +44,9 @@ ActionStatus = Literal[
     "error",
 ]
 
+_MAX_RETRY_AFTER_MS = 86_400_000  # Cap parsed Retry-After at 24h to guard against absurd/overflow values.
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+
 # Broad secret/token scrubbers (well beyond just `AIza`)
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AIza[0-9A-Za-z\-_]{16,}"), "[REDACTED_KEY]"),
@@ -63,15 +69,16 @@ def scrub_sensitive_text(text: str | None, *, extra_secrets: tuple[str, ...] = (
     """Scrub API keys, tokens, URL query secrets, and long opaque blobs from text."""
     if not text:
         return ""
+    limit = max(1, int(max_len))
     cleaned = str(text)
     for sec in extra_secrets:
-        if sec and len(sec) >= 6:
+        if isinstance(sec, str) and len(sec) >= 6:
             cleaned = cleaned.replace(sec, "[REDACTED]")
     for pat, repl in _SECRET_PATTERNS:
         cleaned = pat.sub(repl, cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) > max_len:
-        return cleaned[: max_len - 1] + "…"
+    cleaned = _WS_COLLAPSE_RE.sub(" ", cleaned).strip()
+    if len(cleaned) > limit:
+        return cleaned[: limit - 1] + "…"
     return cleaned
 
 
@@ -107,15 +114,56 @@ class ProviderDiagnostic:
         }
 
 
+def _get_header_ci(headers: Any, *names: str) -> Any:
+    """Case-insensitive header lookup supporting both httpx Headers and plain Python dicts."""
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        for name in names:
+            val = headers.get(name)
+            if val is not None:
+                return val
+    if hasattr(headers, "items"):
+        targets = {n.lower() for n in names}
+        try:
+            for k, v in headers.items():
+                if isinstance(k, str) and k.lower() in targets and v is not None:
+                    return v
+        except Exception:
+            pass
+    return None
+
+
+def _seconds_to_bounded_ms(seconds: float) -> int | None:
+    if not math.isfinite(seconds):
+        return None
+    if seconds <= 0.0:
+        return 0
+    return min(_MAX_RETRY_AFTER_MS, int(seconds * 1000.0))
+
+
 def _parse_retry_after_ms(headers: Any, details: Any) -> int | None:
-    """Extract Retry-After header or Google RPC RetryInfo delay into milliseconds."""
-    if headers and hasattr(headers, "get"):
-        ra = headers.get("retry-after") or headers.get("Retry-After")
-        if ra is not None:
+    """Extract Retry-After (numeric seconds or RFC 7231 HTTP-date) or Google RPC RetryInfo delay in ms."""
+    ra = _get_header_ci(headers, "retry-after")
+    if ra is not None:
+        raw_ra = str(ra).strip()
+        if raw_ra:
             try:
-                return max(0, int(float(str(ra).strip()) * 1000))
+                parsed_ms = _seconds_to_bounded_ms(float(raw_ra))
+                if parsed_ms is not None:
+                    return parsed_ms
             except ValueError:
-                pass
+                try:
+                    dt = parsedate_to_datetime(raw_ra)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    delta_s = (dt - datetime.now(timezone.utc)).total_seconds()
+                    parsed_ms = _seconds_to_bounded_ms(delta_s)
+                    if parsed_ms is not None:
+                        return parsed_ms
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
     if isinstance(details, dict):
         details_list = details.get("error", {}).get("details") if isinstance(details.get("error"), dict) else details.get("details")
     elif isinstance(details, list):
@@ -130,7 +178,9 @@ def _parse_retry_after_ms(headers: Any, details: Any) -> int | None:
             retry_delay = item.get("retryDelay")
             if isinstance(retry_delay, str) and retry_delay.endswith("s"):
                 try:
-                    return max(0, int(float(retry_delay[:-1]) * 1000))
+                    parsed_ms = _seconds_to_bounded_ms(float(retry_delay[:-1]))
+                    if parsed_ms is not None:
+                        return parsed_ms
                 except ValueError:
                     pass
     return None
@@ -167,13 +217,8 @@ def _extract_details_metadata(details: Any) -> tuple[str | None, str | None]:
 
 
 def _extract_request_id(headers: Any) -> str | None:
-    if not headers or not hasattr(headers, "get"):
-        return None
-    for hdr in ("x-request-id", "x-goog-request-id", "x-cloud-trace-context", "request-id"):
-        val = headers.get(hdr)
-        if val:
-            return scrub_sensitive_text(str(val), max_len=96)
-    return None
+    val = _get_header_ci(headers, "x-request-id", "x-goog-request-id", "x-cloud-trace-context", "request-id")
+    return scrub_sensitive_text(str(val), max_len=96) if val else None
 
 
 def extract_provider_diagnostic(
@@ -194,7 +239,7 @@ def extract_provider_diagnostic(
         getattr(exc, "status_code", None),
         getattr(exc, "code", None),
     ):
-        if isinstance(candidate, int) and 100 <= candidate <= 599:
+        if type(candidate) is int and 100 <= candidate <= 599:
             http_status = candidate
             break
 
@@ -214,7 +259,7 @@ def extract_provider_diagnostic(
     low = safe_raw.lower()
 
     # Classify into deterministic error codes and actionable safe messages
-    if isinstance(exc, TimeoutError) or "timeout" in err_type.lower() or "timed out" in low:
+    if http_status == 408 or isinstance(exc, TimeoutError) or "timeout" in err_type.lower() or "timed out" in low:
         return ProviderDiagnostic(
             stage=stage,
             error_code="timeout",
@@ -497,7 +542,7 @@ class ComputerUseOutcome:
             "verified_actions": self.verified_actions,
             "model_attempts": self.model_attempts,
             "effect": self.effect,
-            "last_verified": self.last_verified,
+            "last_verified": scrub_sensitive_text(self.last_verified, max_len=240) if self.last_verified else None,
             "pending_action": self.pending_action,
             "diagnostic": self.diagnostic.to_dict() if self.diagnostic else None,
             "phase_timings_ms": {k: round(v, 1) for k, v in self.phase_timings_ms.items()},
