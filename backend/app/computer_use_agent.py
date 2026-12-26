@@ -16,8 +16,10 @@ Integrates:
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import io
+import logging
+import math
 import os
 import re
 import threading
@@ -27,6 +29,19 @@ import uuid
 
 from google import genai
 from PIL import Image, ImageChops, ImageStat
+
+logger = logging.getLogger(__name__)
+
+_win_user32: Any = None
+if os.name == "nt":
+    import ctypes as _ctypes
+    from ctypes import wintypes as _wintypes
+
+    _win_user32 = _ctypes.WinDLL("user32", use_last_error=True)
+    _win_user32.GetWindowRect.argtypes = [_wintypes.HWND, _ctypes.POINTER(_wintypes.RECT)]
+    _win_user32.GetWindowRect.restype = _wintypes.BOOL
+    _win_user32.GetWindowThreadProcessId.argtypes = [_wintypes.HWND, _ctypes.POINTER(_wintypes.DWORD)]
+    _win_user32.GetWindowThreadProcessId.restype = _wintypes.DWORD
 
 from .actions import KEY_ALIASES, validate_desktop_action
 from .geometry import RectPx
@@ -117,12 +132,23 @@ def _is_route_cooled_down(route: str, model: str) -> bool:
         return True
 
 
+def route_health_snapshot() -> dict[str, float]:
+    """Return remaining cooldown seconds for any currently unhealthy `(route, model)` entries."""
+    now = time.monotonic()
+    with _ROUTE_HEALTH_LOCK:
+        return {
+            f"{route}:{model}": round(until - now, 2)
+            for (route, model), until in _ROUTE_COOLDOWN_UNTIL.items()
+            if until > now
+        }
+
+
 def _scrub_secret(text: str, extra: tuple[str, ...] = ()) -> str:
     return scrub_sensitive_text(text, extra_secrets=extra)
 
 
 def normalize_key_tokens(raw_keys: Any) -> list[str]:
-    """Convert Computer Use key tokens (`"Ctrl+L"`, `["Control_L", "c"]`, `"Return"`) to VK_MAP tokens."""
+    """Convert Computer Use key tokens (`"Ctrl+L"`, `"Ctrl++"`, `["Control_L", "c"]`, `"Return"`) to VK_MAP tokens."""
     parts: list[str] = []
     if isinstance(raw_keys, list):
         for item in raw_keys:
@@ -133,10 +159,27 @@ def normalize_key_tokens(raw_keys: Any) -> list[str]:
     raw = raw_keys.strip()
     if not raw:
         return []
-    tokens = ["plus"] if raw == "+" else [t.strip() for t in re.split(r"\s*\+\s*", raw) if t.strip()]
+    if raw == "+":
+        tokens = ["plus"]
+    else:
+        # Preserve literal '+' key in chords like "Ctrl++" or "Ctrl+Shift++"
+        sentinel = "\x00PLUS\x00"
+        normalized = re.sub(r"\+\s*\+$", f"+{sentinel}", raw)
+        tokens = [
+            ("plus" if t == sentinel else t)
+            for t in (p.strip() for p in re.split(r"\s*\+\s*", normalized))
+            if t
+        ]
     out: list[str] = []
     for tok in tokens:
-        mapped = KEY_ALIASES.get(tok.lower(), tok.lower())
+        low_tok = tok.lower()
+        mapped = KEY_ALIASES.get(low_tok, low_tok)
+        if mapped not in VK_MAP and low_tok in VK_MAP:
+            mapped = low_tok
+        elif mapped == "+" and "plus" in VK_MAP:
+            mapped = "plus"
+        elif mapped == "=" and "equal" in VK_MAP:
+            mapped = "equal"
         if mapped in VK_MAP:
             out.append(mapped)
         elif len(mapped) == 1 and mapped.isalnum():
@@ -146,9 +189,13 @@ def normalize_key_tokens(raw_keys: Any) -> list[str]:
 
 def normalize_coord(val: Any, axis_pixels: int) -> int:
     """Legacy normalized coordinate helper retained for direct-tool compatibility tests."""
+    if isinstance(val, bool):
+        return 500
     try:
         num = float(val)
     except (TypeError, ValueError):
+        return 500
+    if not math.isfinite(num):
         return 500
     if num > 1000.0 and axis_pixels > 0:
         num = (num / float(axis_pixels)) * 1000.0
@@ -269,25 +316,94 @@ class ComputerUseAgent:
     def __init__(self, controller: Win32Controller, *, ledger: ActionLedger | None = None) -> None:
         self.controller = controller
         self.ledger = ledger
+        self._stats_lock = threading.Lock()
+        self._stats: dict[str, int] = {
+            "runs_started": 0,
+            "runs_succeeded": 0,
+            "runs_failed": 0,
+            "runs_cancelled": 0,
+            "route_fallbacks": 0,
+            "step_callback_errors": 0,
+            "uia_hint_timeouts": 0,
+        }
+
+    def debug_snapshot(self) -> dict[str, Any]:
+        """Return privacy-safe run & health counters for testing-mode diagnostics."""
+        with self._stats_lock:
+            stats = dict(self._stats)
+        return {
+            "pinned_model": DEFAULT_COMPUTER_USE_MODEL,
+            "active_cooldowns": route_health_snapshot(),
+            "stats": stats,
+        }
+
+    def format_debug_report(self) -> str:
+        """Return a compact single-line testing-mode summary."""
+        snap = self.debug_snapshot()
+        s = snap["stats"]
+        return (
+            f"ComputerUseAgent model={snap['pinned_model']} runs={s['runs_started']} "
+            f"(ok={s['runs_succeeded']} fail={s['runs_failed']} cancel={s['runs_cancelled']}) "
+            f"fallbacks={s['route_fallbacks']} cb_err={s['step_callback_errors']} "
+            f"uia_timeouts={s['uia_hint_timeouts']} cooldowns={len(snap['active_cooldowns'])}"
+        )
+
+    def _emit_step(self, on_step: Callable[[dict[str, Any]], None] | None, payload: dict[str, Any]) -> None:
+        """Invoke `on_step` safely so a disconnected UI listener never aborts an in-flight run."""
+        if on_step is None:
+            return
+        try:
+            on_step(payload)
+        except Exception as exc:
+            with self._stats_lock:
+                self._stats["step_callback_errors"] += 1
+            logger.debug("computer_use_agent: on_step callback failed (%s)", exc)
 
     def _interruptible_sleep(self, seconds: float, cancel_event: threading.Event | None) -> bool:
-        deadline = time.perf_counter() + max(0.0, seconds)
-        while time.perf_counter() < deadline:
-            if self.controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()):
+        dur = float(seconds) if math.isfinite(seconds) else 0.0
+        if dur <= 0.0:
+            return not (self.controller._abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()))
+        deadline = time.perf_counter() + dur
+        while True:
+            if self.controller._abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
                 return False
-            time.sleep(min(0.05, max(0.0, deadline - time.perf_counter())))
-        return not (self.controller._abort_event.is_set() or (cancel_event and cancel_event.is_set()))
+            rem = deadline - time.perf_counter()
+            if rem <= 0.0:
+                return True
+            slice_s = min(0.05, rem)
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=slice_s):
+                    return False
+            else:
+                if self.controller._abort_event.wait(timeout=slice_s):
+                    return False
+
+    def _get_process_name_for_hwnd(self, hwnd: int) -> str:
+        """Resolve process basename for a Win32 HWND safely with 64-bit ctypes signatures."""
+        if not hwnd or _win_user32 is None:
+            return ""
+        try:
+            import ctypes
+
+            pid_v = ctypes.c_uint32(0)
+            _win_user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid_v))
+            pid = int(pid_v.value)
+            if pid <= 0:
+                return ""
+            return str(self.controller._get_process_name(pid) or "")
+        except Exception:
+            return ""
 
     def _get_window_rect(self, hwnd: int) -> RectPx | None:
         """Return physical `RectPx` for a live Windows HWND (or None if unavailable/mocked)."""
-        if not hwnd or not isinstance(self.controller, Win32Controller):
+        if not hwnd or _win_user32 is None or not isinstance(self.controller, Win32Controller):
             return None
         try:
             import ctypes
             from ctypes import wintypes
 
             rc = wintypes.RECT()
-            if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            if not _win_user32.GetWindowRect(int(hwnd), ctypes.byref(rc)):
                 return None
             w = int(rc.right) - int(rc.left)
             h = int(rc.bottom) - int(rc.top)
@@ -377,14 +493,8 @@ class ComputerUseAgent:
         # Skip expensive ~250-310ms full UIA tree walk on browser windows (webpage DOM is not in UIA)
         is_browser = False
         if hwnd and isinstance(self.controller, Win32Controller):
-            try:
-                import ctypes
-                pid_v = ctypes.c_ulong(0)
-                ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_v))
-                proc = self.controller._get_process_name(int(pid_v.value)).lower()
-                is_browser = proc in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe")
-            except Exception:
-                is_browser = False
+            proc = self._get_process_name_for_hwnd(hwnd).lower()
+            is_browser = proc in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe")
         if not is_browser:
             try:
                 elems: list[dict[str, Any]] = []
@@ -657,7 +767,7 @@ class ComputerUseAgent:
 
         deadline = t0 + max(0.09, max_wait_s)
         saw_change = False
-        prev_thumb: bytes | None = None
+        prev_thumb: Image.Image | None = None
         last_frame = self._capture_frame(monitor_index)
         raw_img, rgb, img_w, img_h, _ = last_frame
 
@@ -666,7 +776,7 @@ class ComputerUseAgent:
             full_roi = RectPx(0, 0, rgb.width, rgb.height)
             if verify_roi_change(before_rgb, rgb, full_roi, mask_rects=pill_mask, min_changed_ratio=0.002).changed:
                 saw_change = True
-            prev_thumb = rgb.resize((64, 36), resample=Image.Resampling.NEAREST).convert("L").tobytes()
+            prev_thumb = rgb.resize((64, 36), resample=Image.Resampling.NEAREST).convert("L")
 
         while time.perf_counter() < deadline:
             if not self._interruptible_sleep(0.05, cancel_event):
@@ -675,14 +785,14 @@ class ComputerUseAgent:
             raw_img, rgb, img_w, img_h, _ = last_frame
             if rgb is None:
                 continue
-            cur_thumb = rgb.resize((64, 36), resample=Image.Resampling.NEAREST).convert("L").tobytes()
+            cur_thumb = rgb.resize((64, 36), resample=Image.Resampling.NEAREST).convert("L")
             if not saw_change and before_rgb is not None and before_rgb.size == rgb.size:
                 pill_mask = (RectPx(0, 0, rgb.width, min(68, rgb.height)),)
                 full_roi = RectPx(0, 0, rgb.width, rgb.height)
                 if verify_roi_change(before_rgb, rgb, full_roi, mask_rects=pill_mask, min_changed_ratio=0.002).changed:
                     saw_change = True
-            if saw_change and prev_thumb is not None and len(prev_thumb) == len(cur_thumb):
-                diff_avg = sum(abs(a - b) for a, b in zip(prev_thumb, cur_thumb)) / float(len(cur_thumb))
+            if saw_change and prev_thumb is not None and prev_thumb.size == cur_thumb.size:
+                diff_avg = float(ImageStat.Stat(ImageChops.difference(prev_thumb, cur_thumb)).mean[0])
                 if diff_avg < 1.0:
                     break  # UI changed and settled cleanly!
             prev_thumb = cur_thumb
@@ -834,13 +944,19 @@ class ComputerUseAgent:
             return self.controller.screen.capture_rect_rgb(active_source_rect, monitor=monitor, max_width=1280)
         zoom_active = False
 
-        # Parallel Turn-0 capture + UIA inspection saves ~60-150ms immediately
+        # Parallel Turn-0 capture + UIA inspection saves ~60-150ms immediately without risking UIA stalls
+        pool = ThreadPoolExecutor(max_workers=2)
         try:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                cap_fut = pool.submit(self._capture_frame, monitor.index, crop_rect=active_source_rect, monitor=monitor)
-                uia_fut = pool.submit(self._gather_ui_context_hint)
-                raw_img, prev_rgb, img_w, img_h, cap_ms = cap_fut.result()
-                ui_hint, ins_ms = uia_fut.result()
+            cap_fut = pool.submit(self._capture_frame, monitor.index, crop_rect=active_source_rect, monitor=monitor)
+            uia_fut = pool.submit(self._gather_ui_context_hint)
+            raw_img, prev_rgb, img_w, img_h, cap_ms = cap_fut.result()
+            try:
+                ui_hint, ins_ms = uia_fut.result(timeout=1.5)
+            except FuturesTimeoutError:
+                with self._stats_lock:
+                    self._stats["uia_hint_timeouts"] += 1
+                logger.debug("computer_use_agent: turn-0 UIA hint timed out after 1.5s")
+                ui_hint, ins_ms = f"Active window: {initial_title or 'Desktop'}", 1500.0
         except CaptureFenceError:
             trace.emit("terminal", turn=0, state="failed", stopped_reason="capture_unavailable", safe_message="Screen capture failed repeatedly; stopped safely.")
             return ComputerUseOutcome(
@@ -859,6 +975,8 @@ class ComputerUseAgent:
                 phase_timings_ms=dict(trace.phase_totals_ms),
                 logging_healthy=trace.logging_healthy,
             )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         last_frame_seq = int(getattr(self.controller.screen, "last_frame_seq", 0) or 0)
         last_frame_mono_us = int(getattr(self.controller.screen, "last_frame_mono_us", 0) or 0)
         if last_frame_mono_us <= 0:
@@ -1037,19 +1155,19 @@ class ComputerUseAgent:
                     pending_results = []
 
                 turns = turn_num
-                if on_step:
-                    on_step(
-                        {
-                            "run_id": trace.run_id,
-                            "step": issued_mutations + 1,
-                            "turn": turn_num,
-                            "max_steps": max_steps,
-                            "phase": "thinking",
-                            "model": model,
-                            "mode": provider.route_name,
-                            "intent": f"Analyzing screen (turn {turn_num})…",
-                        }
-                    )
+                self._emit_step(
+                    on_step,
+                    {
+                        "run_id": trace.run_id,
+                        "step": issued_mutations + 1,
+                        "turn": turn_num,
+                        "max_steps": max_steps,
+                        "phase": "thinking",
+                        "model": model,
+                        "mode": provider.route_name,
+                        "intent": f"Analyzing screen (turn {turn_num})…",
+                    },
+                )
 
                 rem_s = max(3.0, deadline_monotonic - time.monotonic())
                 trace.emit("request_start", turn=turn_num, attempt=model_attempts + 1)
@@ -1131,27 +1249,27 @@ class ComputerUseAgent:
                     capture_ms=last_cap_ms,
                     inject_ms=last_inj_ms,
                 )
-                if on_step:
-                    on_step(
-                        {
-                            "run_id": trace.run_id,
-                            "step": issued_mutations + 1,
-                            "turn": turn_num,
-                            "max_steps": max_steps,
-                            "phase": "telemetry",
-                            "model": model,
-                            "mode": provider.route_name,
-                            "thinking_level": active_thinking,
-                            "input_tokens": current_turn.usage.input_tokens,
-                            "cached_tokens": current_turn.usage.cached_tokens,
-                            "output_tokens": current_turn.usage.output_tokens,
-                            "thinking_tokens": current_turn.usage.thinking_tokens,
-                            "inference_ms": current_turn.duration_ms,
-                            "capture_ms": last_cap_ms,
-                            "inject_ms": last_inj_ms,
-                            "intent": f"Turn {turn_num} · {round(current_turn.duration_ms)}ms",
-                        }
-                    )
+                self._emit_step(
+                    on_step,
+                    {
+                        "run_id": trace.run_id,
+                        "step": issued_mutations + 1,
+                        "turn": turn_num,
+                        "max_steps": max_steps,
+                        "phase": "telemetry",
+                        "model": model,
+                        "mode": provider.route_name,
+                        "thinking_level": active_thinking,
+                        "input_tokens": current_turn.usage.input_tokens,
+                        "cached_tokens": current_turn.usage.cached_tokens,
+                        "output_tokens": current_turn.usage.output_tokens,
+                        "thinking_tokens": current_turn.usage.thinking_tokens,
+                        "inference_ms": current_turn.duration_ms,
+                        "capture_ms": last_cap_ms,
+                        "inject_ms": last_inj_ms,
+                        "intent": f"Turn {turn_num} · {round(current_turn.duration_ms)}ms",
+                    },
+                )
 
                 if current_turn.status in ("blocked", "failed", "incomplete", "budget_exceeded", "cancelled"):
                     st = "blocked" if current_turn.status == "blocked" else ("cancelled" if current_turn.status == "cancelled" else ("partial" if issued_mutations > 0 else "failed"))
@@ -1486,12 +1604,7 @@ class ComputerUseAgent:
                     # Phase 1: Unified backend policy check BEFORE EVERY EFFECT!
                     active_hwnd = self.controller._get_active_hwnd()
                     active_title_before = self.controller._get_window_title(active_hwnd) if active_hwnd else ""
-                    active_proc = ""
-                    if active_hwnd:
-                        import ctypes
-                        pid_v = ctypes.c_ulong(0)
-                        ctypes.windll.user32.GetWindowThreadProcessId(active_hwnd, ctypes.byref(pid_v))
-                        active_proc = self.controller._get_process_name(int(pid_v.value))
+                    active_proc = self._get_process_name_for_hwnd(active_hwnd) if active_hwnd else ""
 
                     policy_intent = intent
                     uia_target_name: str | None = None
@@ -1901,17 +2014,26 @@ class ComputerUseAgent:
             return _finish("partial", f"Reached maximum turns ({max_turns}) before goal verification.", stopped_reason="max_turns_reached")
         finally:
             if arbiter is not None:
-                arbiter.set_agent_active(False)
+                try:
+                    arbiter.set_agent_active(False)
+                except Exception:
+                    pass
             if hasattr(self.controller, "overlay") and self.controller.overlay is not None:
                 try:
                     self.controller.overlay.clear_agent_cursor()
                 except Exception:
                     pass
             if hasattr(self.controller, "input_guard") and self.controller.input_guard is not None:
-                self.controller.input_guard.release_all_owned()
+                try:
+                    self.controller.input_guard.release_all_owned()
+                except Exception:
+                    pass
             # Network client cleanup can lag; desktop feedback and held input
             # must already be released when the task stops.
-            provider.close()
+            try:
+                provider.close()
+            except Exception:
+                pass
 
     def _ensure_goal_target_window_visible(
         self,
@@ -2061,9 +2183,16 @@ class ComputerUseAgent:
         get_steer_instruction: Callable[[], str | None] | None = None,
     ) -> ComputerUseOutcome:
         """Run Computer Use through the unified Phase 2 provider adapter and return a truthful outcome."""
-        cleaned_key = api_key.strip()
+        cleaned_key = api_key.strip() if isinstance(api_key, str) else ""
         if not cleaned_key or len(cleaned_key) < 8:
             raise ValueError("AI Studio API key is required in memory to run Computer Use.")
+        cleaned_goal = str(goal or "").strip()
+        if not cleaned_goal:
+            raise ValueError("Goal must not be empty.")
+        safe_max_steps = max(1, min(60, int(max_steps)))
+        safe_deadline_s = float(deadline_seconds) if math.isfinite(deadline_seconds) else 150.0
+        with self._stats_lock:
+            self._stats["runs_started"] += 1
 
         monitor = self.controller.screen.get_monitor(monitor_index)
         route: RouteKind = provider_route or default_provider_route()
@@ -2078,7 +2207,7 @@ class ComputerUseAgent:
             extra_secrets=(cleaned_key,),
         )
         trace.emit("accepted", turn=0)
-        deadline_mono = time.monotonic() + max(15.0, deadline_seconds)
+        deadline_mono = time.monotonic() + max(15.0, safe_deadline_s)
 
         # Build pure gemini-3.5-flash-lite route list:
         # 1. Primary Computer Use route (`generate` / `generate_cu`, strictly image/png)
@@ -2095,35 +2224,38 @@ class ComputerUseAgent:
         candidates = healthy + cooled if healthy else raw_candidates
 
         # Un-minimize and raise any explicitly targeted or minimized browser/app window before frame 1
-        self._ensure_goal_target_window_visible(goal, cancel_event=cancel_event)
+        self._ensure_goal_target_window_visible(cleaned_goal, cancel_event=cancel_event)
 
         errors: list[str] = []
         last_diag: ProviderDiagnostic | None = None
         for idx, (cand_route, cand_model) in enumerate(candidates):
             if time.monotonic() >= deadline_mono:
                 break
-            if cand_route == "vision" and route != "vision" and on_step:
-                on_step(
+            if cand_route == "vision" and route != "vision":
+                with self._stats_lock:
+                    self._stats["route_fallbacks"] += 1
+                self._emit_step(
+                    on_step,
                     {
                         "run_id": trace.run_id,
                         "step": 1,
                         "turn": 1,
-                        "max_steps": max_steps,
+                        "max_steps": safe_max_steps,
                         "phase": "thinking",
                         "model": cand_model,
                         "mode": "vision_tools",
                         "intent": f"Using fast Gemini Vision ({cand_model})…",
-                    }
+                    },
                 )
             has_more_fallbacks = idx + 1 < len(candidates)
             try:
-                return self._run_with_route(
+                outcome = self._run_with_route(
                     route=cand_route,
                     model=cand_model,
-                    goal=goal,
+                    goal=cleaned_goal,
                     api_key=cleaned_key,
                     monitor=monitor,
-                    max_steps=max_steps,
+                    max_steps=safe_max_steps,
                     allow_server_storage=allow_server_storage,
                     safety_mode=safety_mode,
                     speed_mode=speed_mode,
@@ -2146,6 +2278,14 @@ class ComputerUseAgent:
                     get_steer_instruction=get_steer_instruction,
                     max_initial_retries=(0 if (has_more_fallbacks and cand_route != "vision") else 1),
                 )
+                with self._stats_lock:
+                    if outcome.state == "succeeded":
+                        self._stats["runs_succeeded"] += 1
+                    elif outcome.state == "cancelled":
+                        self._stats["runs_cancelled"] += 1
+                    else:
+                        self._stats["runs_failed"] += 1
+                return outcome
             except _RouteUnavailableError as exc:
                 errors.append(f"{cand_model} ({cand_route}): {exc}")
                 if exc.diagnostic is not None:
@@ -2153,6 +2293,8 @@ class ComputerUseAgent:
                     _mark_route_unhealthy(cand_route, cand_model, exc.diagnostic.error_code)
                 continue
 
+        with self._stats_lock:
+            self._stats["runs_failed"] += 1
         summary = "No configured Computer Use route is available for gemini-3.5-flash-lite: " + " | ".join(errors[:2])
         final_reason = (
             last_diag.error_code
