@@ -92,3 +92,41 @@ def test_strict_schema_before_motion_rejects_bad_actions() -> None:
     ):
         with pytest.raises(ValueError):
             validate_desktop_action(name, bad_args, rect)
+
+
+def test_geometry_rejects_negative_padding_non_finite_dpi_and_clamps_points() -> None:
+    for kwargs in ({"left": -1}, {"top": -5}, {"right": True}, {"bottom": 1.5}):
+        try:
+            PaddingPx(**kwargs)  # type: ignore[arg-type]
+            assert False, f"Expected ValueError for PaddingPx({kwargs})"
+        except ValueError:
+            pass
+
+    rect = RectPx(-1920, -240, 1920, 1200)
+    assert rect.clamp_point(-5000, -5000) == (-1920, -240)
+    assert rect.clamp_point(5000, 5000) == (-1, 959)
+
+    try:
+        padded_crop_to_pixel(500, 500, source_rect=rect, encoded_width=0, encoded_height=720)
+        assert False, "Expected ValueError for zero encoded_width"
+    except ValueError:
+        pass
+
+    for bad_dpi in (0, -96, float("nan"), float("inf"), True):
+        try:
+            dip_to_physical(100.0, bad_dpi)  # type: ignore[arg-type]
+            assert False, f"Expected ValueError for dpi={bad_dpi}"
+        except ValueError:
+            pass
+        try:
+            physical_to_dip(100, bad_dpi)  # type: ignore[arg-type]
+            assert False, f"Expected ValueError for dpi={bad_dpi}"
+        except ValueError:
+            pass
+
+    for bad_val in (float("nan"), float("inf"), True):
+        try:
+            dip_to_physical(bad_val, 96)  # type: ignore[arg-type]
+            assert False, f"Expected ValueError for val={bad_val}"
+        except ValueError:
+            pass
