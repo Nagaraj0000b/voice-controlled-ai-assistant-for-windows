@@ -20,6 +20,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from pathlib import Path
 import re
 import sqlite3
@@ -30,6 +31,8 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .bridge_auth import default_appdata_dir
+
+logger = logging.getLogger(__name__)
 
 MemoryCategory = Literal["user_preference", "workspace_fact", "app_card", "procedure", "failure_note"]
 MemoryResetScope = Literal["all", "procedures", "app_cards", "facts"]
@@ -82,9 +85,13 @@ def normalize_app_alias_key(raw: str) -> str:
 
 _SECRET_REJECT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AIza[0-9A-Za-z\-_]{16,}"), "google_api_key"),
+    (re.compile(r"\bauth_tokens/[A-Za-z0-9._-]{8,}"), "gemini_ephemeral_token"),
+    (re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}"), "stripe_key"),
     (re.compile(r"\bsk-[A-Za-z0-9\-_]{16,}"), "openai_or_provider_key"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "aws_access_key"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"), "github_token"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{16,}"), "slack_token"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}"), "bearer_token"),
     (re.compile(r"eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}"), "jwt_token"),
     (re.compile(r"-----BEGIN\s+[A-Z ]*PRIVATE KEY-----"), "private_key_block"),
     (
@@ -92,6 +99,10 @@ _SECRET_REJECT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "credential_assignment",
     ),
 )
+
+def _escape_sql_like(raw: str) -> str:
+    """Escape SQL LIKE wildcards (`\\`, `%`, `_`) so substring searches match literally."""
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 _PAN_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\d[ -]?){13,19}(?![A-Za-z0-9_])")
 
@@ -588,14 +599,54 @@ class MemoryStore:
         self._db_path = db_path or (default_appdata_dir() / "memory.sqlite3")
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._prefs_cache: UserPreferences | None = None
+        self._bindings_cache: list[AppBinding] | None = None
+        self._stats_counters: dict[str, int] = {
+            "prefs_cache_hits": 0,
+            "prefs_cache_misses": 0,
+            "bindings_cache_hits": 0,
+            "bindings_cache_misses": 0,
+            "secret_rejections": 0,
+            "fts_queries": 0,
+            "fts_fallbacks": 0,
+            "writes_committed": 0,
+        }
         self._init_schema()
+
+    def debug_snapshot(self) -> dict[str, Any]:
+        """Return privacy-safe SQLite store health and cache telemetry."""
+        counts = self.stats()
+        with self._lock:
+            counters = dict(self._stats_counters)
+            prefs_cached = self._prefs_cache is not None
+            bindings_cached = len(self._bindings_cache) if self._bindings_cache is not None else None
+        return {
+            "db_name": self._db_path.name,
+            "prefs_cached": prefs_cached,
+            "bindings_cached": bindings_cached,
+            "counts": counts,
+            "counters": counters,
+        }
+
+    def format_debug_report(self) -> str:
+        """Return a compact single-line testing-mode summary."""
+        snap = self.debug_snapshot()
+        c = snap["counters"]
+        return (
+            f"MemoryStore db={snap['db_name']} total={snap['counts'].get('total', 0)} "
+            f"prefs_cache={c['prefs_cache_hits']}h/{c['prefs_cache_misses']}m "
+            f"bindings_cache={c['bindings_cache_hits']}h/{c['bindings_cache_misses']}m "
+            f"fts={c['fts_queries']} writes={c['writes_committed']} secret_blocks={c['secret_rejections']}"
+        )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
         try:
+            conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
             yield conn
         finally:
             conn.close()
@@ -817,11 +868,8 @@ class MemoryStore:
     # Preferences (Skydive Custom Instructions, Language, Speed, Focus)
     # ------------------------------------------------------------------
 
-    def get_preferences(self) -> UserPreferences:
-        """Load persisted preferences merged with defaults."""
-        with self._lock:
-            with self._connect() as conn:
-                rows = conn.execute("SELECT pref_key, value_json FROM preferences").fetchall()
+    def _load_preferences_locked(self, conn: sqlite3.Connection) -> UserPreferences:
+        rows = conn.execute("SELECT pref_key, value_json FROM preferences").fetchall()
         raw: dict[str, Any] = {}
         for k, v_json in rows:
             try:
@@ -830,22 +878,37 @@ class MemoryStore:
                 continue
         return UserPreferences.model_validate(raw)
 
+    def get_preferences(self) -> UserPreferences:
+        """Load persisted preferences merged with defaults (cached in memory across reads)."""
+        with self._lock:
+            if self._prefs_cache is not None:
+                self._stats_counters["prefs_cache_hits"] += 1
+                return self._prefs_cache.model_copy(deep=True)
+            self._stats_counters["prefs_cache_misses"] += 1
+            with self._connect() as conn:
+                loaded = self._load_preferences_locked(conn)
+            self._prefs_cache = loaded
+            return loaded.model_copy(deep=True)
+
     def update_preferences(self, patch: dict[str, Any]) -> UserPreferences:
-        """Validate and persist a partial or full preferences update (rejects secrets in custom_instructions)."""
-        cur = self.get_preferences().model_dump()
-        for k, v in patch.items():
-            if k in cur and v is not None:
-                cur[k] = v
-        validated = UserPreferences.model_validate(cur)
-        secret_hit = detect_secret_reason(validated.custom_instructions)
-        if secret_hit:
-            raise ValueError(f"Rejected custom instructions containing sensitive secret ({secret_hit}).")
+        """Atomically validate and persist a partial or full preferences update (rejects secrets)."""
         now = datetime.now(timezone.utc).isoformat()
-        dumped = validated.model_dump()
         with self._lock:
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
+                    current_prefs = self._prefs_cache or self._load_preferences_locked(conn)
+                    cur = current_prefs.model_dump()
+                    for k, v in patch.items():
+                        if k in cur and v is not None:
+                            cur[k] = v
+                    validated = UserPreferences.model_validate(cur)
+                    secret_hit = detect_secret_reason(validated.custom_instructions)
+                    if secret_hit:
+                        self._stats_counters["secret_rejections"] += 1
+                        conn.execute("ROLLBACK;")
+                        raise ValueError(f"Rejected custom instructions containing sensitive secret ({secret_hit}).")
+                    dumped = validated.model_dump()
                     for k, v in dumped.items():
                         conn.execute(
                             """
@@ -856,10 +919,15 @@ class MemoryStore:
                             (k, json.dumps(v, ensure_ascii=False), now),
                         )
                     conn.execute("COMMIT;")
+                    self._prefs_cache = validated
+                    self._stats_counters["writes_committed"] += 1
                 except Exception:
-                    conn.execute("ROLLBACK;")
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except sqlite3.OperationalError:
+                        pass
                     raise
-        return validated
+            return validated.model_copy(deep=True)
 
     # ------------------------------------------------------------------
     # Memory CRUD, Deduplication & Zero-Secret Gate
@@ -906,6 +974,8 @@ class MemoryStore:
         combined = f"{req.title}\n{req.content}\n{json.dumps(req.metadata, ensure_ascii=False)}"
         secret_reason = detect_secret_reason(combined)
         if secret_reason:
+            with self._lock:
+                self._stats_counters["secret_rejections"] += 1
             return None, f"rejected_secret:{secret_reason}"
 
         now = datetime.now(timezone.utc).isoformat()
@@ -952,6 +1022,7 @@ class MemoryStore:
                         (item_id, req.category, proc, ckey, req.title.strip(), req.content.strip()),
                     )
                     conn.execute("COMMIT;")
+                    self._stats_counters["writes_committed"] += 1
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise
@@ -1054,19 +1125,25 @@ class MemoryStore:
                         params.append(proc)
                     extra_where = f"AND {' AND '.join(extra_clauses)}" if extra_clauses else ""
                     params.append(lim * 2)
-                    rows = conn.execute(
-                        f"""
-                        SELECT m.id, m.category, m.canonical_key, m.app_process, m.title, m.content,
-                               m.metadata_json, m.confidence, m.hit_count, m.created_utc, m.updated_utc, m.last_used_utc
-                        FROM memory_fts f
-                        JOIN memory_items m ON m.id = f.item_id
-                        WHERE memory_fts MATCH ?
-                        {extra_where}
-                        ORDER BY bm25(memory_fts) ASC, m.hit_count DESC
-                        LIMIT ?
-                        """,
-                        params,
-                    ).fetchall()
+                    self._stats_counters["fts_queries"] += 1
+                    try:
+                        rows = conn.execute(
+                            f"""
+                            SELECT m.id, m.category, m.canonical_key, m.app_process, m.title, m.content,
+                                   m.metadata_json, m.confidence, m.hit_count, m.created_utc, m.updated_utc, m.last_used_utc
+                            FROM memory_fts f
+                            JOIN memory_items m ON m.id = f.item_id
+                            WHERE memory_fts MATCH ?
+                            {extra_where}
+                            ORDER BY bm25(memory_fts) ASC, m.hit_count DESC
+                            LIMIT ?
+                            """,
+                            params,
+                        ).fetchall()
+                    except sqlite3.OperationalError as exc:
+                        self._stats_counters["fts_fallbacks"] += 1
+                        logger.debug("memory_store: FTS5 memory search fallback (%s)", exc)
+                        rows = []
                     for r in rows:
                         item = self._row_to_item(r)
                         if item.id not in seen_ids:
@@ -1098,11 +1175,11 @@ class MemoryStore:
 
                 if touch_hits and results:
                     now = datetime.now(timezone.utc).isoformat()
-                    for item in results:
-                        conn.execute(
-                            "UPDATE memory_items SET hit_count = hit_count + 1, last_used_utc = ? WHERE id = ?",
-                            (now, item.id),
-                        )
+                    placeholders = ",".join("?" for _ in results)
+                    conn.execute(
+                        f"UPDATE memory_items SET hit_count = hit_count + 1, last_used_utc = ? WHERE id IN ({placeholders})",
+                        [now, *[item.id for item in results]],
+                    )
         return results[:lim]
 
     def forget(self, item_id_or_key: str) -> bool:
@@ -1177,6 +1254,9 @@ class MemoryStore:
                             conn.execute("DELETE FROM playbooks_fts")
                             deleted += int(cur_el.rowcount or 0) + int(cur_pb.rowcount or 0)
                     conn.execute("COMMIT;")
+                    if cats is None:
+                        self._bindings_cache = None
+                    self._stats_counters["writes_committed"] += 1
                     return deleted
                 except Exception:
                     conn.execute("ROLLBACK;")
@@ -2855,15 +2935,21 @@ class MemoryStore:
                         (bid,),
                     ).fetchone()
                     conn.execute("COMMIT;")
+                    self._bindings_cache = None
+                    self._stats_counters["writes_committed"] += 1
                     return (self._row_to_app_binding(row) if row else None), None
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise
 
     def list_app_bindings(self, *, limit: int = 50) -> list[AppBinding]:
-        """List all persisted App Bindings ordered by popularity and recency."""
+        """List all persisted App Bindings ordered by popularity and recency (cached in memory)."""
         cap = max(1, min(200, int(limit)))
         with self._lock:
+            if self._bindings_cache is not None:
+                self._stats_counters["bindings_cache_hits"] += 1
+                return [b.model_copy(deep=True) for b in self._bindings_cache[:cap]]
+            self._stats_counters["bindings_cache_misses"] += 1
             with self._connect() as conn:
                 rows = conn.execute(
                     """
@@ -2873,11 +2959,12 @@ class MemoryStore:
                            created_utc, updated_utc, last_used_utc
                     FROM app_bindings
                     ORDER BY use_count DESC, updated_utc DESC
-                    LIMIT ?
-                    """,
-                    (cap,),
+                    LIMIT 200
+                    """
                 ).fetchall()
-        return [self._row_to_app_binding(r) for r in rows]
+            loaded = [self._row_to_app_binding(r) for r in rows]
+            self._bindings_cache = loaded
+            return [b.model_copy(deep=True) for b in loaded[:cap]]
 
     def resolve_app_binding(self, query: str) -> AppBinding | None:
         """Deterministically resolve a spoken app name to a learned `AppBinding`.
@@ -2919,6 +3006,7 @@ class MemoryStore:
                     "UPDATE app_bindings SET use_count = use_count + 1, last_used_utc = ? WHERE id = ?",
                     (now, binding_id),
                 )
+            self._bindings_cache = None
 
     def delete_app_binding(self, id_or_alias: str) -> bool:
         """Delete a learned App Binding by ID, canonical name, or exact alias."""
@@ -2955,6 +3043,8 @@ class MemoryStore:
                     conn.execute("DELETE FROM app_bindings WHERE id = ?", (target_id,))
                     conn.execute("DELETE FROM app_bindings_fts WHERE binding_id = ?", (target_id,))
                     conn.execute("COMMIT;")
+                    self._bindings_cache = None
+                    self._stats_counters["writes_committed"] += 1
                     return True
                 except Exception:
                     conn.execute("ROLLBACK;")
@@ -3229,14 +3319,16 @@ class MemoryStore:
                             seen.add(entry.id)
                             out.append(entry)
                 if len(out) < cap:
-                    like = f"%{q.lower()}%"
+                    like = f"%{_escape_sql_like(q.lower())}%"
                     rows = conn.execute(
                         """
                         SELECT id, identity_key, display_name, norm_name, launch_kind, launch_target,
                                launch_args_json, working_dir, exe_path, process_name, aumid, source,
                                description, pinned, launch_count, last_seen_utc, updated_utc
                         FROM installed_apps
-                        WHERE lower(display_name) LIKE ? OR lower(process_name) LIKE ? OR lower(norm_name) LIKE ?
+                        WHERE lower(display_name) LIKE ? ESCAPE '\\'
+                           OR lower(process_name) LIKE ? ESCAPE '\\'
+                           OR lower(norm_name) LIKE ? ESCAPE '\\'
                         ORDER BY pinned DESC, launch_count DESC, display_name COLLATE NOCASE ASC
                         LIMIT ?
                         """,
