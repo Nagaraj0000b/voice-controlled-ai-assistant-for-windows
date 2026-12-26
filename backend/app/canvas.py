@@ -3,11 +3,46 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+import functools
+import logging
+import math
+import threading
+from typing import Any, Sequence
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from .geometry import RectPx
+
+logger = logging.getLogger(__name__)
+
+_stats_lock = threading.Lock()
+_stats: dict[str, int] = {
+    "scores_computed": 0,
+    "scores_passed": 0,
+    "scores_failed": 0,
+    "outside_canvas_failures": 0,
+}
+
+
+def debug_snapshot() -> dict[str, Any]:
+    """Return structured ink-verification counters for testing-mode diagnostics."""
+    with _stats_lock:
+        return {"stats": dict(_stats)}
+
+
+def format_debug_report() -> str:
+    """Return a compact single-line testing-mode summary."""
+    s = debug_snapshot()["stats"]
+    return (
+        f"CanvasVerify computed={s['scores_computed']} passed={s['scores_passed']} "
+        f"failed={s['scores_failed']} outside_fail={s['outside_canvas_failures']}"
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _threshold_lut(threshold: int) -> tuple[int, ...]:
+    t = max(1, min(255, int(threshold)))
+    return (0,) * t + (255,) * (256 - t)
 
 
 @dataclass(frozen=True)
@@ -51,13 +86,24 @@ def score_drawn_ink(
     Coverage = reference centerline points within `(brush_radius + 2 px)` of observed new ink / all reference points.
     Stray    = new ink pixels outside dilated reference corridor / all new ink pixels.
     """
-    ox, oy = origin_offset
+    if before_rgb.size != after_rgb.size:
+        raise ValueError(
+            f"before_rgb ({before_rgb.size}) and after_rgb ({after_rgb.size}) must have identical dimensions."
+        )
     w, h = before_rgb.size
-    diff_gray = ImageChops.difference(before_rgb.convert("RGB"), after_rgb.convert("RGB")).convert("L")
-    ink_mask = diff_gray.point(lambda v: 255 if v >= ink_diff_threshold else 0)
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Canvas capture must have positive dimensions, got {w}x{h}.")
+
+    ox, oy = int(origin_offset[0]), int(origin_offset[1])
+    radius = max(0, int(brush_radius_px))
+    before_conv = before_rgb if before_rgb.mode == "RGB" else before_rgb.convert("RGB")
+    after_conv = after_rgb if after_rgb.mode == "RGB" else after_rgb.convert("RGB")
+
+    diff_gray = ImageChops.difference(before_conv, after_conv).convert("L")
+    ink_mask = diff_gray.point(_threshold_lut(ink_diff_threshold))
 
     # Dilate observed ink by (brush_radius + 2 px) using fast chained MaxFilter passes
-    tol = max(2, int(brush_radius_px) + 2)
+    tol = max(2, radius + 2)
     dilated_ink = ink_mask
     rem = min(7, tol)
     while rem > 0:
@@ -69,13 +115,19 @@ def score_drawn_ink(
     # Build reference mask & collect all dense centerline sample points
     ref_mask = Image.new("L", (w, h), 0)
     ref_draw = ImageDraw.Draw(ref_mask)
-    corridor_width = max(5, (int(brush_radius_px) + 3) * 2)
+    corridor_width = max(5, (radius + 3) * 2)
     ref_samples: list[tuple[int, int]] = []
 
     for poly in reference_polylines_px:
+        if not poly:
+            continue
         local_pts = [(int(px - ox), int(py - oy)) for px, py in poly]
         if len(local_pts) >= 2:
             ref_draw.line(local_pts, fill=255, width=corridor_width, joint="curve")
+        elif len(local_pts) == 1:
+            lx0, ly0 = local_pts[0]
+            r_half = corridor_width // 2
+            ref_draw.ellipse((lx0 - r_half, ly0 - r_half, lx0 + r_half, ly0 + r_half), fill=255)
         for idx, (lx, ly) in enumerate(local_pts):
             if 0 <= lx < w and 0 <= ly < h:
                 ref_samples.append((lx, ly))
@@ -108,12 +160,34 @@ def score_drawn_ink(
     outside_canvas = max(0, new_ink_total - inside_safe)
 
     stray_ratio = (stray_pixels / float(new_ink_total)) if new_ink_total > 0 else 1.0
+    min_cov = float(min_coverage) if math.isfinite(min_coverage) else 0.98
+    max_stray = float(max_stray_ratio) if math.isfinite(max_stray_ratio) else 0.02
     passed = (
-        coverage >= min_coverage
-        and stray_ratio <= max_stray_ratio
+        coverage >= min_cov
+        and stray_ratio <= max_stray
         and outside_canvas == 0
         and new_ink_total > 0
     )
+
+    with _stats_lock:
+        _stats["scores_computed"] += 1
+        if passed:
+            _stats["scores_passed"] += 1
+        else:
+            _stats["scores_failed"] += 1
+            if outside_canvas > 0:
+                _stats["outside_canvas_failures"] += 1
+
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "canvas.score_drawn_ink: passed=%s coverage=%.4f stray=%.4f new_ink=%d outside=%d",
+            passed,
+            coverage,
+            stray_ratio,
+            new_ink_total,
+            outside_canvas,
+        )
+
     return InkScore(
         coverage=round(coverage, 4),
         stray_ratio=round(stray_ratio, 4),

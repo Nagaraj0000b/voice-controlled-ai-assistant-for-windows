@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import io
+import logging
 import math
 import threading
 import time
@@ -25,11 +26,42 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .canvas import CanvasRegistration
 from .geometry import RectPx, canvas_norm_to_pixel
 
+logger = logging.getLogger(__name__)
+
 ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 MAX_TOTAL_SEGMENTS = 256
 MAX_EMITTED_POINTS = 4096
 MAX_BATCH_DURATION_S = 15.0
 FLATNESS_PX = 0.75
+
+_stats_lock = threading.Lock()
+_stats: dict[str, int] = {
+    "batches_compiled": 0,
+    "batches_executed": 0,
+    "dry_runs": 0,
+    "verified_strokes": 0,
+    "uncertain_strokes": 0,
+    "cancelled_batches": 0,
+    "focus_aborts": 0,
+    "verify_errors": 0,
+}
+
+
+def debug_snapshot() -> dict[str, Any]:
+    """Return structured stroke-compiler & executor telemetry for testing mode."""
+    with _stats_lock:
+        return {"stats": dict(_stats)}
+
+
+def format_debug_report() -> str:
+    """Return a compact single-line testing-mode summary."""
+    s = debug_snapshot()["stats"]
+    return (
+        f"StrokeExec compiled={s['batches_compiled']} executed={s['batches_executed']} "
+        f"dry_runs={s['dry_runs']} verified={s['verified_strokes']} "
+        f"uncertain={s['uncertain_strokes']} cancelled={s['cancelled_batches']} "
+        f"focus_aborts={s['focus_aborts']}"
+    )
 
 
 class CanvasPoint(BaseModel):
@@ -106,6 +138,30 @@ def _point_line_distance(p: tuple[float, float], a: tuple[float, float], b: tupl
     return abs(dy * p[0] - dx * p[1] + b[0] * a[1] - b[1] * a[0]) / denom
 
 
+def _subdivide_cubic_into(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    flatness: float,
+    depth: int,
+    out: list[tuple[float, float]],
+) -> None:
+    d1 = _point_line_distance(p1, p0, p3)
+    d2 = _point_line_distance(p2, p0, p3)
+    if (d1 <= flatness and d2 <= flatness) or depth >= 8:
+        out.append(p3)
+        return
+    m01 = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
+    m12 = ((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)
+    m23 = ((p2[0] + p3[0]) * 0.5, (p2[1] + p3[1]) * 0.5)
+    m012 = ((m01[0] + m12[0]) * 0.5, (m01[1] + m12[1]) * 0.5)
+    m123 = ((m12[0] + m23[0]) * 0.5, (m12[1] + m23[1]) * 0.5)
+    mid = ((m012[0] + m123[0]) * 0.5, (m012[1] + m123[1]) * 0.5)
+    _subdivide_cubic_into(p0, m01, m012, mid, flatness, depth + 1, out)
+    _subdivide_cubic_into(mid, m123, m23, p3, flatness, depth + 1, out)
+
+
 def subdivide_cubic(
     p0: tuple[float, float],
     p1: tuple[float, float],
@@ -116,25 +172,17 @@ def subdivide_cubic(
     depth: int = 0,
 ) -> list[tuple[float, float]]:
     """Adaptive De Casteljau cubic Bezier subdivision achieving `<= flatness` px deviation."""
-    d1 = _point_line_distance(p1, p0, p3)
-    d2 = _point_line_distance(p2, p0, p3)
-    if (d1 <= flatness and d2 <= flatness) or depth >= 8:
-        return [p3]
-    m01 = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
-    m12 = ((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)
-    m23 = ((p2[0] + p3[0]) * 0.5, (p2[1] + p3[1]) * 0.5)
-    m012 = ((m01[0] + m12[0]) * 0.5, (m01[1] + m12[1]) * 0.5)
-    m123 = ((m12[0] + m23[0]) * 0.5, (m12[1] + m23[1]) * 0.5)
-    mid = ((m012[0] + m123[0]) * 0.5, (m012[1] + m123[1]) * 0.5)
-    left = subdivide_cubic(p0, m01, m012, mid, flatness=flatness, depth=depth + 1)
-    right = subdivide_cubic(mid, m123, m23, p3, flatness=flatness, depth=depth + 1)
-    return left + right
+    safe_flat = max(0.1, float(flatness)) if math.isfinite(flatness) else FLATNESS_PX
+    out: list[tuple[float, float]] = []
+    _subdivide_cubic_into(p0, p1, p2, p3, safe_flat, max(0, int(depth)), out)
+    return out
 
 
 def resample_polyline(points: list[tuple[float, float]], spacing_px: float = 4.0) -> list[tuple[int, int]]:
-    """Resample polyline to bounded spacing while preserving exact start & end points."""
+    """Resample polyline to bounded spacing (`<= spacing_px`) while preserving exact start & end points."""
     if not points:
         return []
+    spacing = max(1.0, float(spacing_px)) if math.isfinite(spacing_px) else 4.0
     out: list[tuple[int, int]] = [(int(round(points[0][0])), int(round(points[0][1])))]
     acc = 0.0
     prev = points[0]
@@ -143,11 +191,14 @@ def resample_polyline(points: list[tuple[float, float]], spacing_px: float = 4.0
         if seg_len < 1e-6:
             continue
         acc += seg_len
-        if acc >= spacing_px:
-            steps = max(1, int(seg_len // spacing_px))
+        if acc >= spacing:
+            steps = max(1, math.ceil(seg_len / spacing))
+            inv_steps = 1.0 / float(steps)
+            dx = cur[0] - prev[0]
+            dy = cur[1] - prev[1]
             for s in range(1, steps + 1):
-                t = s / float(steps)
-                pt = (int(round(prev[0] + (cur[0] - prev[0]) * t)), int(round(prev[1] + (cur[1] - prev[1]) * t)))
+                t = s * inv_steps
+                pt = (int(round(prev[0] + dx * t)), int(round(prev[1] + dy * t)))
                 if pt != out[-1]:
                     out.append(pt)
             acc = 0.0
@@ -165,7 +216,8 @@ def compile_stroke_batch(
     spacing_px: float = 4.0,
 ) -> tuple[list[CompiledStroke], int, float]:
     """Compile and strictly validate all strokes inside `canvas.safe_rect` BEFORE any pointer input."""
-    inner_safe = canvas.safe_rect.inset(canvas.brush_radius_px)
+    brush_radius = max(0, int(canvas.brush_radius_px))
+    inner_safe = canvas.safe_rect.inset(brush_radius)
     if inner_safe.width <= 4 or inner_safe.height <= 4:
         raise ValueError("Canvas safe rectangle is too small for the active brush radius.")
 
@@ -180,15 +232,18 @@ def compile_stroke_batch(
         for seg in st.segments:
             if isinstance(seg, LineSegment):
                 ex, ey = canvas_norm_to_pixel(seg.end.x, seg.end.y, inner_safe)
-                raw_pts.append((float(ex), float(ey)))
-                cur = (float(ex), float(ey))
+                end = (float(ex), float(ey))
+                raw_pts.append(end)
+                cur = end
             else:
                 c1x, c1y = canvas_norm_to_pixel(seg.c1.x, seg.c1.y, inner_safe)
                 c2x, c2y = canvas_norm_to_pixel(seg.c2.x, seg.c2.y, inner_safe)
                 ex, ey = canvas_norm_to_pixel(seg.end.x, seg.end.y, inner_safe)
-                sub = subdivide_cubic(cur, (float(c1x), float(c1y)), (float(c2x), float(c2y)), (float(ex), float(ey)))
-                raw_pts.extend(sub)
-                cur = (float(ex), float(ey))
+                end = (float(ex), float(ey))
+                _subdivide_cubic_into(
+                    cur, (float(c1x), float(c1y)), (float(c2x), float(c2y)), end, FLATNESS_PX, 0, raw_pts
+                )
+                cur = end
 
         pts = resample_polyline(raw_pts, spacing_px=spacing_px)
         # Strict boundary check on EVERY emitted pixel + brush footprint
@@ -214,6 +269,8 @@ def compile_stroke_batch(
         raise ValueError(
             f"Estimated drawing duration ({est_duration_s:.1f}s) exceeds {MAX_BATCH_DURATION_S:.0f}s batch cap; split strokes across batches."
         )
+    with _stats_lock:
+        _stats["batches_compiled"] += 1
     return compiled, total_points, est_duration_s
 
 
@@ -221,7 +278,7 @@ def render_dry_run_preview(compiled: list[CompiledStroke], safe_rect: RectPx, br
     """Render a crisp base64 PNG dry-run preview of the vector stroke batch."""
     img = Image.new("RGB", (max(64, safe_rect.width), max(64, safe_rect.height)), (250, 250, 250))
     draw = ImageDraw.Draw(img)
-    width = max(2, brush_radius_px * 2)
+    width = max(2, max(0, int(brush_radius_px)) * 2)
     for st in compiled:
         rel = [(px - safe_rect.left, py - safe_rect.top) for px, py in st.points_px]
         if len(rel) >= 2:
@@ -229,6 +286,44 @@ def render_dry_run_preview(compiled: list[CompiledStroke], safe_rect: RectPx, br
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _pace_delay(
+    delay: float,
+    *,
+    sleep_fn: Callable[[float], None],
+    cancel_event: threading.Event | None,
+    check_focus_fn: Callable[[], bool] | None,
+) -> bool:
+    """Pace pointer motion for `delay` seconds; returns True if interrupted by cancel/focus loss."""
+    if delay <= 0.0:
+        return False
+    if sleep_fn is time.sleep:
+        end_t = time.perf_counter() + delay
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return True
+            if check_focus_fn is not None and not check_focus_fn():
+                return True
+            rem = end_t - time.perf_counter()
+            if rem <= 0.0:
+                return False
+            slice_s = min(0.008, rem) if check_focus_fn is not None else rem
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=slice_s):
+                    return True
+            else:
+                time.sleep(min(0.008, rem))
+    rem = delay
+    while rem > 0.0:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        if check_focus_fn is not None and not check_focus_fn():
+            return True
+        chunk = min(0.008, rem)
+        sleep_fn(chunk)
+        rem -= chunk
+    return False
 
 
 def execute_stroke_batch(
@@ -243,13 +338,15 @@ def execute_stroke_batch(
     sleep_fn: Callable[[float], None] = time.sleep,
     verify_stroke_fn: Callable[[CompiledStroke], bool] | None = None,
 ) -> dict[str, Any]:
-    """Execute compiled vector strokes with <=8 ms cancel checks and guaranteed button release."""
+    """Execute compiled vector strokes with instant cancel wakeups and guaranteed button release."""
     if args.frame_id != canvas.frame_id or args.canvas_id != canvas.canvas_id:
         raise ValueError("Canvas registration is stale or mismatched.")
     t0 = time.perf_counter()
-    compiled, total_pts, _est = compile_stroke_batch(args, canvas)
+    compiled, _total_pts, _est = compile_stroke_batch(args, canvas)
 
     if args.dry_run:
+        with _stats_lock:
+            _stats["dry_runs"] += 1
         preview_b64 = render_dry_run_preview(compiled, canvas.safe_rect, canvas.brush_radius_px)
         return {
             "status": "preview",
@@ -262,13 +359,19 @@ def execute_stroke_batch(
             "preview_png_base64": preview_b64,
         }
 
+    with _stats_lock:
+        _stats["batches_executed"] += 1
+
     verified_ids: list[str] = []
     uncertain_ids: list[str] = []
     remaining_ids: list[str] = [c.stroke_id for c in compiled]
     issued_points = 0
+    inv_speed = 1.0 / float(args.speed_px_s)
 
     for st in compiled:
         if cancel_event and cancel_event.is_set():
+            with _stats_lock:
+                _stats["cancelled_batches"] += 1
             return {
                 "status": "cancelled",
                 "verified_ids": verified_ids,
@@ -279,6 +382,8 @@ def execute_stroke_batch(
                 "evidence_id": None,
             }
         if check_focus_fn and not check_focus_fn():
+            with _stats_lock:
+                _stats["focus_aborts"] += 1
             return {
                 "status": "partial" if verified_ids else "failed",
                 "verified_ids": verified_ids,
@@ -297,38 +402,25 @@ def execute_stroke_batch(
 
         button_held = False
         interrupted_mid_stroke = False
+        prev = pts[0]
         try:
-            move_fn(pts[0][0], pts[0][1])
-            down_fn(pts[0][0], pts[0][1])
+            move_fn(prev[0], prev[1])
+            down_fn(prev[0], prev[1])
             button_held = True
             issued_points += 1
 
-            prev = pts[0]
             for pt in pts[1:]:
                 if (cancel_event and cancel_event.is_set()) or (check_focus_fn and not check_focus_fn()):
                     interrupted_mid_stroke = True
                     break
-                dist = math.hypot(pt[0] - prev[0], pt[1] - prev[1])
-                delay = dist / float(args.speed_px_s)
-                # Pace in <= 8 ms slices so cancellation responds immediately
-                if delay > 0.0:
-                    if sleep_fn is time.sleep:
-                        end_t = time.perf_counter() + delay
-                        while time.perf_counter() < end_t:
-                            if cancel_event and cancel_event.is_set():
-                                interrupted_mid_stroke = True
-                                break
-                            sleep_fn(min(0.008, max(0.0, end_t - time.perf_counter())))
-                    else:
-                        rem = delay
-                        while rem > 0.0:
-                            if cancel_event and cancel_event.is_set():
-                                interrupted_mid_stroke = True
-                                break
-                            chunk = min(0.008, rem)
-                            sleep_fn(chunk)
-                            rem -= chunk
-                if interrupted_mid_stroke:
+                delay = math.hypot(pt[0] - prev[0], pt[1] - prev[1]) * inv_speed
+                if _pace_delay(
+                    delay,
+                    sleep_fn=sleep_fn,
+                    cancel_event=cancel_event,
+                    check_focus_fn=check_focus_fn,
+                ):
+                    interrupted_mid_stroke = True
                     break
                 move_fn(pt[0], pt[1])
                 issued_points += 1
@@ -339,8 +431,15 @@ def execute_stroke_batch(
 
         if interrupted_mid_stroke:
             uncertain_ids.append(st.stroke_id)
+            cancelled = bool(cancel_event and cancel_event.is_set())
+            with _stats_lock:
+                _stats["uncertain_strokes"] += 1
+                if cancelled:
+                    _stats["cancelled_batches"] += 1
+                else:
+                    _stats["focus_aborts"] += 1
             return {
-                "status": "cancelled" if (cancel_event and cancel_event.is_set()) else "partial",
+                "status": "cancelled" if cancelled else "partial",
                 "verified_ids": verified_ids,
                 "uncertain_ids": uncertain_ids,
                 "remaining_ids": remaining_ids,
@@ -349,10 +448,24 @@ def execute_stroke_batch(
                 "evidence_id": None,
             }
 
-        if verify_stroke_fn is not None and verify_stroke_fn(st):
+        verified = False
+        if verify_stroke_fn is not None:
+            try:
+                verified = bool(verify_stroke_fn(st))
+            except Exception as exc:
+                with _stats_lock:
+                    _stats["verify_errors"] += 1
+                logger.warning("strokes: verify_stroke_fn failed for '%s' (%s)", st.stroke_id, exc)
+                verified = False
+
+        if verified:
             verified_ids.append(st.stroke_id)
+            with _stats_lock:
+                _stats["verified_strokes"] += 1
         else:
             uncertain_ids.append(st.stroke_id)
+            with _stats_lock:
+                _stats["uncertain_strokes"] += 1
 
     return {
         "status": "verified" if not uncertain_ids else "partial",
