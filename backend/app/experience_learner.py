@@ -15,6 +15,8 @@ Design Principles:
 from __future__ import annotations
 
 from collections import deque
+import logging
+import math
 import re
 import threading
 from typing import Any
@@ -28,6 +30,50 @@ from .memory_store import (
     detect_secret_reason,
 )
 from .outcomes import ActionRecord, ComputerUseOutcome, scrub_sensitive_text
+
+logger = logging.getLogger(__name__)
+
+_learner_stats_lock = threading.Lock()
+_learner_stats: dict[str, int] = {
+    "playbooks_compiled": 0,
+    "lessons_distilled": 0,
+    "trace_mines": 0,
+    "fixture_records_skipped": 0,
+    "user_corrections_saved": 0,
+    "secret_args_dropped": 0,
+}
+
+
+def learner_debug_snapshot() -> dict[str, Any]:
+    """Return privacy-safe experiential-learning counters for testing mode."""
+    with _learner_stats_lock:
+        return {"stats": dict(_learner_stats)}
+
+
+def format_learner_debug_report() -> str:
+    """Return a compact single-line testing-mode summary."""
+    s = learner_debug_snapshot()["stats"]
+    return (
+        f"ExperienceLearner playbooks={s['playbooks_compiled']} lessons={s['lessons_distilled']} "
+        f"mines={s['trace_mines']} fixture_skipped={s['fixture_records_skipped']} "
+        f"corrections={s['user_corrections_saved']} secret_drops={s['secret_args_dropped']}"
+    )
+
+
+def _split_hotkey_chord(raw: str) -> list[str]:
+    """Split a hotkey string like `'ctrl++'` or `'ctrl+shift+s'` preserving literal `+`."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return []
+    if cleaned == "+":
+        return ["plus"]
+    sentinel = "\x00PLUS\x00"
+    norm = re.sub(r"\+\s*\+$", f"+{sentinel}", cleaned)
+    return [
+        ("plus" if tok == sentinel else tok.lower())
+        for tok in (p.strip() for p in re.split(r"\s*\+\s*", norm))
+        if tok
+    ]
 
 READ_ONLY_SKIP_TOOLS: frozenset[str] = frozenset(
     {
@@ -97,24 +143,36 @@ def extract_domain(url: str | None) -> str:
 
 
 def sanitize_args_for_memory(args: dict[str, Any] | None) -> dict[str, Any]:
-    """Return a compact, secret-free shallow copy of tool arguments suitable for persistence."""
+    """Return a compact, secret-free, RFC-JSON-safe shallow copy of tool arguments for persistence."""
     if not isinstance(args, dict):
         return {}
     clean: dict[str, Any] = {}
+    dropped = 0
     for k, v in args.items():
         lk = str(k).lower()
         if lk in _SENSITIVE_ARG_KEYS or any(bad in lk for bad in ("password", "secret", "api_key", "token")):
+            dropped += 1
             continue
-        if isinstance(v, (bool, int, float)):
+        if isinstance(v, (bool, int)):
             clean[k] = v
+        elif isinstance(v, float):
+            if math.isfinite(v):
+                clean[k] = v
         elif isinstance(v, str):
             scrubbed = scrub_sensitive_text(v, max_len=160)
             if scrubbed and not detect_secret_reason(scrubbed):
                 clean[k] = scrubbed
+            elif scrubbed:
+                dropped += 1
         elif isinstance(v, list) and len(v) <= 8:
             items = [scrub_sensitive_text(str(x), max_len=40) for x in v if x is not None]
             if all(not detect_secret_reason(i) for i in items):
                 clean[k] = items
+            else:
+                dropped += 1
+    if dropped:
+        with _learner_stats_lock:
+            _learner_stats["secret_args_dropped"] += dropped
     return clean
 
 
@@ -267,6 +325,31 @@ class SessionProcessRecorder:
         self._recording_triggers: list[str] = []
         self._recording_icon: str = "zap"
         self._recording_steps: list[PlaybookStep] = []
+        self._recorded_count: int = 0
+        self._skipped_readonly: int = 0
+        self._skipped_secret: int = 0
+
+    def debug_snapshot(self) -> dict[str, Any]:
+        """Return privacy-safe recorder buffer and counter telemetry."""
+        with self._lock:
+            return {
+                "buffer_len": len(self._buf),
+                "buffer_max": self._buf.maxlen,
+                "recording_active": self._recording_active,
+                "recording_steps": len(self._recording_steps),
+                "recorded_count": self._recorded_count,
+                "skipped_readonly": self._skipped_readonly,
+                "skipped_secret": self._skipped_secret,
+            }
+
+    def format_debug_report(self) -> str:
+        """Return a compact single-line testing-mode summary."""
+        s = self.debug_snapshot()
+        return (
+            f"SessionProcessRecorder buf={s['buffer_len']}/{s['buffer_max']} "
+            f"recording={s['recording_active']} rec_steps={s['recording_steps']} "
+            f"total={s['recorded_count']} skip_ro={s['skipped_readonly']} skip_sec={s['skipped_secret']}"
+        )
 
     @property
     def is_recording(self) -> bool:
@@ -370,11 +453,17 @@ class SessionProcessRecorder:
         """Append one verified, scrubbed mutating step to the session buffer (and active recording if enabled)."""
         t = (tool_name or "").strip().lower()
         if not t or t in READ_ONLY_SKIP_TOOLS:
+            with self._lock:
+                self._skipped_readonly += 1
             return
         safe_args = sanitize_args_for_memory(args)
         if _is_readonly_subaction(t, safe_args):
+            with self._lock:
+                self._skipped_readonly += 1
             return
         if detect_secret_reason(f"{label} {safe_args}"):
+            with self._lock:
+                self._skipped_secret += 1
             return
         step_label = (label.strip() if label and label.strip() != t.replace("_", " ") else _descriptive_step_label(t, safe_args))[:140]
         det = _to_routine_step(t, safe_args, step_label, fallback_goal=fallback_goal, result_data=result_data)
@@ -392,6 +481,7 @@ class SessionProcessRecorder:
         )
         with self._lock:
             self._buf.append(step)
+            self._recorded_count += 1
             if self._recording_active and len(self._recording_steps) < 20:
                 # Skip duplicate consecutive focus_window on the exact same target to keep routines clean.
                 if (
@@ -466,7 +556,7 @@ def compile_cu_outcome_to_playbook(
         if fn in ("key_combination", "hotkey", "keyboard_hotkey"):
             keys = safe_args.get("keys")
             if isinstance(keys, str):
-                keys = [k.strip().lower() for k in re.split(r"\s*\+\s*", keys) if k.strip()]
+                keys = _split_hotkey_chord(keys)
             if isinstance(keys, list) and keys:
                 det = RoutineStep(
                     kind="keyboard_hotkey",
@@ -514,6 +604,8 @@ def compile_cu_outcome_to_playbook(
     if not steps:
         return None
 
+    with _learner_stats_lock:
+        _learner_stats["playbooks_compiled"] += 1
     return PlaybookUpsertRequest(
         name=clean_goal[:96],
         goal_pattern=clean_goal[:240],
@@ -819,7 +911,18 @@ def mine_recent_trace_errors(
         }
 
     try:
-        raw_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-max(10, int(max_lines)) :]
+        max_bytes = 512 * 1024
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            truncated_head = False
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                truncated_head = True
+            chunk = fh.read().decode("utf-8", errors="ignore")
+        split_lines = chunk.splitlines()
+        if truncated_head and len(split_lines) > 1:
+            split_lines = split_lines[1:]
+        raw_lines = split_lines[-max(10, int(max_lines)) :]
     except OSError:
         raw_lines = []
 
@@ -828,6 +931,7 @@ def mine_recent_trace_errors(
     partial = 0
     failed = 0
     ver_failures = 0
+    fixture_skipped = 0
     reason_counts: Counter[str] = Counter()
     reason_sample_msg: dict[str, str] = {}
 
@@ -840,6 +944,10 @@ def mine_recent_trace_errors(
         except Exception:
             continue
         if not isinstance(rec, dict):
+            continue
+        # Test isolation: never mine fixture/bench traces into production error lessons.
+        if str(rec.get("origin") or "user").lower() != "user":
+            fixture_skipped += 1
             continue
         if rec.get("phase") != "terminal":
             continue
@@ -869,7 +977,7 @@ def mine_recent_trace_errors(
         if reason in ("goal_verification_failed", "unverified_effect", "missing_goal_evidence"):
             avoid = f"Recurring verification gap ({reason}, {count}x in logs): confirm visible final state before ending."
             res = "Inspect active window/UIA/screenshot after mutations and complete missing steps before stopping."
-        elif reason == "stuck_loop":
+        elif reason in ("stuck", "stuck_loop"):
             avoid = f"Recurring stuck loop ({count}x in logs): avoid repeating identical clicks when UI does not change."
             res = "Switch to keyboard shortcuts, UIA direct controls, or ask the user for clarification."
         elif reason == "max_steps_reached":
@@ -891,6 +999,11 @@ def mine_recent_trace_errors(
         )
         if lesson is not None:
             lessons_updated += 1
+
+    with _learner_stats_lock:
+        _learner_stats["trace_mines"] += 1
+        _learner_stats["lessons_distilled"] += lessons_updated
+        _learner_stats["fixture_records_skipped"] += fixture_skipped
 
     rate = round((succeeded / total_runs) * 100.0, 1) if total_runs > 0 else 100.0
     return {
@@ -966,6 +1079,8 @@ def capture_user_correction(
         prefs = memory.update_preferences({"preferred_browser": preferred_browser})
         updated_browser = prefs.preferred_browser
 
+    with _learner_stats_lock:
+        _learner_stats["user_corrections_saved"] += 1
     return {
         "ok": True,
         "lesson": lesson.model_dump() if lesson else None,
