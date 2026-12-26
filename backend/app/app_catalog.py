@@ -16,21 +16,28 @@ Provides:
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import re
 import shlex
 import threading
 import time
-from typing import Any, Literal
-import winreg
+from typing import Any, Literal, Sequence
+if os.name == "nt":
+    from ctypes import wintypes
+    import winreg
+else:
+    wintypes = None  # type: ignore[assignment]
+    winreg = None  # type: ignore[assignment]
 
 import psutil
 from pydantic import BaseModel, ConfigDict, Field
 
 from .memory_store import detect_secret_reason, normalize_app_alias_key
+
+logger = logging.getLogger(__name__)
 
 AppCatalogSource = Literal[
     "start_menu",
@@ -114,12 +121,48 @@ _SHORTCUT_CACHE: tuple[float, list[tuple[str, str, str]]] = (0.0, [])
 _APPS_FOLDER_CACHE: tuple[float, list[tuple[str, str]]] = (0.0, [])
 _UNINSTALL_CACHE: tuple[float, list[tuple[str, str]]] = (0.0, [])
 _LOCAL_PROGRAMS_CACHE: tuple[float, list[tuple[str, str]]] = (0.0, [])
-_LNK_META_CACHE: dict[str, tuple[int, "LnkMetadata"]] = {}
+_LNK_META_CACHE: dict[str, tuple[int, int, "LnkMetadata"]] = {}
+_CATALOG_STATS: dict[str, int] = {
+    "lnk_cache_hits": 0,
+    "lnk_cache_misses": 0,
+    "lnk_sta_batches": 0,
+    "shortcut_scans": 0,
+    "apps_folder_scans": 0,
+    "uninstall_scans": 0,
+    "local_programs_scans": 0,
+    "searches": 0,
+}
 
 _SHORTCUT_TTL_S = 120.0
 _APPS_FOLDER_TTL_S = 300.0
 _UNINSTALL_TTL_S = 300.0
 _LOCAL_PROGRAMS_TTL_S = 180.0
+_MAX_LNK_CACHE = 512
+
+
+def debug_snapshot() -> dict[str, Any]:
+    """Return privacy-safe discovery cache sizes and scan counters (no file paths)."""
+    with _CATALOG_LOCK:
+        return {
+            "shortcut_cache_size": len(_SHORTCUT_CACHE[1]),
+            "apps_folder_cache_size": len(_APPS_FOLDER_CACHE[1]),
+            "uninstall_cache_size": len(_UNINSTALL_CACHE[1]),
+            "local_programs_cache_size": len(_LOCAL_PROGRAMS_CACHE[1]),
+            "lnk_meta_cache_size": len(_LNK_META_CACHE),
+            "stats": dict(_CATALOG_STATS),
+        }
+
+
+def format_debug_report() -> str:
+    """Return a compact single-line testing-mode summary."""
+    snap = debug_snapshot()
+    s = snap["stats"]
+    return (
+        f"AppCatalog shortcuts={snap['shortcut_cache_size']} apps_folder={snap['apps_folder_cache_size']} "
+        f"uninstall={snap['uninstall_cache_size']} lnk_cache={snap['lnk_meta_cache_size']} "
+        f"({s['lnk_cache_hits']}h/{s['lnk_cache_misses']}m batches={s['lnk_sta_batches']}) "
+        f"searches={s['searches']}"
+    )
 
 # ---------------------------------------------------------------------------
 # Win32 Non-Admin-Safe Process / Window / AUMID Signatures
@@ -128,38 +171,44 @@ _LOCAL_PROGRAMS_TTL_S = 180.0
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _ERROR_INSUFFICIENT_BUFFER = 122
 
-_user32 = ctypes.WinDLL("user32", use_last_error=True)
-_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_user32: Any = None
+_kernel32: Any = None
+_WNDENUMPROC: Any = None
+_get_aumid_fn: Any = None
 
-_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+if os.name == "nt":
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-_user32.EnumChildWindows.argtypes = [wintypes.HWND, _WNDENUMPROC, wintypes.LPARAM]
-_user32.EnumChildWindows.restype = wintypes.BOOL
-_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-_user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-_user32.GetClassNameW.restype = ctypes.c_int
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-_kernel32.OpenProcess.restype = ctypes.c_void_p
-_kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-_kernel32.CloseHandle.restype = wintypes.BOOL
-_kernel32.QueryFullProcessImageNameW.argtypes = [
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    wintypes.LPWSTR,
-    ctypes.POINTER(wintypes.DWORD),
-]
-_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _user32.EnumChildWindows.argtypes = [wintypes.HWND, _WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumChildWindows.restype = wintypes.BOOL
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
 
-_get_aumid_fn = getattr(_kernel32, "GetApplicationUserModelId", None)
-if _get_aumid_fn is not None:
-    _get_aumid_fn.argtypes = [
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = ctypes.c_void_p
+    _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
         ctypes.c_void_p,
-        ctypes.POINTER(wintypes.UINT),
+        wintypes.DWORD,
         wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
     ]
-    _get_aumid_fn.restype = wintypes.LONG
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+    _get_aumid_fn = getattr(_kernel32, "GetApplicationUserModelId", None)
+    if _get_aumid_fn is not None:
+        _get_aumid_fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.UINT),
+            wintypes.LPWSTR,
+        ]
+        _get_aumid_fn.restype = wintypes.LONG
 
 
 # ---------------------------------------------------------------------------
@@ -370,30 +419,50 @@ def _parse_shortcut_arguments(raw_args: str) -> tuple[str, ...]:
     return tuple(result)
 
 
-def resolve_lnk_metadata(lnk_path: str) -> LnkMetadata:
-    """Resolve target path, arguments, working dir, and description from a Windows `.lnk` file.
+def _store_lnk_meta_locked(cache_key: str, sig_mtime: int, sig_size: int, meta: LnkMetadata) -> None:
+    _LNK_META_CACHE.pop(cache_key, None)
+    _LNK_META_CACHE[cache_key] = (sig_mtime, sig_size, meta)
+    while len(_LNK_META_CACHE) > _MAX_LNK_CACHE:
+        oldest = next(iter(_LNK_META_CACHE))
+        del _LNK_META_CACHE[oldest]
 
-    Runs in a short-lived STA worker thread so COM apartment mode never conflicts with MTA threads.
-    Results are cached by normalized path and file modification time.
+
+def resolve_lnk_metadata_batch(lnk_paths: Sequence[str]) -> dict[str, LnkMetadata]:
+    """Resolve `.lnk` metadata for multiple shortcuts inside ONE STA COM worker thread.
+
+    Eliminates N thread spawns and N `WScript.Shell` COM initializations during full catalog
+    discovery and live window matching while keeping per-file `(mtime_ns, size)` caching.
     """
-    cleaned = (lnk_path or "").strip().strip('"')
-    if not cleaned or not cleaned.lower().endswith(".lnk"):
-        return LnkMetadata()
-    p = Path(cleaned)
-    try:
-        mtime_ns = p.stat().st_mtime_ns
-    except OSError:
-        return LnkMetadata()
+    results: dict[str, LnkMetadata] = {}
+    pending: list[tuple[str, str, int, int]] = []  # (orig, cache_key, mtime_ns, size)
+    seen_pending: set[str] = set()
 
-    cache_key = str(p).lower()
-    with _CATALOG_LOCK:
-        cached = _LNK_META_CACHE.get(cache_key)
-        if cached is not None and cached[0] == mtime_ns:
-            return cached[1]
+    for raw in lnk_paths:
+        cleaned = (raw or "").strip().strip('"')
+        if not cleaned or not cleaned.lower().endswith(".lnk") or "\x00" in cleaned:
+            continue
+        p = Path(cleaned)
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        cache_key = str(p).lower()
+        with _CATALOG_LOCK:
+            cached = _LNK_META_CACHE.get(cache_key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                _CATALOG_STATS["lnk_cache_hits"] += 1
+                results[cache_key] = cached[2]
+                continue
+        if cache_key not in seen_pending:
+            seen_pending.add(cache_key)
+            pending.append((str(p), cache_key, st.st_mtime_ns, st.st_size))
 
-    holder: list[LnkMetadata] = []
+    if not pending:
+        return results
 
-    def _run_sta() -> None:
+    resolved_batch: dict[str, LnkMetadata] = {}
+
+    def _run_sta_batch() -> None:
         import comtypes
         import comtypes.client
 
@@ -405,21 +474,24 @@ def resolve_lnk_metadata(lnk_path: str) -> LnkMetadata:
             co_inited = False
         try:
             wsh = comtypes.client.CreateObject("WScript.Shell")
-            sc = wsh.CreateShortcut(str(p))
-            target = os.path.expandvars(str(getattr(sc, "TargetPath", "") or "").strip())
-            raw_args = str(getattr(sc, "Arguments", "") or "").strip()
-            workdir = os.path.expandvars(str(getattr(sc, "WorkingDirectory", "") or "").strip())
-            desc = str(getattr(sc, "Description", "") or "").strip()
-            holder.append(
-                LnkMetadata(
-                    target_path=target,
-                    arguments=_parse_shortcut_arguments(raw_args),
-                    working_dir=workdir,
-                    description=desc[:200],
-                )
-            )
+            for orig_path, ckey, _mt, _sz in pending:
+                try:
+                    sc = wsh.CreateShortcut(orig_path)
+                    target = os.path.expandvars(str(getattr(sc, "TargetPath", "") or "").strip())
+                    raw_args = str(getattr(sc, "Arguments", "") or "").strip()
+                    workdir = os.path.expandvars(str(getattr(sc, "WorkingDirectory", "") or "").strip())
+                    desc = str(getattr(sc, "Description", "") or "").strip()
+                    resolved_batch[ckey] = LnkMetadata(
+                        target_path=target,
+                        arguments=_parse_shortcut_arguments(raw_args),
+                        working_dir=workdir,
+                        description=desc[:200],
+                    )
+                except Exception:
+                    resolved_batch[ckey] = LnkMetadata()
         except Exception:
-            holder.append(LnkMetadata())
+            for _orig, ckey, _mt, _sz in pending:
+                resolved_batch.setdefault(ckey, LnkMetadata())
         finally:
             if co_inited:
                 try:
@@ -427,16 +499,30 @@ def resolve_lnk_metadata(lnk_path: str) -> LnkMetadata:
                 except Exception:
                     pass
 
-    worker = threading.Thread(target=_run_sta, name="lnk-meta-resolve", daemon=True)
+    timeout_s = min(8.0, max(2.5, 0.03 * len(pending) + 2.0))
+    worker = threading.Thread(target=_run_sta_batch, name="lnk-meta-batch", daemon=True)
     worker.start()
-    worker.join(timeout=2.5)
-    meta = holder[0] if holder else LnkMetadata()
+    worker.join(timeout=timeout_s)
 
     with _CATALOG_LOCK:
-        if len(_LNK_META_CACHE) > 512:
-            _LNK_META_CACHE.clear()
-        _LNK_META_CACHE[cache_key] = (mtime_ns, meta)
-    return meta
+        _CATALOG_STATS["lnk_sta_batches"] += 1
+        _CATALOG_STATS["lnk_cache_misses"] += len(pending)
+        for _orig, ckey, mt, sz in pending:
+            meta = resolved_batch.get(ckey, LnkMetadata())
+            _store_lnk_meta_locked(ckey, mt, sz, meta)
+            results[ckey] = meta
+
+    return results
+
+
+def resolve_lnk_metadata(lnk_path: str) -> LnkMetadata:
+    """Resolve target path, arguments, working dir, and description from a Windows `.lnk` file."""
+    cleaned = (lnk_path or "").strip().strip('"')
+    if not cleaned or not cleaned.lower().endswith(".lnk") or "\x00" in cleaned:
+        return LnkMetadata()
+    cache_key = str(Path(cleaned)).lower()
+    batch = resolve_lnk_metadata_batch([cleaned])
+    return batch.get(cache_key, LnkMetadata())
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +666,7 @@ def discover_apps_folder() -> list[tuple[str, str]]:
 def _extract_exe_from_display_icon(raw_icon: str) -> str:
     """Parse an executable path from a Windows Registry ``DisplayIcon`` value."""
     cleaned = (raw_icon or "").strip()
-    if not cleaned:
+    if not cleaned or any(ch in cleaned for ch in "\x00\r\n"):
         return ""
     if cleaned.startswith('"'):
         end = cleaned.find('"', 1)
@@ -860,14 +946,20 @@ def search_installed_apps(query: str, *, limit: int = 8) -> list[tuple[int, Disc
     q_norm = normalize_app_alias_key(query)
     if not q_norm:
         return []
+    with _CATALOG_LOCK:
+        _CATALOG_STATS["searches"] += 1
 
     raw_scored: list[tuple[int, int, DiscoveredApp]] = []
 
-    # 1. Taskbar, Start Menu, and Desktop `.lnk` shortcuts
-    for name, lnk_path, source in discover_shortcuts():
-        base_score = score_app_query(q_norm, name)
-        if base_score <= 0:
-            continue
+    # 1. Taskbar, Start Menu, and Desktop `.lnk` shortcuts (batch STA resolve only matching candidates)
+    matching_shortcuts = [
+        (name, lnk_path, source, base_score)
+        for name, lnk_path, source in discover_shortcuts()
+        if (base_score := score_app_query(q_norm, name)) > 0
+    ]
+    if len(matching_shortcuts) > 1:
+        resolve_lnk_metadata_batch([p for _, p, _, _ in matching_shortcuts])
+    for name, lnk_path, source, base_score in matching_shortcuts:
         meta = resolve_lnk_metadata(lnk_path)
         exe_path = meta.target_path if meta.target_path.lower().endswith(".exe") else ""
         exe_stem = Path(exe_path).stem if exe_path else ""
@@ -974,9 +1066,14 @@ def discover_all_installed_apps(*, force_refresh: bool = False, limit: int = 350
     cap = max(1, min(600, int(limit)))
     raw_items: list[tuple[int, DiscoveredApp]] = []
 
-    for name, lnk_path, source in discover_shortcuts():
-        if _is_excluded_shortcut_name(name):
-            continue
+    eligible_shortcuts = [
+        (name, lnk_path, source)
+        for name, lnk_path, source in discover_shortcuts()
+        if not _is_excluded_shortcut_name(name)
+    ]
+    if len(eligible_shortcuts) > 1:
+        resolve_lnk_metadata_batch([p for _, p, _ in eligible_shortcuts])
+    for name, lnk_path, source in eligible_shortcuts:
         meta = resolve_lnk_metadata(lnk_path)
         exe_path = meta.target_path if meta.target_path.lower().endswith(".exe") else ""
         proc_name = Path(exe_path).name if exe_path else ""
@@ -1105,8 +1202,12 @@ def _match_shortcut_for_window(
     exe_low = exe_path.lower()
     title_hint = _extract_title_hint(title)
 
+    shortcuts = discover_shortcuts()
+    if len(shortcuts) > 1:
+        resolve_lnk_metadata_batch([p for _, p, _ in shortcuts])
+
     best: tuple[int, str, str] | None = None
-    for sc_name, sc_path, source in discover_shortcuts():
+    for sc_name, sc_path, source in shortcuts:
         meta = resolve_lnk_metadata(sc_path)
         meta_exe = meta.target_path.lower()
         meta_args_low = [a.lower() for a in meta.arguments]

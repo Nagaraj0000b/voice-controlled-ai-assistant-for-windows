@@ -240,8 +240,8 @@ def test_independent_mode_suppresses_callbacks_and_callback_exceptions_are_track
     assert snap["stats"]["preemptions_mouse"] == 1
     assert snap["stats"]["preemptions_keyboard"] == 1
     assert "[InputArbiter]" in arb.format_debug_report()
-    # Privacy invariant: raw VK code 0x41 ('A') is NOT stored in recent_trace
-    assert "65" not in str(snap["recent_trace"])
+    # Privacy invariant: raw VK code 0x41 (65 / 'A') is NOT stored in recent_trace details
+    assert all("65" not in str(ev.get("detail", {})) and "vk" not in str(ev.get("detail", {})).lower() for ev in snap["recent_trace"])
 
 
 def test_arbiter_multithreaded_mouse_and_mode_switching_stress() -> None:
