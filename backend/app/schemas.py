@@ -6,7 +6,13 @@ import re
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def _reject_nul(value: str, label: str = "Value") -> str:
+    if "\x00" in value:
+        raise ValueError(f"{label} must not contain NUL bytes.")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -20,6 +26,13 @@ class EphemeralTokenRequest(BaseModel):
     model: str = Field(default="gemini-live-1", min_length=3, max_length=128)
     expire_minutes: int = Field(default=30, ge=1, le=60)
     new_session_expire_seconds: int = Field(default=120, ge=15, le=300)
+
+    @model_validator(mode="after")
+    def _clamp_new_session_window(self) -> "EphemeralTokenRequest":
+        max_window = self.expire_minutes * 60
+        if self.new_session_expire_seconds > max_window:
+            self.new_session_expire_seconds = max_window
+        return self
 
 
 class EphemeralTokenResponse(BaseModel):
@@ -207,7 +220,7 @@ def _validate_http_url(raw: str, *, allow_safe_app_uri: bool = True) -> str:
             "Windows app URIs are allowed."
         )
     hostname = (parsed.hostname or "").lower()
-    if not parsed.netloc or ("." not in hostname and hostname != "localhost"):
+    if not parsed.netloc or ("." not in hostname and ":" not in hostname and hostname != "localhost"):
         raise ValueError(f"Invalid hostname in URL '{raw}'.")
     try:
         port_val = parsed.port
@@ -338,6 +351,21 @@ class LaunchAppArgs(BaseModel):
             raise ValueError("Target contains disallowed shell metacharacters.")
         return cleaned
 
+    @field_validator("args")
+    @classmethod
+    def validate_args(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        cleaned: list[str] = []
+        for raw in values:
+            item = str(raw)
+            if len(item) > 512:
+                raise ValueError("Individual launch argument exceeds 512 characters.")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+                raise ValueError("Launch argument contains disallowed control characters.")
+            cleaned.append(item)
+        return cleaned
+
 
 class InspectUiArgs(BaseModel):
     """Inspect interactive controls across active window, Windows Taskbar, Desktop, or all."""
@@ -411,6 +439,13 @@ class BrowserTaskArgs(BaseModel):
     same_tab: bool = False
     max_turns: int = Field(default=8, ge=1, le=15)
 
+    @field_validator("url")
+    @classmethod
+    def check_optional_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return _validate_http_url(value, allow_safe_app_uri=False)
+
 
 class MemoryManageArgs(BaseModel):
     """Save, search, list, or forget persistent local user preferences, workspace facts, or learned procedures."""
@@ -447,6 +482,11 @@ class UiaSetValueArgs(BaseModel):
     scope: Literal["active_window", "taskbar", "desktop", "all"] = "active_window"
     title_or_process: str | None = Field(default=None, max_length=200)
     press_enter: bool = False
+
+    @field_validator("value")
+    @classmethod
+    def _check_value(cls, v: str) -> str:
+        return _reject_nul(v, "Value")
 
 
 class SetOverlayThemeArgs(BaseModel):
@@ -555,6 +595,16 @@ class StoreCredentialRequest(BaseModel):
     api_key: str = Field(min_length=8, max_length=256)
     remember: bool = Field(default=False)
 
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 8:
+            raise ValueError("API key must be at least 8 characters.")
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("API key must not contain whitespace or control characters.")
+        return cleaned
+
 
 class DrawOnScreenArgs(BaseModel):
     """Draw crisp, scalable boxes, text banners, circles, ellipses, arrows, lines, freehand, or labels over screen & taskbar."""
@@ -591,10 +641,20 @@ class DrawOnScreenArgs(BaseModel):
     auto_fit: bool = Field(default=True)
     thickness: int = Field(default=4, ge=1, le=28)
     filled: bool = Field(default=False)
-    fill_opacity: float = Field(default=0.25, ge=0.0, le=1.0)
+    fill_opacity: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
     bold: bool = Field(default=True)
-    duration_seconds: float = Field(default=10.0, ge=0.0, le=120.0)
+    duration_seconds: float = Field(default=10.0, ge=0.0, le=120.0, allow_inf_nan=False)
     monitor_index: int = Field(default=1, ge=1, le=16)
+
+    @field_validator("points")
+    @classmethod
+    def _validate_points(cls, pts: list[list[int]] | None) -> list[list[int]] | None:
+        if pts is None:
+            return None
+        for pt in pts:
+            if len(pt) != 2 or not (0 <= pt[0] <= 1000 and 0 <= pt[1] <= 1000):
+                raise ValueError("Each freehand point must be a [x, y] pair within 0..1000.")
+        return pts
 
 
 class CaptureScreenArgs(BaseModel):
@@ -646,6 +706,11 @@ class KeyboardTypeArgs(BaseModel):
     clear_first: bool = False
     use_clipboard_paste: bool = True
     target_window: str | None = Field(default=None, max_length=200)
+
+    @field_validator("text")
+    @classmethod
+    def _check_text(cls, v: str) -> str:
+        return _reject_nul(v, "Text")
 
 
 class CalculatorComputeArgs(BaseModel):
@@ -709,6 +774,11 @@ class FileActionArgs(BaseModel):
     path_or_alias: str = Field(default="downloads", min_length=1, max_length=512)
     query: str | None = Field(default=None, max_length=120)
 
+    @field_validator("path_or_alias")
+    @classmethod
+    def _check_path(cls, v: str) -> str:
+        return _reject_nul(v, "path_or_alias")
+
 
 class GetSystemInfoArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -721,6 +791,11 @@ class RunCommandArgs(BaseModel):
 
     command: str = Field(min_length=1, max_length=1000)
     timeout_seconds: int = Field(default=10, ge=1, le=30)
+
+    @field_validator("command")
+    @classmethod
+    def _check_command(cls, v: str) -> str:
+        return _reject_nul(v, "Command")
 
 
 class SystemPowerArgs(BaseModel):
@@ -846,7 +921,7 @@ class ScreenStreamConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     monitor_index: int = Field(default=1, ge=1, le=16)
-    fps: float = Field(default=1.0, ge=0.2, le=4.0)
+    fps: float = Field(default=1.0, ge=0.2, le=4.0, allow_inf_nan=False)
     max_width: int = Field(default=960, ge=512, le=1280)
     jpeg_quality: int = Field(default=62, ge=40, le=90)
     skip_if_unchanged: bool = Field(default=True)
@@ -882,6 +957,21 @@ DESTRUCTIVE_HOTKEY_SETS: tuple[frozenset[str], ...] = (
     frozenset({"ctrl", "alt", "delete"}),
 )
 
+_DESTRUCTIVE_KEY_ALIASES: dict[str, str] = {
+    "control": "ctrl",
+    "control_l": "ctrl",
+    "control_r": "ctrl",
+    "windows": "win",
+    "lwin": "win",
+    "rwin": "win",
+    "meta": "win",
+    "super": "win",
+    "menu": "alt",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "del": "delete",
+}
+
 
 def is_destructive_tool(tool_name: str, args: dict[str, Any]) -> bool:
     """Classify whether a tool call requires user confirmation under Tiered Safety."""
@@ -890,6 +980,9 @@ def is_destructive_tool(tool_name: str, args: dict[str, Any]) -> bool:
     if tool_name == "keyboard_hotkey":
         raw_keys = args.get("keys")
         if isinstance(raw_keys, list):
-            normalized = frozenset(str(k).strip().lower() for k in raw_keys)
+            normalized = frozenset(
+                _DESTRUCTIVE_KEY_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
+                for k in raw_keys
+            )
             return any(danger.issubset(normalized) for danger in DESTRUCTIVE_HOTKEY_SETS)
     return False
