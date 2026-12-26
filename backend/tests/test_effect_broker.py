@@ -100,3 +100,89 @@ def test_broker_auto_mode_allows_without_confirmation_channel_but_keeps_hard_blo
     )
     assert d_hard_block.allowed is False
     assert d_hard_block.status == "blocked"
+
+
+def test_surface_isolation_normalizes_case_and_covers_extended_host_tools() -> None:
+    binding = SurfaceBinding(
+        surface_id="b2",
+        kind="browser",
+        isolation="independent",
+        owner_id="owner1",
+        instance_epoch=2,
+    )
+    for tool in ("Mouse_Click", " RUN_COMMAND ", "uia_set_value", "ui_act", "file_action", "open_windows_setting"):
+        dec = authorize_effect(tool_name=tool, args={}, surface_binding=binding)
+        assert dec.allowed is False and dec.status == "surface_violation", tool
+
+
+def test_broker_confirmation_fails_closed_on_non_boolean_and_exception() -> None:
+    # String "false" MUST NOT be truthy-coerced via bool("false") == True!
+    d_str = authorize_effect(
+        tool_name="run_command",
+        args={"command": "Get-Process"},
+        safety_mode="tiered",
+        on_confirm=lambda *_: "false",  # type: ignore[arg-type, return-value]
+    )
+    assert d_str.allowed is False and d_str.status == "denied" and d_str.reason_code == "non_boolean_confirmation"
+
+    d_int = authorize_effect(
+        tool_name="run_command",
+        args={"command": "Get-Process"},
+        safety_mode="tiered",
+        on_confirm=lambda *_: 1,  # type: ignore[arg-type, return-value]
+    )
+    assert d_int.allowed is False and d_int.status == "denied" and d_int.reason_code == "non_boolean_confirmation"
+
+    def _boom(*_args):
+        raise RuntimeError("approval channel broke")
+
+    d_err = authorize_effect(
+        tool_name="run_command",
+        args={"command": "Get-Process"},
+        safety_mode="tiered",
+        on_confirm=_boom,
+    )
+    assert d_err.allowed is False and d_err.status == "denied" and d_err.reason_code == "confirmation_error"
+
+
+def test_reduce_direct_tool_result_rejects_malformed_returncode_and_types() -> None:
+    # Boolean False must NOT coerce to exit code 0!
+    ok_bool, err_bool = reduce_direct_tool_result("run_command", {"returncode": False})
+    assert ok_bool is False and err_bool and "boolean" in err_bool
+
+    # Non-integer exit code must NOT raise ValueError
+    ok_str, err_str = reduce_direct_tool_result("run_command", {"returncode": "timeout"})
+    assert ok_str is False and err_str and "invalid exit status" in err_str
+
+    # Case-insensitive tool name + non-dict output
+    assert reduce_direct_tool_result("RUN_COMMAND", {"returncode": 2})[0] is False
+    assert reduce_direct_tool_result("run_command", "not-a-dict")[0] is False  # type: ignore[arg-type]
+
+
+def test_broker_debug_telemetry_snapshot_and_report() -> None:
+    from app.effect_broker import (
+        format_broker_debug_report,
+        get_broker_debug_snapshot,
+        reset_broker_debug_stats,
+    )
+
+    reset_broker_debug_stats()
+    authorize_effect(tool_name="list_windows", args={}, safety_mode="tiered")
+    authorize_effect(tool_name="run_command", args={"command": "format C:"}, safety_mode="auto")
+    authorize_effect(
+        tool_name="run_command",
+        args={"command": "Get-Process"},
+        safety_mode="tiered",
+        on_confirm=lambda *_: True,
+    )
+    reduce_direct_tool_result("run_command", {"returncode": 1})
+
+    snap = get_broker_debug_snapshot()
+    report = format_broker_debug_report()
+    assert snap["counts"]["authorizations"] == 3
+    assert snap["counts"]["allowed"] == 2
+    assert snap["counts"]["confirmed"] == 1
+    assert snap["counts"]["blocked"] == 1
+    assert snap["counts"]["reductions"] == 1
+    assert snap["counts"]["reduction_failures"] == 1
+    assert "[EffectBroker]" in report
