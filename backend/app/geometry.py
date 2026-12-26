@@ -4,8 +4,8 @@ Contracts:
 - Native Desktop CU coordinates: strict integers `0..999` (rejects bools, floats, strings,
   out-of-range values). Mapping: `px = left + (x * w) // 1000`, `py = top + (y * h) // 1000`.
   On 1920x1080 at (0,0): (500,500) -> (960,540), (999,999) -> (1918,1078).
-- Padded crops: maps into encoded continuous coordinates, subtracts padding, rejects
-  points outside visible image, scales by `source / visible`, and floors once.
+- Padded crops: maps into encoded continuous coordinates, subtracts non-negative padding,
+  rejects points outside visible image, scales by `source / visible`, and floors once.
 - Canvas strokes: strict integers `0..10000` mapped to `origin + round(u * (extent - 1) / 10000)`.
 - Direct-tool legacy `0..1000` coordinates remain explicitly separate from Desktop `0..999`.
 """
@@ -37,6 +37,14 @@ class RectPx:
     def contains(self, px: int, py: int) -> bool:
         return self.left <= px < self.right and self.top <= py < self.bottom
 
+    def clamp_point(self, px: int, py: int) -> tuple[int, int]:
+        """Clamp `(px, py)` strictly inside `[left, right-1] x [top, bottom-1]`."""
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError("Cannot clamp point into non-positive rectangle.")
+        cx = max(self.left, min(self.right - 1, int(px)))
+        cy = max(self.top, min(self.bottom - 1, int(py)))
+        return cx, cy
+
     def inset(self, margin: int) -> "RectPx":
         m = max(0, int(margin))
         nw = max(0, self.width - 2 * m)
@@ -50,6 +58,12 @@ class PaddingPx:
     top: int = 0
     right: int = 0
     bottom: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name in ("left", "top", "right", "bottom"):
+            v = getattr(self, field_name)
+            if type(v) is not int or v < 0:
+                raise ValueError(f"PaddingPx.{field_name} must be a non-negative integer, got {v!r}.")
 
 
 def require_strict_int(value: Any, name: str, *, lo: int, hi: int) -> int:
@@ -91,6 +105,8 @@ def padded_crop_to_pixel(
     """Map Desktop CU `(0..999)` inside a padded encoded image back to physical desktop pixels."""
     if source_rect.width <= 0 or source_rect.height <= 0:
         raise ValueError("Source rectangle must have positive dimensions.")
+    if type(encoded_width) is not int or encoded_width <= 0 or type(encoded_height) is not int or encoded_height <= 0:
+        raise ValueError("Encoded image dimensions must be positive integers.")
     vis_w = encoded_width - padding.left - padding.right
     vis_h = encoded_height - padding.top - padding.bottom
     if vis_w <= 0 or vis_h <= 0:
@@ -110,9 +126,7 @@ def padded_crop_to_pixel(
     px = source_rect.left + math.floor(rel_x * (source_rect.width / float(vis_w)))
     py = source_rect.top + math.floor(rel_y * (source_rect.height / float(vis_h)))
     # Clamp single-pixel float edge strictly within [left, right-1]
-    px = max(source_rect.left, min(source_rect.right - 1, px))
-    py = max(source_rect.top, min(source_rect.bottom - 1, py))
-    return px, py
+    return source_rect.clamp_point(px, py)
 
 
 def canvas_norm_to_pixel(u: Any, v: Any, safe_rect: RectPx) -> tuple[int, int]:
@@ -126,13 +140,21 @@ def canvas_norm_to_pixel(u: Any, v: Any, safe_rect: RectPx) -> tuple[int, int]:
     return px, py
 
 
+def _dpi_scale(dpi: int) -> float:
+    if type(dpi) is bool or not isinstance(dpi, (int, float)) or not math.isfinite(dpi) or dpi <= 0:
+        raise ValueError(f"dpi must be a finite positive number, got {dpi!r}.")
+    return max(0.5, float(dpi) / 96.0)
+
+
 def dip_to_physical(val: float, dpi: int) -> int:
     """Convert Electron DIP coordinate/size at `dpi` (e.g. 96/120/144/192) to physical pixels."""
-    scale = max(0.5, float(dpi) / 96.0)
-    return int(round(val * scale))
+    if type(val) is bool or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise ValueError(f"val must be a finite number, got {val!r}.")
+    return int(round(val * _dpi_scale(dpi)))
 
 
 def physical_to_dip(val: int, dpi: int) -> float:
     """Convert physical pixels at `dpi` back to Electron DIPs."""
-    scale = max(0.5, float(dpi) / 96.0)
-    return val / scale
+    if type(val) is bool or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise ValueError(f"val must be a finite number, got {val!r}.")
+    return val / _dpi_scale(dpi)
