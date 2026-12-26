@@ -31,6 +31,10 @@ class ProviderUsage:
     output_tokens: int | None = None
     thinking_tokens: int | None = None
 
+    @property
+    def total_tokens(self) -> int:
+        return (self.input_tokens or 0) + (self.output_tokens or 0) + (self.thinking_tokens or 0)
+
 
 @dataclass(frozen=True)
 class ProviderCall:
@@ -75,6 +79,14 @@ class ProviderTurn:
     diagnostic: ProviderDiagnostic | None = None
     request_bytes: int | None = None
     duration_ms: float = 0.0
+
+    @property
+    def has_calls(self) -> bool:
+        return bool(self.calls)
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in ("completed", "blocked", "failed", "budget_exceeded", "cancelled")
 
 
 @dataclass(frozen=True)
@@ -124,3 +136,9 @@ class ComputerUseProvider(ABC):
     @abstractmethod
     def close(self) -> None:
         """Close the underlying SDK HTTP transport cleanly."""
+
+    def __enter__(self) -> "ComputerUseProvider":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
