@@ -19,11 +19,12 @@ Design & Security:
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 from dataclasses import dataclass
+import logging
+import os
 import threading
 import time
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from urllib.parse import urlparse
 
 from PIL import Image, ImageDraw
@@ -34,6 +35,8 @@ from .schemas import MonitorInfo
 
 if TYPE_CHECKING:
     from .uia_inspector import UIAutomationEngine
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_BLOCKED_PROCESSES: tuple[str, ...] = (
     "1password.exe",
@@ -62,6 +65,24 @@ DEFAULT_BLOCKED_DOMAINS: tuple[str, ...] = (
     "keepassxc.org",
 )
 
+_INCOGNITO_KEYWORDS: frozenset[str] = frozenset({"inprivate", "incognito", "private browsing"})
+_BROWSER_PROCESSES: frozenset[str] = frozenset(
+    {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe"}
+)
+_INTERNAL_BROWSER_SCHEMES: tuple[str, ...] = (
+    "chrome://",
+    "chrome-untrusted://",
+    "edge://",
+    "brave://",
+    "vivaldi://",
+    "opera://",
+    "devtools://",
+    "chrome-extension://",
+    "edge-extension://",
+    "moz-extension://",
+    "about:",
+)
+
 # Always masked from agent capture (even when PrivacyShield is disabled or in pause_frame mode)
 # so the Dashboard can stay visible in OS screenshots for debugging without leaking to the agent.
 _SELF_APP_EXACT_TITLES: tuple[str, ...] = ("gemini live dashboard",)
@@ -72,6 +93,8 @@ RedactionMode = Literal["mask_rects", "pause_frame"]
 _MASK_FILL = (9, 9, 11)
 _MASK_BORDER = (239, 68, 68)
 _MASK_TEXT = (244, 244, 245)
+_MAX_PRIVATE_WIN_CACHE = 128
+_MAX_TITLE_CHARS = 1024
 
 
 class PrivacyShieldConfig(BaseModel):
@@ -114,63 +137,74 @@ class RedactionReport:
     frame_paused: bool = False
 
 
-# Win32 helpers for fast Z-ordered top-level window enumeration
-_user32 = ctypes.WinDLL("user32", use_last_error=True)
-_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
-
-_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-_user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
-_user32.EnumWindows.restype = wintypes.BOOL
-_user32.IsWindowVisible.argtypes = [wintypes.HWND]
-_user32.IsWindowVisible.restype = wintypes.BOOL
-_user32.IsIconic.argtypes = [wintypes.HWND]
-_user32.IsIconic.restype = wintypes.BOOL
-_user32.GetForegroundWindow.restype = wintypes.HWND
-_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-_user32.GetWindowRect.restype = wintypes.BOOL
-_user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-_user32.GetWindowTextLengthW.restype = ctypes.c_int
-_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-_user32.GetWindowTextW.restype = ctypes.c_int
-_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-_kernel32.OpenProcess.restype = wintypes.HANDLE
-_kernel32.QueryFullProcessImageNameW.argtypes = [
-    wintypes.HANDLE,
-    wintypes.DWORD,
-    wintypes.LPWSTR,
-    ctypes.POINTER(wintypes.DWORD),
-]
-_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-_dwmapi.DwmGetWindowAttribute.argtypes = [
-    wintypes.HWND,
-    wintypes.DWORD,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-]
-_dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
-
+# Win32 helpers for fast Z-ordered top-level window enumeration (Windows-only)
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _DWMWA_CLOAKED = 14
 
+_user32: Any = None
+_kernel32: Any = None
+_dwmapi: Any = None
+_WNDENUMPROC: Any = None
+
+if os.name == "nt":
+    from ctypes import wintypes
+
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
 
 def _is_window_cloaked(hwnd: int) -> bool:
-    cloaked = wintypes.DWORD(0)
+    if _dwmapi is None:
+        return False
+    cloaked = ctypes.c_uint32(0)
     res = _dwmapi.DwmGetWindowAttribute(hwnd, _DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
     return res == 0 and bool(cloaked.value)
 
 
 def _get_process_basename(pid: int) -> str:
-    if pid <= 0:
+    if pid <= 0 or _kernel32 is None:
         return ""
     handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return ""
     try:
-        buf_len = wintypes.DWORD(512)
+        buf_len = ctypes.c_uint32(512)
         buf = ctypes.create_unicode_buffer(512)
         if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
             raw = buf.value.replace("\\", "/")
@@ -198,9 +232,14 @@ def _rect_covers(outer: tuple[int, int, int, int], inner: tuple[int, int, int, i
 
 def _default_enumerate_windows() -> list[tuple[int, str, str, tuple[int, int, int, int], bool]]:
     """Return Z-ordered visible windows as `(hwnd, process_name, title, rect, is_foreground)`."""
+    if _user32 is None or _WNDENUMPROC is None:
+        return []
+    from ctypes import wintypes
+
     attach_thread_to_input_desktop()
     fg = int(_user32.GetForegroundWindow() or 0)
     out: list[tuple[int, str, str, tuple[int, int, int, int], bool]] = []
+    pid_cache: dict[int, str] = {}
 
     @_WNDENUMPROC
     def _cb(hwnd: int, _lp: int) -> bool:
@@ -216,14 +255,19 @@ def _default_enumerate_windows() -> list[tuple[int, str, str, tuple[int, int, in
         tlen = int(_user32.GetWindowTextLengthW(hwnd) or 0)
         if tlen <= 0:
             return True
-        tbuf = ctypes.create_unicode_buffer(tlen + 2)
-        _user32.GetWindowTextW(hwnd, tbuf, tlen + 2)
+        cap = min(tlen + 2, _MAX_TITLE_CHARS + 2)
+        tbuf = ctypes.create_unicode_buffer(cap)
+        _user32.GetWindowTextW(hwnd, tbuf, cap)
         title = tbuf.value.strip()
         if not title:
             return True
         pid_v = wintypes.DWORD(0)
         _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_v))
-        proc = _get_process_basename(int(pid_v.value))
+        pid = int(pid_v.value)
+        proc = pid_cache.get(pid)
+        if proc is None:
+            proc = _get_process_basename(pid)
+            pid_cache[pid] = proc
         out.append(
             (
                 int(hwnd),
@@ -237,6 +281,36 @@ def _default_enumerate_windows() -> list[tuple[int, str, str, tuple[int, int, in
 
     _user32.EnumWindows(_cb, 0)
     return out
+
+
+def _compile_rules(
+    cfg: PrivacyShieldConfig,
+) -> tuple[frozenset[str], tuple[str, ...], tuple[str, ...]]:
+    """Pre-normalize configured blocklists once per config update (zero per-frame allocations)."""
+    blocked_procs = frozenset(p.strip().lower() for p in cfg.blocked_processes if p and p.strip())
+    title_keywords = tuple(
+        k_norm
+        for k in cfg.blocked_title_keywords
+        if (k_norm := k.strip().lower())
+        and (cfg.mask_incognito_windows or k_norm not in _INCOGNITO_KEYWORDS)
+    )
+    blocked_domains = tuple(
+        d_norm
+        for d in cfg.blocked_domains
+        if (d_norm := d.strip().lower().strip("."))
+    )
+    return blocked_procs, title_keywords, blocked_domains
+
+
+def _normalize_url_for_check(url: str) -> str:
+    """Strip browser-ignored ASCII control chars and unwrap nested `view-source:` prefixes."""
+    cleaned = "".join(ch for ch in url if ch not in "\t\r\n\x00").strip().lower()
+    for _ in range(4):
+        if cleaned.startswith("view-source:"):
+            cleaned = cleaned[len("view-source:") :].lstrip()
+        else:
+            break
+    return cleaned
 
 
 def apply_privacy_mask(
@@ -311,7 +385,9 @@ class PrivacyShield:
         password_cache_ttl_s: float = 0.25,
     ) -> None:
         self._lock = threading.Lock()
-        self._config = config or PrivacyShieldConfig()
+        self._config = (config or PrivacyShieldConfig()).model_copy(deep=True)
+        self._blocked_procs, self._title_keywords, self._blocked_domains = _compile_rules(self._config)
+        self._config_epoch = 0
         self._uia_engine = uia_engine
         self._enumerate_windows = window_enumerator or _default_enumerate_windows
         self._pw_ttl_s = max(0.05, float(password_cache_ttl_s))
@@ -322,11 +398,24 @@ class PrivacyShield:
         self._private_win_ttl_s: float = 10.0
         self._last_report = RedactionReport()
         self._last_update_ts: float = 0.0
+        self._frames_redacted = 0
+        self._frames_paused = 0
+        self._total_rects_masked = 0
+        self._urls_blocked = 0
+        self._urls_allowed = 0
+        self._pw_cache_hits = 0
+        self._pw_cache_misses = 0
+        self._priv_cache_hits = 0
+        self._priv_cache_misses = 0
+        self._enum_errors = 0
 
     def set_uia_engine(self, uia_engine: UIAutomationEngine | None) -> None:
         """Attach or replace the UI Automation engine used for `IsPassword` queries."""
         with self._lock:
             self._uia_engine = uia_engine
+            self._pw_cache_key = None
+            self._private_win_cache.clear()
+            self._config_epoch += 1
 
     def get_config(self) -> PrivacyShieldConfig:
         """Return a copy of the active privacy configuration."""
@@ -337,8 +426,10 @@ class PrivacyShield:
         """Replace active privacy configuration and clear cached password field rects."""
         with self._lock:
             self._config = config.model_copy(deep=True)
+            self._blocked_procs, self._title_keywords, self._blocked_domains = _compile_rules(self._config)
             self._pw_cache_key = None
             self._private_win_cache.clear()
+            self._config_epoch += 1
             return self._config.model_copy(deep=True)
 
     def status(self) -> dict[str, object]:
@@ -355,41 +446,85 @@ class PrivacyShield:
             "last_checked_ms_ago": age_ms,
         }
 
+    def debug_snapshot(self) -> dict[str, Any]:
+        """Return privacy-safe redaction and cache counters (no URLs, titles, or coords)."""
+        with self._lock:
+            return {
+                "enabled": self._config.enabled,
+                "redaction_mode": self._config.redaction_mode,
+                "config_epoch": self._config_epoch,
+                "blocked_procs_count": len(self._blocked_procs),
+                "title_keywords_count": len(self._title_keywords),
+                "blocked_domains_count": len(self._blocked_domains),
+                "private_win_cache_size": len(self._private_win_cache),
+                "frames_redacted": self._frames_redacted,
+                "frames_paused": self._frames_paused,
+                "total_rects_masked": self._total_rects_masked,
+                "urls_blocked": self._urls_blocked,
+                "urls_allowed": self._urls_allowed,
+                "pw_cache_hits": self._pw_cache_hits,
+                "pw_cache_misses": self._pw_cache_misses,
+                "priv_cache_hits": self._priv_cache_hits,
+                "priv_cache_misses": self._priv_cache_misses,
+                "enum_errors": self._enum_errors,
+            }
+
+    def format_debug_report(self) -> str:
+        """Return a compact single-line testing-mode summary."""
+        s = self.debug_snapshot()
+        return (
+            f"PrivacyShield enabled={s['enabled']} mode={s['redaction_mode']} "
+            f"frames={s['frames_redacted']} paused={s['frames_paused']} rects={s['total_rects_masked']} "
+            f"urls_blocked={s['urls_blocked']}/{s['urls_blocked'] + s['urls_allowed']} "
+            f"pw_cache={s['pw_cache_hits']}h/{s['pw_cache_misses']}m enum_err={s['enum_errors']}"
+        )
+
     def is_url_blocked(self, url: str) -> tuple[bool, str | None]:
         """Return `(True, reason)` if a browser URL matches blocked domains or private schemes."""
         with self._lock:
-            cfg = self._config
-        if not cfg.enabled or not url:
+            enabled = self._config.enabled
+            blocked_domains = self._blocked_domains
+        if not enabled or not url:
             return False, None
-        low = url.strip().lower()
-        if low.startswith(("chrome://", "edge://", "brave://", "chrome-extension://", "about:")):
+
+        low = _normalize_url_for_check(url)
+        if not low:
+            return False, None
+
+        if low.startswith(_INTERNAL_BROWSER_SCHEMES):
+            with self._lock:
+                self._urls_blocked += 1
             return True, "browser_internal_page"
+
+        parse_target = low if ("://" in low or ":" in low.split("/", 1)[0]) else f"https://{low}"
         try:
-            host = (urlparse(low).hostname or "").lower()
+            host = (urlparse(parse_target).hostname or "").lower().rstrip(".")
         except Exception:
-            return False, None
-        for dom in cfg.blocked_domains:
-            d = dom.strip().lower().lstrip(".")
-            if d and (host == d or host.endswith(f".{d}")):
-                return True, f"blocked_domain:{d}"
+            host = ""
+
+        if host:
+            for d in blocked_domains:
+                if host == d or host.endswith(f".{d}"):
+                    with self._lock:
+                        self._urls_blocked += 1
+                    return True, f"blocked_domain:{d}"
+
+        with self._lock:
+            self._urls_allowed += 1
         return False, None
 
     def is_window_blocked(self, process_name: str, window_title: str) -> tuple[bool, str | None]:
         """Return `(True, reason)` if a window matches blocked processes or blocked title keywords."""
         with self._lock:
-            cfg = self._config
-        if not cfg.enabled:
-            return False, None
+            if not self._config.enabled:
+                return False, None
+            blocked_procs = self._blocked_procs
+            title_keywords = self._title_keywords
         proc_low = (process_name or "").strip().lower()
         title_low = (window_title or "").strip().lower()
-        if proc_low:
-            blocked_procs = {p.strip().lower() for p in cfg.blocked_processes if p.strip()}
-            if proc_low in blocked_procs:
-                return True, f"blocked_process:{proc_low}"
+        if proc_low and proc_low in blocked_procs:
+            return True, f"blocked_process:{proc_low}"
         if title_low:
-            title_keywords = [k.strip().lower() for k in cfg.blocked_title_keywords if k.strip()]
-            if not cfg.mask_incognito_windows:
-                title_keywords = [k for k in title_keywords if k not in ("inprivate", "incognito", "private browsing")]
             for kw in title_keywords:
                 if kw in title_low:
                     return True, f"blocked_title:{kw}"
@@ -400,62 +535,80 @@ class PrivacyShield:
     ) -> list[tuple[int, int, int, int]]:
         with self._lock:
             uia = self._uia_engine
+            epoch = self._config_epoch
             cache_key = (hwnd, win_rect, monitor.index)
             now = time.monotonic()
             if self._pw_cache_key == cache_key and (now - self._pw_cache_at) < self._pw_ttl_s:
+                self._pw_cache_hits += 1
                 return list(self._pw_cache_rects)
+            self._pw_cache_misses += 1
         if uia is None or not hwnd:
             return []
         try:
             rects = uia.find_password_field_rects(hwnd, monitor)
-        except Exception:
+        except Exception as exc:
+            logger.debug("privacy_shield: password rect lookup failed (%s)", exc)
             rects = []
         with self._lock:
-            self._pw_cache_key = cache_key
-            self._pw_cache_at = time.monotonic()
-            self._pw_cache_rects = list(rects)
+            if self._config_epoch == epoch:
+                self._pw_cache_key = cache_key
+                self._pw_cache_at = time.monotonic()
+                self._pw_cache_rects = list(rects)
         return rects
 
     def _is_private_browser_window_cached(self, hwnd: int, proc_low: str) -> bool:
         """Detect Incognito/InPrivate browser windows via UIA with a 10s per-HWND cache."""
-        if not hwnd or proc_low not in {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe"}:
+        if not hwnd or proc_low not in _BROWSER_PROCESSES:
             return False
         now = time.monotonic()
         with self._lock:
             uia = self._uia_engine
+            epoch = self._config_epoch
             cached = self._private_win_cache.get(hwnd)
             if cached is not None and (now - cached[0]) < self._private_win_ttl_s:
+                self._priv_cache_hits += 1
                 return cached[1]
+            self._priv_cache_misses += 1
         if uia is None or not hasattr(uia, "is_private_browser_window"):
             return False
         try:
             is_priv = bool(uia.is_private_browser_window(hwnd))
-        except Exception:
+        except Exception as exc:
+            logger.debug("privacy_shield: private-window check failed (%s)", exc)
             is_priv = False
+        now_after = time.monotonic()
         with self._lock:
-            if len(self._private_win_cache) > 128:
-                self._private_win_cache.clear()
-            self._private_win_cache[hwnd] = (time.monotonic(), is_priv)
+            if self._config_epoch == epoch:
+                if len(self._private_win_cache) >= _MAX_PRIVATE_WIN_CACHE:
+                    expired = [
+                        k for k, (ts, _val) in self._private_win_cache.items() if (now_after - ts) >= self._private_win_ttl_s
+                    ]
+                    for k in expired:
+                        del self._private_win_cache[k]
+                    while len(self._private_win_cache) >= _MAX_PRIVATE_WIN_CACHE:
+                        oldest = min(self._private_win_cache, key=lambda k: self._private_win_cache[k][0])
+                        del self._private_win_cache[oldest]
+                self._private_win_cache[hwnd] = (now_after, is_priv)
         return is_priv
 
     def get_redaction_rects(self, monitor: MonitorInfo) -> list[PrivacyRect]:
         """Compute physical screen rectangles to mask on `monitor` with Z-order occlusion awareness."""
         with self._lock:
             cfg = self._config
+            blocked_procs = self._blocked_procs if cfg.enabled else frozenset()
+            title_keywords = self._title_keywords if cfg.enabled else ()
 
         mon_rect = (monitor.left, monitor.top, monitor.left + monitor.width, monitor.top + monitor.height)
-        blocked_procs = {p.strip().lower() for p in cfg.blocked_processes if p.strip()} if cfg.enabled else set()
-        title_keywords = [k.strip().lower() for k in cfg.blocked_title_keywords if k.strip()] if cfg.enabled else []
-        if cfg.enabled and not cfg.mask_incognito_windows:
-            title_keywords = [k for k in title_keywords if k not in ("inprivate", "incognito", "private browsing")]
-
         results: list[PrivacyRect] = []
         covering_rects: list[tuple[int, int, int, int]] = []
         fg_entry: tuple[int, tuple[int, int, int, int]] | None = None
 
         try:
             windows = self._enumerate_windows()
-        except Exception:
+        except Exception as exc:
+            with self._lock:
+                self._enum_errors += 1
+            logger.debug("privacy_shield: window enumeration failed (%s)", exc)
             windows = []
 
         for hwnd, proc, title, win_rect, is_fg in windows:
@@ -526,4 +679,8 @@ class PrivacyShield:
         with self._lock:
             self._last_report = report
             self._last_update_ts = time.monotonic()
+            self._frames_redacted += 1
+            if report.frame_paused:
+                self._frames_paused += 1
+            self._total_rects_masked += report.redacted_count
         return report
