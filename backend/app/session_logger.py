@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -147,25 +148,21 @@ class LiveReportQuery(BaseModel):
 
 
 def _strip_url_query_and_fragment(raw_url: str) -> str:
-    """Strip query parameters and URL fragments so signed tokens or IDs never enter logs.
-
-    Parameters
-    ----------
-    raw_url:
-        Candidate HTTP(S) URL string.
-
-    Returns
-    -------
-    str
-        URL preserving only scheme, host/port, and path (with ``?[redacted]`` marker when query existed).
-    """
+    """Strip userinfo credentials, query parameters, and URL fragments so secrets never enter logs."""
     try:
         parts = urlsplit(raw_url)
         if parts.scheme not in ("http", "https") or not parts.netloc:
             return raw_url
+        netloc = parts.netloc
+        had_userinfo = False
+        if "@" in netloc:
+            netloc = "[redacted]@" + netloc.rsplit("@", 1)[1]
+            had_userinfo = True
         has_secret_tail = bool(parts.query or parts.fragment)
-        cleaned = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-        return f"{cleaned}?[redacted]" if has_secret_tail else cleaned
+        cleaned = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        if has_secret_tail:
+            return f"{cleaned}?[redacted]"
+        return cleaned if had_userinfo else cleaned
     except Exception:
         return "[REDACTED_URL]"
 
@@ -282,8 +279,11 @@ def sanitize_debug_value(
     if key and is_sensitive_key(key):
         return "[REDACTED]", 1
 
-    if value is None or isinstance(value, (bool, int, float)):
+    if value is None or isinstance(value, (bool, int)):
         return value, 0
+
+    if isinstance(value, float):
+        return (value if math.isfinite(value) else None), 0
 
     if isinstance(value, str):
         return scrub_debug_string(
@@ -412,9 +412,7 @@ class _SessionJsonlSink:
                 src = self._path if idx == 1 else self._path.with_name(f"{stem}.{idx - 1}")
                 dst = self._path.with_name(f"{stem}.{idx}")
                 if src.exists():
-                    if dst.exists():
-                        dst.unlink(missing_ok=True)
-                    src.rename(dst)
+                    os.replace(src, dst)
             self._prune_old_logs()
         except OSError as exc:
             self.healthy = False
@@ -444,6 +442,26 @@ def _default_backend_log_path() -> Path:
     local = os.environ.get("LOCALAPPDATA")
     base = Path(local) if local else (Path.home() / "AppData" / "Local")
     return base / "GeminiLiveWindows" / "logs" / "backend.log"
+
+
+def _read_tail_lines(path: Path, *, max_bytes: int, max_lines: int) -> list[str]:
+    """Read trailing UTF-8 lines with bounded O(max_bytes) seek-from-EOF I/O."""
+    if not path.exists():
+        return []
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            truncated_head = False
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                truncated_head = True
+            chunk = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return []
+    lines = chunk.splitlines()
+    if truncated_head and len(lines) > 1:
+        lines = lines[1:]
+    return lines[-max(1, int(max_lines)) :]
 
 
 def _format_compact_kv(data: dict[str, Any]) -> str:
@@ -523,7 +541,7 @@ class SessionDebugRecorder:
         self._lock = threading.Lock()
         self._events: deque[dict[str, Any]] = deque(maxlen=max(50, min(5000, maxlen)))
         self._failed_runs: deque[dict[str, Any]] = deque(maxlen=MAX_FAILED_RUN_DETAILS)
-        self._run_ids: set[str] = set()
+        self._run_ids: dict[str, None] = {}
         self.session_id: str = uuid.uuid4().hex[:12]
         self.started_utc: str = datetime.now(timezone.utc).isoformat()
         self._t0: float = time.monotonic()
@@ -531,6 +549,32 @@ class SessionDebugRecorder:
         self._error_count: int = 0
         self._warn_count: int = 0
         self._redaction_count: int = 0
+        self._bundles_built: int = 0
+
+    def debug_snapshot(self) -> dict[str, Any]:
+        """Return privacy-safe flight recorder health and counter telemetry."""
+        with self._lock:
+            return {
+                "session_id": self.session_id,
+                "event_count": len(self._events),
+                "max_events": self._events.maxlen,
+                "tracked_runs": len(self._run_ids),
+                "failed_run_count": len(self._failed_runs),
+                "error_count": self._error_count,
+                "warn_count": self._warn_count,
+                "redaction_count": self._redaction_count,
+                "bundles_built": self._bundles_built,
+                "logging_healthy": self._sink.healthy,
+            }
+
+    def format_debug_report(self) -> str:
+        """Return a compact single-line testing-mode summary."""
+        s = self.debug_snapshot()
+        return (
+            f"SessionDebugRecorder id={s['session_id']} events={s['event_count']}/{s['max_events']} "
+            f"err={s['error_count']} warn={s['warn_count']} redactions={s['redaction_count']} "
+            f"bundles={s['bundles_built']} healthy={s['logging_healthy']}"
+        )
 
     def set_blocked_url_checker(self, checker: Callable[[str], bool] | None) -> None:
         """Attach or replace the optional ``PrivacyShield`` URL block predicate."""
@@ -541,7 +585,7 @@ class SessionDebugRecorder:
         """Return False if the rotating JSONL writer encountered a recent I/O error."""
         return self._sink.healthy
 
-    def record(
+    def _record_internal(
         self,
         *,
         source: SessionEventSource,
@@ -553,14 +597,7 @@ class SessionDebugRecorder:
         ts_utc: str | None = None,
         extra_secrets: tuple[str, ...] = (),
         persist: bool = True,
-    ) -> dict[str, Any]:
-        """Sanitize, buffer, and optionally persist one structured session debug event.
-
-        Returns
-        -------
-        dict[str, Any]
-            The sanitized event record stored in memory and written to JSONL.
-        """
+    ) -> tuple[dict[str, Any], int]:
         safe_event, r_ev = scrub_debug_string(
             str(event or "event")[:80],
             extra_secrets=extra_secrets,
@@ -597,9 +634,11 @@ class SessionDebugRecorder:
             }
             self._events.append(record)
             if safe_run_id:
-                self._run_ids.add(safe_run_id)
-                if len(self._run_ids) > 200:
-                    self._run_ids.pop()
+                self._run_ids.pop(safe_run_id, None)
+                self._run_ids[safe_run_id] = None
+                while len(self._run_ids) > 200:
+                    oldest_rid = next(iter(self._run_ids))
+                    del self._run_ids[oldest_rid]
             if level == "error":
                 self._error_count += 1
             elif level == "warn":
@@ -608,6 +647,39 @@ class SessionDebugRecorder:
 
         if persist:
             self._sink.write_record(record)
+        return record, total_redactions
+
+    def record(
+        self,
+        *,
+        source: SessionEventSource,
+        event: str,
+        level: SessionEventLevel = "info",
+        data: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        request_id: str | None = None,
+        ts_utc: str | None = None,
+        extra_secrets: tuple[str, ...] = (),
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Sanitize, buffer, and optionally persist one structured session debug event.
+
+        Returns
+        -------
+        dict[str, Any]
+            The sanitized event record stored in memory and written to JSONL.
+        """
+        record, _ = self._record_internal(
+            source=source,
+            event=event,
+            level=level,
+            data=data,
+            run_id=run_id,
+            request_id=request_id,
+            ts_utc=ts_utc,
+            extra_secrets=extra_secrets,
+            persist=persist,
+        )
         return record
 
     def record_failed_run_detail(self, detail: dict[str, Any]) -> None:
@@ -625,10 +697,10 @@ class SessionDebugRecorder:
 
     def ingest_client_events(self, batch: ClientDebugEventBatch) -> dict[str, Any]:
         """Validate and append a batch of frontend/Live/Electron events into the timeline."""
-        before_redactions = self._redaction_count
         accepted = 0
+        batch_redactions = 0
         for item in batch.events:
-            self.record(
+            _, rc = self._record_internal(
                 source=item.source,
                 level=item.level,
                 event=item.event,
@@ -637,11 +709,12 @@ class SessionDebugRecorder:
                 request_id=item.request_id,
                 ts_utc=item.ts_utc,
             )
+            batch_redactions += rc
             accepted += 1
         return {
             "ok": True,
             "accepted": accepted,
-            "redactions": max(0, self._redaction_count - before_redactions),
+            "redactions": batch_redactions,
             "session_id": self.session_id,
         }
 
@@ -695,17 +768,13 @@ class SessionDebugRecorder:
             }
 
     def _read_cu_tail(self, *, session_only: bool, max_records: int = 120) -> list[dict[str, Any]]:
-        """Read recent user-origin Computer Use records from ``cu.jsonl`` (strictly excluding fixtures)."""
-        path = self._cu_log_file
-        if not path.exists():
-            return []
-        try:
-            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-1500:]
-        except OSError:
+        """Read recent user-origin Computer Use records from ``cu.jsonl`` with bounded tail I/O."""
+        lines = _read_tail_lines(self._cu_log_file, max_bytes=512 * 1024, max_lines=1500)
+        if not lines:
             return []
 
         with self._lock:
-            session_runs = set(self._run_ids)
+            session_runs = set(self._run_ids.keys())
             started_utc = self.started_utc
 
         matched: list[dict[str, Any]] = []
@@ -737,13 +806,10 @@ class SessionDebugRecorder:
         return matched[-max_records:]
 
     def _read_tool_errors_tail(self, *, session_only: bool, max_records: int = 20) -> list[dict[str, Any]]:
-        """Read recent sanitized tool failures from ``tool_errors.jsonl``."""
+        """Read recent sanitized tool failures from ``tool_errors.jsonl`` with bounded tail I/O."""
         path = self._tool_errors_file or (default_appdata_dir() / "tool_errors.jsonl")
-        if not path.exists():
-            return []
-        try:
-            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-200:]
-        except OSError:
+        lines = _read_tail_lines(path, max_bytes=128 * 1024, max_lines=200)
+        if not lines:
             return []
 
         with self._lock:
@@ -775,19 +841,7 @@ class SessionDebugRecorder:
 
     def _read_backend_log_tail(self, max_lines: int = 80) -> list[str]:
         """Read and scrub the trailing lines of Electron's rotating ``backend.log``."""
-        path = self._backend_log_file
-        if not path.exists():
-            return []
-        try:
-            # Read at most trailing 64 KiB to avoid stalling on unexpectedly large files.
-            size = path.stat().st_size
-            with path.open("rb") as fh:
-                if size > 65536:
-                    fh.seek(size - 65536)
-                chunk = fh.read().decode("utf-8", errors="ignore")
-        except OSError:
-            return []
-        raw_lines = chunk.splitlines()[-max(1, min(300, max_lines)) :]
+        raw_lines = _read_tail_lines(self._backend_log_file, max_bytes=65536, max_lines=min(300, max(1, max_lines)))
         cleaned: list[str] = []
         for line in raw_lines:
             safe_line, _ = scrub_debug_string(
@@ -895,6 +949,7 @@ class SessionDebugRecorder:
             Metadata plus formatted ``content`` string ready for clipboard copy or download.
         """
         clamped_max = max(20, min(1000, int(max_events)))
+        safe_max_bytes = max(512, int(max_bytes))
         generated_utc = datetime.now(timezone.utc).isoformat()
 
         with self._lock:
@@ -969,18 +1024,31 @@ class SessionDebugRecorder:
                 "schema": "gemini-live-session-debug/v1",
                 "environment": env_info,
                 "highlights": highlights,
-                "failed_runs": failed_runs,
-                "timeline": timeline_events,
-                "cu_jsonl_tail": cu_tail,
-                "tool_errors_tail": tool_errors_tail,
-                "backend_log_tail": backend_log_tail,
+                "failed_runs": list(failed_runs),
+                "timeline": list(timeline_events),
+                "cu_jsonl_tail": list(cu_tail),
+                "tool_errors_tail": list(tool_errors_tail),
+                "backend_log_tail": list(backend_log_tail),
             }
             content = json.dumps(payload_obj, ensure_ascii=True, indent=2)
-            # Trim oldest timeline entries if serialized JSON exceeds byte cap.
-            while len(content.encode("utf-8")) > max_bytes and len(payload_obj["timeline"]) > 20:
-                payload_obj["timeline"] = payload_obj["timeline"][max(1, len(payload_obj["timeline"]) // 4) :]
-                payload_obj["highlights"]["events_included"] = len(payload_obj["timeline"])
-                payload_obj["highlights"]["events_truncated"] = len(filtered_events) - len(payload_obj["timeline"])
+            # Progressively trim oldest auxiliary & timeline entries to stay within safe_max_bytes
+            while len(content.encode("utf-8")) > safe_max_bytes:
+                if len(payload_obj["cu_jsonl_tail"]) > 10:
+                    payload_obj["cu_jsonl_tail"] = payload_obj["cu_jsonl_tail"][max(1, len(payload_obj["cu_jsonl_tail"]) // 2) :]
+                elif len(payload_obj["backend_log_tail"]) > 10:
+                    payload_obj["backend_log_tail"] = payload_obj["backend_log_tail"][max(1, len(payload_obj["backend_log_tail"]) // 2) :]
+                elif len(payload_obj["timeline"]) > 20:
+                    payload_obj["timeline"] = payload_obj["timeline"][max(1, len(payload_obj["timeline"]) // 4) :]
+                    payload_obj["highlights"]["events_included"] = len(payload_obj["timeline"])
+                    payload_obj["highlights"]["events_truncated"] = len(filtered_events) - len(payload_obj["timeline"])
+                elif payload_obj["cu_jsonl_tail"]:
+                    payload_obj["cu_jsonl_tail"] = []
+                elif payload_obj["backend_log_tail"]:
+                    payload_obj["backend_log_tail"] = []
+                elif len(payload_obj["failed_runs"]) > 2:
+                    payload_obj["failed_runs"] = payload_obj["failed_runs"][-2:]
+                else:
+                    break
                 truncated = True
                 content = json.dumps(payload_obj, ensure_ascii=True, indent=2)
         else:
@@ -1004,7 +1072,7 @@ class SessionDebugRecorder:
                     include_backend_log=include_backend_log,
                     session_only=session_only,
                 )
-                if len(content.encode("utf-8")) <= max_bytes:
+                if len(content.encode("utf-8")) <= safe_max_bytes:
                     break
                 truncated = True
                 if len(cu_slice) > 20:
@@ -1014,10 +1082,12 @@ class SessionDebugRecorder:
                 elif len(timeline_slice) > 20:
                     timeline_slice = timeline_slice[max(1, len(timeline_slice) // 3) :]
                 else:
-                    raw = content.encode("utf-8")[: max_bytes - 64].decode("utf-8", errors="ignore")
+                    raw = content.encode("utf-8")[: safe_max_bytes - 64].decode("utf-8", errors="ignore")
                     content = raw + "\n\n[... bundle truncated at byte limit ...]\n"
                     break
 
+        with self._lock:
+            self._bundles_built += 1
         byte_size = len(content.encode("utf-8"))
         return {
             "ok": True,
