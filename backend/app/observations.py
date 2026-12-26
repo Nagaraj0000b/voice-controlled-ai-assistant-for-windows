@@ -4,11 +4,10 @@ Fixes:
 - No silent monitor-1 fallback when an invalid/removed `monitor_index` is requested.
 - Per-consumer visual-diff baselines (`live_stream`, `computer_use`, `verifier`) so
   consumers never corrupt each other's dedup thumbnails.
-- Strict `max_width` enforcement even on 4K displays (never leaves a 3840px image at 1920px
-  when `max_width=1280` was requested!).
-- Samples foreground `(hwnd, pid)` before and after screen capture to detect mid-capture
-  focus swaps.
-- Encodes JPEG bytes once directly without round-tripping through base64 until WS boundary.
+- Strict `max_width` enforcement even on 4K displays.
+- Cross-thread topology invalidation via per-thread `(sct, epoch)` tracking so EVERY
+  worker thread resets stale HDCs after display/RDP/sleep transitions.
+- Explicit 64-bit safe Win32 ctypes `argtypes`/`restype` for foreground HWND sampling.
 """
 
 from __future__ import annotations
@@ -16,8 +15,10 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 import io
+import os
 import threading
 import time
+from typing import Any
 import uuid
 
 import mss
@@ -29,7 +30,21 @@ from .schemas import MonitorInfo
 
 ensure_dpi_awareness()
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32: Any = None
+if os.name == "nt":
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+_MAX_CONSUMER_THUMBS = 64
 
 
 @dataclass(frozen=True)
@@ -57,9 +72,9 @@ class Observation:
 
 def resize_enforcing_max_width(img: Image.Image, max_width: int, *, high_quality: bool = True) -> Image.Image:
     """Resize `img` so `width <= max_width` strictly (works accurately on 4K / ultrawide monitors)."""
-    if img.width <= max_width:
+    if max_width <= 0 or img.width <= max_width or img.width <= 0 or img.height <= 0:
         return img
-    new_w = max_width
+    new_w = int(max_width)
     new_h = max(1, int(round(img.height * (new_w / float(img.width)))))
     resample = Image.Resampling.LANCZOS if high_quality else Image.Resampling.BILINEAR
     return img.resize((new_w, new_h), resample)
@@ -70,26 +85,46 @@ class ObservationService:
 
     def __init__(self) -> None:
         self._local = threading.local()
+        self._handles_lock = threading.Lock()
+        self._open_handles: list[Any] = []
         self._epoch = 1
         self._epoch_lock = threading.Lock()
         self._consumer_thumbs: dict[tuple[str, int], bytes] = {}
         self._thumb_lock = threading.Lock()
+        self._stats: dict[str, int | float] = {
+            "captures": 0,
+            "focus_swaps_detected": 0,
+            "topology_invalidations": 0,
+            "hdc_resets": 0,
+            "total_capture_ms": 0.0,
+            "max_capture_ms": 0.0,
+        }
 
     def invalidate_topology(self) -> int:
-        """Bump desktop epoch and reset cached MSS handles after lock/RDP/sleep/display change."""
+        """Bump desktop epoch so ALL worker threads reset cached MSS handles on next capture."""
         with self._epoch_lock:
             self._epoch += 1
             ep = self._epoch
+            self._stats["topology_invalidations"] += 1
         self._reset_thread_sct()
         with self._thumb_lock:
             self._consumer_thumbs.clear()
         return ep
 
     def _get_sct(self) -> mss.MSS:
+        with self._epoch_lock:
+            cur_epoch = self._epoch
         sct = getattr(self._local, "sct", None)
+        sct_epoch = getattr(self._local, "sct_epoch", 0)
+        if sct is not None and sct_epoch != cur_epoch:
+            self._reset_thread_sct()
+            sct = None
         if sct is None:
             sct = mss.MSS()
             self._local.sct = sct
+            self._local.sct_epoch = cur_epoch
+            with self._handles_lock:
+                self._open_handles.append(sct)
         return sct
 
     def _reset_thread_sct(self) -> None:
@@ -99,24 +134,44 @@ class ObservationService:
                 sct.close()
             except Exception:
                 pass
+            with self._handles_lock:
+                try:
+                    self._open_handles.remove(sct)
+                except ValueError:
+                    pass
             self._local.sct = None
+            self._local.sct_epoch = 0
+            with self._epoch_lock:
+                self._stats["hdc_resets"] += 1
+
+    def close(self) -> None:
+        """Close all tracked `mss.MSS` handles cleanly."""
+        with self._handles_lock:
+            handles = list(self._open_handles)
+            self._open_handles.clear()
+        for h in handles:
+            try:
+                h.close()
+            except Exception:
+                pass
+        if hasattr(self._local, "sct"):
+            self._local.sct = None
+            self._local.sct_epoch = 0
 
     def list_monitors(self) -> list[MonitorInfo]:
         attach_thread_to_input_desktop()
         sct = self._get_sct()
-        out: list[MonitorInfo] = []
-        for idx, m in enumerate(sct.monitors[1:], start=1):
-            out.append(
-                MonitorInfo(
-                    index=idx,
-                    left=int(m["left"]),
-                    top=int(m["top"]),
-                    width=int(m["width"]),
-                    height=int(m["height"]),
-                    is_primary=(idx == 1),
-                )
+        return [
+            MonitorInfo(
+                index=idx,
+                left=int(m["left"]),
+                top=int(m["top"]),
+                width=int(m["width"]),
+                height=int(m["height"]),
+                is_primary=(idx == 1),
             )
-        return out
+            for idx, m in enumerate(sct.monitors[1:], start=1)
+        ]
 
     def require_monitor(self, monitor_index: int) -> MonitorInfo:
         """Resolve exact `monitor_index` strictly — NEVER silently substitutes monitor 1!"""
@@ -129,11 +184,13 @@ class ObservationService:
         )
 
     def _sample_foreground(self) -> tuple[int, int, str]:
+        if os.name != "nt" or user32 is None:
+            return 0, 0, ""
         hwnd = int(user32.GetForegroundWindow() or 0)
         pid = ctypes.c_ulong(0)
         if hwnd:
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            length = user32.GetWindowTextLengthW(hwnd)
+            length = int(user32.GetWindowTextLengthW(hwnd) or 0)
             if length > 0:
                 buf = ctypes.create_unicode_buffer(length + 1)
                 user32.GetWindowTextW(hwnd, buf, length + 1)
@@ -167,17 +224,27 @@ class ObservationService:
         native_rgb = Image.frombuffer("RGB", raw.size, raw.bgra, "raw", "BGRX", 0, 1).copy()
         scaled = resize_enforcing_max_width(native_rgb, max_width=max_width, high_quality=high_quality)
 
+        quality = max(10, min(95, int(jpeg_quality)))
         buf = io.BytesIO()
-        scaled.save(buf, format="JPEG", quality=jpeg_quality, subsampling=1)
+        scaled.save(buf, format="JPEG", quality=quality, subsampling=1)
         jpeg_bytes = buf.getvalue()
 
-        # Update isolated per-consumer diff thumbnail
         thumb = scaled.convert("L").resize((64, 36), Image.Resampling.BILINEAR).tobytes()
         with self._thumb_lock:
             self._consumer_thumbs[(consumer, monitor_index)] = thumb
+            while len(self._consumer_thumbs) > _MAX_CONSUMER_THUMBS:
+                self._consumer_thumbs.pop(next(iter(self._consumer_thumbs)), None)
 
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        focus_changed = fg_before[0] != fg_after[0] or fg_before[1] != fg_after[1]
         with self._epoch_lock:
             epoch = self._epoch
+            self._stats["captures"] += 1
+            self._stats["total_capture_ms"] += elapsed_ms
+            if elapsed_ms > self._stats["max_capture_ms"]:
+                self._stats["max_capture_ms"] = elapsed_ms
+            if focus_changed:
+                self._stats["focus_swaps_detected"] += 1
 
         rect = RectPx(mon.left, mon.top, mon.width, mon.height)
         return Observation(
@@ -196,6 +263,30 @@ class ObservationService:
             window_title=fg_after[2],
             jpeg_bytes=jpeg_bytes,
             raw_rgb=native_rgb,
-            capture_ms=round((time.perf_counter() - started) * 1000.0, 2),
-            target_changed_during_capture=(fg_before[0] != fg_after[0] or fg_before[1] != fg_after[1]),
+            capture_ms=elapsed_ms,
+            target_changed_during_capture=focus_changed,
+        )
+
+    def debug_snapshot(self) -> dict[str, Any]:
+        with self._epoch_lock:
+            caps = int(self._stats["captures"])
+            total_ms = float(self._stats["total_capture_ms"])
+            snap: dict[str, Any] = {
+                "desktop_epoch": self._epoch,
+                "avg_capture_ms": round(total_ms / caps, 2) if caps else 0.0,
+                "stats": {k: (round(v, 2) if isinstance(v, float) else v) for k, v in self._stats.items()},
+            }
+        with self._thumb_lock:
+            snap["consumer_thumbs"] = len(self._consumer_thumbs)
+        with self._handles_lock:
+            snap["open_handles"] = len(self._open_handles)
+        return snap
+
+    def format_debug_report(self) -> str:
+        snap = self.debug_snapshot()
+        s = snap["stats"]
+        return (
+            f"[ObservationService] epoch={snap['desktop_epoch']} handles={snap['open_handles']} "
+            f"thumbs={snap['consumer_thumbs']} captures={s['captures']} focus_swaps={s['focus_swaps_detected']} "
+            f"resets={s['hdc_resets']} avg={snap['avg_capture_ms']}ms max={s['max_capture_ms']}ms"
         )
