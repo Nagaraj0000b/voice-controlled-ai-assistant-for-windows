@@ -17,12 +17,14 @@ Privacy & Security Guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import logging
 import queue
 import re
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 import uuid
 
 from google import genai
@@ -121,6 +123,53 @@ _DIGIT_SHIFT_MAP: dict[str, str] = {
 
 _BROWSER_PROCS: frozenset[str] = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"})
 _PASSWORD_CONTROL_RE = re.compile(r"\b(password|passcode|pin|secret|otp|cvv|security\s+code)\b", re.I)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+
+_MAX_RECORDED_EVENTS = 60
+_MAX_KEYFRAMES = 6
+_MAX_QUEUE_SIZE = 512
+_DEFAULT_GEMINI_TIMEOUT_MS = 25_000
+
+
+def _strip_ctrl(value: str) -> str:
+    return _CTRL_CHARS_RE.sub("", value)
+
+
+def _normalize_safe_http_url(raw_url: str) -> str:
+    """Return a control-char-free http(s) URL without userinfo, or empty string if unsafe."""
+    cleaned = _strip_ctrl((raw_url or "").strip())
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    return cleaned[:1024]
+
+
+def _extract_gemini_json_text(resp: Any) -> str:
+    """Extract JSON payload text from a Gemini response, stripping optional markdown fences."""
+    raw = (getattr(resp, "text", None) or "").strip()
+    if not raw:
+        candidates = getattr(resp, "candidates", None) or []
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None) or []
+            chunks = [str(getattr(p, "text", "") or "") for p in parts if getattr(p, "text", None)]
+            joined = "".join(chunks).strip()
+            if joined:
+                raw = joined
+                break
+    if not raw:
+        return ""
+    if raw.startswith("```"):
+        raw = _FENCE_RE.sub("", raw).strip()
+    return raw
 
 
 def vk_to_printable_char(vk_code: int, *, shift: bool = False) -> str | None:
@@ -307,23 +356,24 @@ def compile_events_deterministically(
                     )
                 )
 
-        if ev.url and ev.url != seen_url and ev.url.lower().startswith(("http://", "https://")):
-            seen_url = ev.url
-            if not detect_secret_reason(ev.url) and len(steps) < 18:
+        safe_url = _normalize_safe_http_url(ev.url)
+        if safe_url and safe_url != seen_url:
+            seen_url = safe_url
+            if not detect_secret_reason(safe_url) and len(steps) < 18:
                 steps.append(
                     RoutineStep(
                         kind="open_url",
-                        args={"url": ev.url[:1024], "same_tab": True},
-                        label=f"Open {ev.url[:56]}",
+                        args={"url": safe_url, "same_tab": True},
+                        label=f"Open {safe_url[:56]}",
                         delay_ms=300,
-                        fallback_goal=f"Navigate to {ev.url[:140]}",
+                        fallback_goal=f"Navigate to {safe_url[:140]}",
                     )
                 )
 
         if ev.kind == "click":
-            tgt = ev.target_name.strip()
+            tgt = _strip_ctrl(ev.target_name).strip()
             last_clicked_target = tgt
-            last_clicked_auto_id = ev.automation_id.strip()
+            last_clicked_auto_id = _strip_ctrl(ev.automation_id).strip()
             if tgt and len(steps) < 18:
                 if proc_low in _BROWSER_PROCS:
                     steps.append(
@@ -337,8 +387,8 @@ def compile_events_deterministically(
                     )
                 else:
                     args: dict[str, Any] = {"name": tgt[:120], "scope": "active_window"}
-                    if ev.automation_id.strip():
-                        args["automation_id"] = ev.automation_id.strip()[:96]
+                    if last_clicked_auto_id:
+                        args["automation_id"] = last_clicked_auto_id[:96]
                     steps.append(
                         RoutineStep(
                             kind="click_ui_element",
@@ -350,11 +400,11 @@ def compile_events_deterministically(
                     )
 
         elif ev.kind == "type_text" and ev.text.strip():
-            raw_txt = ev.text.strip()
-            if detect_secret_reason(raw_txt):
+            raw_txt = _strip_ctrl(ev.text).strip()
+            if not raw_txt or detect_secret_reason(raw_txt):
                 continue
-            target_field = ev.target_name.strip() or last_clicked_target
-            auto_id = ev.automation_id.strip() or last_clicked_auto_id
+            target_field = _strip_ctrl(ev.target_name).strip() or last_clicked_target
+            auto_id = _strip_ctrl(ev.automation_id).strip() or last_clicked_auto_id
             if auto_parameterize:
                 pname = _infer_param_name(target_field, raw_txt, used_param_names)
                 parameters.append(
@@ -416,7 +466,15 @@ def compile_events_deterministically(
                     )
 
         elif ev.kind == "hotkey" and ev.keys:
-            clean_keys = [k.strip().lower() for k in ev.keys if k and k.strip()][:5]
+            clean_keys: list[str] = []
+            for raw_k in ev.keys:
+                tok = _strip_ctrl(str(raw_k or "")).strip().lower()
+                if tok == "+":
+                    tok = "plus"
+                if tok:
+                    clean_keys.append(tok)
+                if len(clean_keys) >= 5:
+                    break
             if clean_keys and len(steps) < 18:
                 chord_label = "+".join(clean_keys)
                 steps.append(
@@ -461,6 +519,8 @@ def refine_demo_with_gemini(
     narration: str,
     api_key: str,
     keyframes_png: list[bytes] | None = None,
+    client: Any | None = None,
+    timeout_ms: int = _DEFAULT_GEMINI_TIMEOUT_MS,
 ) -> RoutineUpsertRequest:
     """Optionally refine a deterministically compiled demo routine with ``gemini-3.5-flash-lite``.
 
@@ -468,10 +528,8 @@ def refine_demo_with_gemini(
     ``fallback_goal`` wording, and falls back seamlessly to ``base_request`` on any error.
     """
     cleaned_key = (api_key or "").strip()
-    if not cleaned_key or not events:
+    if (client is None and not cleaned_key) or not events:
         return base_request
-
-    import json
 
     valid_kinds = {
         "launch_app",
@@ -510,9 +568,19 @@ def refine_demo_with_gemini(
         if kf:
             parts.append(genai_types.Part.from_bytes(data=kf, mime_type="image/png"))
 
+    owned_client = client is None
+    active_client = client
     try:
-        client = genai.Client(api_key=cleaned_key, http_options={"api_version": "v1"})
-        resp = client.models.generate_content(
+        if active_client is None:
+            http_opts: dict[str, Any] = {
+                "api_version": "v1",
+                "timeout": max(1_000, int(timeout_ms)),
+            }
+            retry_cls = getattr(genai_types, "HttpRetryOptions", None)
+            if retry_cls is not None:
+                http_opts["retry_options"] = retry_cls(attempts=1)
+            active_client = genai.Client(api_key=cleaned_key, http_options=http_opts)
+        resp = active_client.models.generate_content(
             model=DEMO_COMPILER_MODEL,
             contents=[genai_types.Content(role="user", parts=parts)],
             config=genai_types.GenerateContentConfig(
@@ -521,7 +589,7 @@ def refine_demo_with_gemini(
                 response_schema=to_gemini_response_schema(CompiledDemoPlan),
             ),
         )
-        raw = (getattr(resp, "text", None) or "").strip()
+        raw = _extract_gemini_json_text(resp)
         if not raw:
             return base_request
         plan = CompiledDemoPlan.model_validate_json(raw)
@@ -535,16 +603,32 @@ def refine_demo_with_gemini(
                     args_obj = {}
             except Exception:
                 args_obj = {}
-            compiled_steps.append(
-                RoutineStep(
-                    kind=cs.kind,  # type: ignore[arg-type]
-                    args=args_obj,
-                    label=(cs.label or cs.kind)[:120],
-                    delay_ms=max(0, min(10000, int(cs.delay_ms))),
-                    optional=bool(cs.optional),
-                    fallback_goal=(cs.fallback_goal[:400] if cs.fallback_goal else None),
+            if detect_secret_reason(json.dumps(args_obj, ensure_ascii=False)):
+                continue
+            if cs.kind == "open_url" and "url" in args_obj:
+                safe_u = _normalize_safe_http_url(str(args_obj.get("url") or ""))
+                if not safe_u:
+                    continue
+                args_obj["url"] = safe_u
+            if cs.kind == "keyboard_hotkey" and isinstance(args_obj.get("keys"), list):
+                args_obj["keys"] = [
+                    "plus" if str(k).strip() == "+" else _strip_ctrl(str(k)).strip().lower()
+                    for k in args_obj["keys"]
+                    if str(k).strip()
+                ][:5]
+            try:
+                compiled_steps.append(
+                    RoutineStep(
+                        kind=cs.kind,  # type: ignore[arg-type]
+                        args=args_obj,
+                        label=(_strip_ctrl(cs.label) or cs.kind)[:120],
+                        delay_ms=max(0, min(10000, int(cs.delay_ms))),
+                        optional=bool(cs.optional),
+                        fallback_goal=(_strip_ctrl(cs.fallback_goal)[:400] if cs.fallback_goal else None),
+                    )
                 )
-            )
+            except Exception:
+                continue
         if not compiled_steps:
             return base_request
         compiled_params: list[RoutineParameter] = []
@@ -574,8 +658,20 @@ def refine_demo_with_gemini(
             source="user_demo",
             icon=icon,  # type: ignore[arg-type]
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "demo_recorder: Gemini refinement fell back to deterministic plan: %s",
+            scrub_sensitive_text(str(exc), max_len=160),
+        )
         return base_request
+    finally:
+        if owned_client and active_client is not None:
+            close_fn = getattr(active_client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
 
 class DemoRecorder:
@@ -600,6 +696,7 @@ class DemoRecorder:
 
         self._lock = threading.Lock()
         self._recording = False
+        self._cancel_requested = False
         self._session_id = ""
         self._task_name = ""
         self._trigger_phrases: list[str] = []
@@ -613,9 +710,28 @@ class DemoRecorder:
         self._held_modifiers: set[str] = set()
         self._typing_chars: list[str] = []
         self._typing_ctx: dict[str, str] = {}
+        self._typing_hwnd: int = 0
         self._typing_last_ts = 0.0
 
-        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=512)
+        # Privacy-safe testing-mode telemetry counters (zero raw text/URLs/secrets)
+        self._sessions_started = 0
+        self._sessions_saved = 0
+        self._sessions_cancelled = 0
+        self._events_captured = 0
+        self._events_redacted = 0
+        self._events_dropped_cap = 0
+        self._queue_drops = 0
+        self._worker_errors = 0
+        self._keyframes_captured = 0
+        self._typing_flushes = 0
+        self._hwnd_switch_flushes = 0
+        self._tab_flushes = 0
+        self._gemini_refinements = 0
+        self._gemini_refinement_fallbacks = 0
+        self._last_compile_ms = 0.0
+        self._last_error = ""
+
+        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=_MAX_QUEUE_SIZE)
         self._worker: threading.Thread | None = None
 
     @property
@@ -643,6 +759,8 @@ class DemoRecorder:
                     "task_name": self._task_name,
                 }
             self._recording = True
+            self._cancel_requested = False
+            self._sessions_started += 1
             self._session_id = f"demo_{uuid.uuid4().hex[:10]}"
             self._task_name = clean_name
             self._trigger_phrases = [t.strip()[:80] for t in (trigger_phrases or []) if t and t.strip()][:10]
@@ -654,8 +772,9 @@ class DemoRecorder:
             self._held_modifiers.clear()
             self._typing_chars.clear()
             self._typing_ctx.clear()
+            self._typing_hwnd = 0
             self._typing_last_ts = 0.0
-            self._queue = queue.Queue(maxsize=512)
+            self._queue = queue.Queue(maxsize=_MAX_QUEUE_SIZE)
             self._worker = threading.Thread(target=self._worker_loop, name="demo-recorder-worker", daemon=True)
             self._worker.start()
 
@@ -675,22 +794,31 @@ class DemoRecorder:
             if not self._recording:
                 return {"ok": False, "error": "Teach Mode is not currently recording."}
             self._narrations.append(clean)
-        return {"ok": True, "narration_count": len(self._narrations)}
+            count = len(self._narrations)
+        return {"ok": True, "narration_count": count}
 
     def on_raw_input(self, event: dict[str, Any]) -> None:
         """Non-blocking hook callback invoked by ``InputArbiter`` on physical clicks/keys."""
+        if not self._recording:
+            return
         try:
             self._queue.put_nowait(event)
         except queue.Full:
-            pass
+            with self._lock:
+                self._queue_drops += 1
 
     def record_synthetic_event(self, event: RecordedDemoEvent) -> None:
         """Append a pre-enriched event (useful for browser-extension DOM events and tests)."""
         with self._lock:
             if not self._recording:
                 return
-            if len(self._events) < 60:
+            if event.redacted or event.kind == "redacted":
+                self._append_redacted_locked(event.process_name)
+            elif len(self._events) < _MAX_RECORDED_EVENTS:
                 self._events.append(event)
+                self._events_captured += 1
+            else:
+                self._events_dropped_cap += 1
         self._emit_update("step", self.status())
 
     def status(self) -> dict[str, Any]:
@@ -706,6 +834,67 @@ class DemoRecorder:
                 "recent_steps": [e.to_summary_dict() for e in self._events[-6:]],
             }
 
+    def debug_snapshot(self) -> dict[str, Any]:
+        """Return privacy-safe testing-mode telemetry (zero raw text, URLs, or secrets)."""
+        with self._lock:
+            return {
+                "recording": self._recording,
+                "session_id": self._session_id,
+                "active_events": len(self._events),
+                "active_keyframes": len(self._keyframes),
+                "typing_buffer_len": len(self._typing_chars),
+                "queue_depth": self._queue.qsize(),
+                "sessions_started": self._sessions_started,
+                "sessions_saved": self._sessions_saved,
+                "sessions_cancelled": self._sessions_cancelled,
+                "events_captured": self._events_captured,
+                "events_redacted": self._events_redacted,
+                "events_dropped_cap": self._events_dropped_cap,
+                "queue_drops": self._queue_drops,
+                "worker_errors": self._worker_errors,
+                "keyframes_captured": self._keyframes_captured,
+                "typing_flushes": self._typing_flushes,
+                "hwnd_switch_flushes": self._hwnd_switch_flushes,
+                "tab_flushes": self._tab_flushes,
+                "gemini_refinements": self._gemini_refinements,
+                "gemini_refinement_fallbacks": self._gemini_refinement_fallbacks,
+                "last_compile_ms": round(self._last_compile_ms, 2),
+                "last_error": self._last_error,
+            }
+
+    def format_debug_report(self) -> str:
+        """Render a compact one-line human-readable telemetry summary for diagnostics."""
+        snap = self.debug_snapshot()
+        return (
+            f"DemoRecorder[rec={snap['recording']} sess={snap['sessions_started']}/{snap['sessions_saved']}saved/"
+            f"{snap['sessions_cancelled']}cancel ev={snap['events_captured']} redact={snap['events_redacted']} "
+            f"qdrop={snap['queue_drops']} capdrop={snap['events_dropped_cap']} kf={snap['keyframes_captured']} "
+            f"flush={snap['typing_flushes']}(tab={snap['tab_flushes']},hwnd={snap['hwnd_switch_flushes']}) "
+            f"gemini={snap['gemini_refinements']}(fb={snap['gemini_refinement_fallbacks']}) "
+            f"compile_ms={snap['last_compile_ms']}]"
+        )
+
+    def _enqueue_sentinel(self, *, drain_first: bool) -> None:
+        if drain_first:
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                with self._lock:
+                    self._queue_drops += 1
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+
     def cancel(self) -> dict[str, Any]:
         """Abort the active Teach Mode recording without saving anything."""
         if self._arbiter is not None and hasattr(self._arbiter, "set_input_observer"):
@@ -714,15 +903,18 @@ class DemoRecorder:
         with self._lock:
             was = self._recording
             self._recording = False
+            self._cancel_requested = True
+            if was:
+                self._sessions_cancelled += 1
             self._events.clear()
             self._keyframes.clear()
             self._typing_chars.clear()
+            self._typing_ctx.clear()
+            self._typing_hwnd = 0
+            self._held_modifiers.clear()
             worker = self._worker
             self._worker = None
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
+        self._enqueue_sentinel(drain_first=True)
         if worker is not None and worker.is_alive():
             worker.join(timeout=1.5)
         snap = self.status()
@@ -749,13 +941,11 @@ class DemoRecorder:
             self._recording = False
             worker = self._worker
             self._worker = None
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
+        self._enqueue_sentinel(drain_first=False)
         if worker is not None and worker.is_alive():
             worker.join(timeout=2.5)
 
+        t_compile0 = time.perf_counter()
         with self._lock:
             self._flush_typing_locked(press_enter=False)
             final_name = scrub_sensitive_text(task_name or self._task_name or "Taught Task", max_len=80) or "Taught Task"
@@ -772,29 +962,49 @@ class DemoRecorder:
             trigger_phrases=triggers_copy,
             auto_parameterize=auto_parameterize,
         )
+        compiled_req = base_req
         if compiler_fn is not None:
-            compiled_req = compiler_fn(
-                base_request=base_req,
-                events=events_copy,
-                narration=narration_text,
-                api_key=api_key or "",
-                keyframes_png=keyframes_copy,
-            )
+            try:
+                compiled_req = compiler_fn(
+                    base_request=base_req,
+                    events=events_copy,
+                    narration=narration_text,
+                    api_key=api_key or "",
+                    keyframes_png=keyframes_copy,
+                )
+            except Exception as exc:
+                err_msg = scrub_sensitive_text(str(exc), max_len=160)
+                logger.warning("demo_recorder: custom compiler_fn failed, using deterministic plan: %s", err_msg)
+                with self._lock:
+                    self._gemini_refinement_fallbacks += 1
+                    self._last_error = err_msg
+                compiled_req = base_req
         elif api_key and api_key.strip():
-            compiled_req = refine_demo_with_gemini(
+            refined = refine_demo_with_gemini(
                 base_request=base_req,
                 events=events_copy,
                 narration=narration_text,
                 api_key=api_key,
                 keyframes_png=keyframes_copy,
             )
-        else:
-            compiled_req = base_req
+            with self._lock:
+                if refined is base_req:
+                    self._gemini_refinement_fallbacks += 1
+                else:
+                    self._gemini_refinements += 1
+            compiled_req = refined
 
+        compile_ms = (time.perf_counter() - t_compile0) * 1000.0
         saved_routine: Routine | None = None
         save_err: str | None = None
         if save:
             saved_routine, save_err = self._memory.upsert_routine(compiled_req)
+        with self._lock:
+            self._last_compile_ms = compile_ms
+            if saved_routine is not None:
+                self._sessions_saved += 1
+            elif save_err:
+                self._last_error = scrub_sensitive_text(save_err, max_len=160)
 
         out: dict[str, Any] = {
             "ok": saved_routine is not None if save else True,
@@ -827,6 +1037,8 @@ class DemoRecorder:
 
     def _worker_loop(self) -> None:
         while True:
+            if self._cancel_requested:
+                break
             try:
                 raw = self._queue.get(timeout=0.35)
             except queue.Empty:
@@ -836,17 +1048,44 @@ class DemoRecorder:
                     if not self._recording:
                         break
                 continue
-            if raw is None:
+            if raw is None or self._cancel_requested:
                 break
             try:
                 self._handle_raw_event(raw)
             except Exception as exc:
-                logger.warning("demo_recorder: failed to process raw event: %s", exc)
+                err_msg = scrub_sensitive_text(str(exc), max_len=160)
+                logger.warning("demo_recorder: failed to process raw event: %s", err_msg)
+                with self._lock:
+                    self._worker_errors += 1
+                    self._last_error = err_msg
                 continue
+
+    def _get_active_hwnd_safe(self) -> int:
+        try:
+            return int(self._controller._get_active_hwnd() or 0)
+        except Exception:
+            return 0
+
+    def _append_redacted_locked(self, process_name: str = "") -> None:
+        self._events_redacted += 1
+        if self._events and self._events[-1].kind == "redacted" and self._events[-1].process_name == process_name:
+            return
+        if len(self._events) < _MAX_RECORDED_EVENTS:
+            self._events.append(
+                RecordedDemoEvent(
+                    kind="redacted",
+                    timestamp_s=time.monotonic() - self._started_mono,
+                    process_name=process_name,
+                    redacted=True,
+                )
+            )
+        else:
+            self._events_dropped_cap += 1
 
     def _snapshot_window_context(self, x: int | None = None, y: int | None = None) -> dict[str, str]:
         """Inspect active window, UIA target, browser URL, and PrivacyShield block status."""
         ctx: dict[str, str] = {
+            "hwnd": "0",
             "process_name": "",
             "window_title": "",
             "exe_path": "",
@@ -858,7 +1097,8 @@ class DemoRecorder:
             "blocked": "",
         }
         try:
-            hwnd = int(self._controller._get_active_hwnd() or 0)
+            hwnd = self._get_active_hwnd_safe()
+            ctx["hwnd"] = str(hwnd)
             title = str(self._controller._get_window_title(hwnd) or "") if hwnd else ""
             proc = ""
             pid = 0
@@ -886,7 +1126,9 @@ class DemoRecorder:
                         ctx["blocked"] = "privacy_window"
                         return ctx
             except Exception as exc:
-                logger.warning("demo_recorder: privacy window check failed: %s", exc)
+                logger.warning("demo_recorder: privacy window check failed (failing closed): %s", exc)
+                ctx["blocked"] = "privacy_check_error"
+                return ctx
 
         # Active browser URL via Companion Extension when available
         if ctx["process_name"].lower() in _BROWSER_PROCS and self._browser_ext is not None and self._browser_ext.is_connected:
@@ -898,8 +1140,13 @@ class DemoRecorder:
                     if active_tab and active_tab.get("url"):
                         url_str = str(active_tab["url"])
                         if self._privacy is not None and hasattr(self._privacy, "is_url_blocked"):
-                            url_res = self._privacy.is_url_blocked(url_str)
-                            url_blocked = bool(url_res[0]) if isinstance(url_res, tuple) else bool(url_res)
+                            try:
+                                url_res = self._privacy.is_url_blocked(url_str)
+                                url_blocked = bool(url_res[0]) if isinstance(url_res, tuple) else bool(url_res)
+                            except Exception as exc:
+                                logger.warning("demo_recorder: privacy URL check failed (failing closed): %s", exc)
+                                ctx["blocked"] = "privacy_check_error"
+                                return ctx
                             if url_blocked:
                                 ctx["blocked"] = "privacy_url"
                                 return ctx
@@ -929,7 +1176,7 @@ class DemoRecorder:
     def _capture_keyframe_if_due(self) -> None:
         now = time.monotonic()
         with self._lock:
-            if len(self._keyframes) >= 6 or (now - self._last_keyframe_mono) < 1.5:
+            if len(self._keyframes) >= _MAX_KEYFRAMES or (now - self._last_keyframe_mono) < 1.5:
                 return
             self._last_keyframe_mono = now
         try:
@@ -942,8 +1189,9 @@ class DemoRecorder:
                     png_bytes = b""
                 if png_bytes:
                     with self._lock:
-                        if len(self._keyframes) < 6:
+                        if len(self._keyframes) < _MAX_KEYFRAMES:
                             self._keyframes.append(png_bytes)
+                            self._keyframes_captured += 1
         except Exception as exc:
             logger.warning("demo_recorder: keyframe capture failed: %s", exc)
 
@@ -954,19 +1202,14 @@ class DemoRecorder:
         self._typing_chars.clear()
         ctx = dict(self._typing_ctx)
         self._typing_ctx.clear()
+        self._typing_hwnd = 0
+        self._typing_flushes += 1
         if not text.strip():
             return
         if ctx.get("blocked") or detect_secret_reason(text):
-            self._events.append(
-                RecordedDemoEvent(
-                    kind="redacted",
-                    timestamp_s=time.monotonic() - self._started_mono,
-                    process_name=ctx.get("process_name", ""),
-                    redacted=True,
-                )
-            )
+            self._append_redacted_locked(ctx.get("process_name", ""))
             return
-        if len(self._events) < 60:
+        if len(self._events) < _MAX_RECORDED_EVENTS:
             self._events.append(
                 RecordedDemoEvent(
                     kind="type_text",
@@ -983,6 +1226,9 @@ class DemoRecorder:
                     press_enter=press_enter,
                 )
             )
+            self._events_captured += 1
+        else:
+            self._events_dropped_cap += 1
 
     def _handle_raw_event(self, raw: dict[str, Any]) -> None:
         kind = str(raw.get("kind") or "")
@@ -994,15 +1240,8 @@ class DemoRecorder:
             with self._lock:
                 self._flush_typing_locked(press_enter=False)
                 if ctx.get("blocked"):
-                    self._events.append(
-                        RecordedDemoEvent(
-                            kind="redacted",
-                            timestamp_s=time.monotonic() - self._started_mono,
-                            process_name=ctx.get("process_name", ""),
-                            redacted=True,
-                        )
-                    )
-                elif len(self._events) < 60:
+                    self._append_redacted_locked(ctx.get("process_name", ""))
+                elif len(self._events) < _MAX_RECORDED_EVENTS:
                     self._events.append(
                         RecordedDemoEvent(
                             kind="click",
@@ -1019,6 +1258,9 @@ class DemoRecorder:
                             y=y,
                         )
                     )
+                    self._events_captured += 1
+                else:
+                    self._events_dropped_cap += 1
             if not ctx.get("blocked"):
                 self._capture_keyframe_if_due()
             self._emit_update("step", self.status())
@@ -1051,7 +1293,9 @@ class DemoRecorder:
                 ctx = self._snapshot_window_context()
                 with self._lock:
                     self._flush_typing_locked(press_enter=False)
-                    if not ctx.get("blocked") and len(self._events) < 60:
+                    if ctx.get("blocked"):
+                        self._append_redacted_locked(ctx.get("process_name", ""))
+                    elif len(self._events) < _MAX_RECORDED_EVENTS:
                         self._events.append(
                             RecordedDemoEvent(
                                 kind="hotkey",
@@ -1063,10 +1307,27 @@ class DemoRecorder:
                                 keys=keys,
                             )
                         )
+                        self._events_captured += 1
+                    else:
+                        self._events_dropped_cap += 1
                 self._emit_update("step", self.status())
                 return
 
-            # Enter / Tab flush the active typing burst
+            # Tab flushes the active typing burst so focus moving to a password field
+            # always re-snapshots PrivacyShield & UIA context on the next keystroke.
+            if vk == 0x09:  # Tab
+                with self._lock:
+                    had_chars = bool(self._typing_chars)
+                    self._flush_typing_locked(press_enter=False)
+                    self._typing_ctx.clear()
+                    self._typing_hwnd = 0
+                    if had_chars:
+                        self._tab_flushes += 1
+                if had_chars:
+                    self._emit_update("step", self.status())
+                return
+
+            # Enter flushes the active typing burst
             if vk == 0x0D:  # Enter
                 with self._lock:
                     had_chars = bool(self._typing_chars)
@@ -1074,7 +1335,9 @@ class DemoRecorder:
                 if not had_chars:
                     ctx = self._snapshot_window_context()
                     with self._lock:
-                        if not ctx.get("blocked") and len(self._events) < 60:
+                        if ctx.get("blocked"):
+                            self._append_redacted_locked(ctx.get("process_name", ""))
+                        elif len(self._events) < _MAX_RECORDED_EVENTS:
                             self._events.append(
                                 RecordedDemoEvent(
                                     kind="hotkey",
@@ -1084,6 +1347,9 @@ class DemoRecorder:
                                     keys=["enter"],
                                 )
                             )
+                            self._events_captured += 1
+                        else:
+                            self._events_dropped_cap += 1
                 self._emit_update("step", self.status())
                 return
 
@@ -1096,15 +1362,21 @@ class DemoRecorder:
 
             ch = vk_to_printable_char(vk, shift=("shift" in mods))
             if ch is not None:
+                cur_hwnd = self._get_active_hwnd_safe()
                 need_ctx = False
                 with self._lock:
+                    if self._typing_chars and cur_hwnd and self._typing_hwnd and cur_hwnd != self._typing_hwnd:
+                        self._flush_typing_locked(press_enter=False)
+                        self._hwnd_switch_flushes += 1
                     if not self._typing_chars:
                         need_ctx = True
                 ctx = self._snapshot_window_context() if need_ctx else None
                 with self._lock:
                     if ctx is not None:
                         self._typing_ctx = ctx
+                        self._typing_hwnd = int(ctx.get("hwnd") or cur_hwnd or 0)
                     if self._typing_ctx.get("blocked"):
+                        self._append_redacted_locked(self._typing_ctx.get("process_name", ""))
                         return
                     if len(self._typing_chars) < 400:
                         self._typing_chars.append(ch)
