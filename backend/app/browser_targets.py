@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+MAX_FILL_LENGTH = 2000
 
 
 class ClickFocusSelectAction(BaseModel):
@@ -22,7 +23,14 @@ class FillAction(BaseModel):
 
     op: Literal["fill"]
     target_id: str = Field(pattern=ID_PATTERN)
-    value: str = Field(min_length=1, max_length=2000)
+    value: str = Field(min_length=1, max_length=MAX_FILL_LENGTH)
+
+    @field_validator("value")
+    @classmethod
+    def _reject_nul_bytes(cls, v: str) -> str:
+        if "\x00" in v:
+            raise ValueError("Fill value must not contain NUL bytes.")
+        return v
 
 
 class WaitForAction(BaseModel):
