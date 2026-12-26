@@ -182,7 +182,7 @@ def parse_gc_response(
         calls = []
         diagnostic = ProviderDiagnostic(
             stage="predict",
-            error_code="finish_max_tokens",
+            error_code="truncated_output",
             safe_message="Provider response truncated at MAX_TOKENS; tool calls withheld.",
         )
     elif any(marker in fr_norm for marker in _BLOCKED_FINISH_MARKERS):

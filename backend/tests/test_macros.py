@@ -149,8 +149,8 @@ def test_validate_desktop_action_nan_wait_nul_text_literal_plus_and_telemetry() 
     rect = RectPx(0, 0, 1920, 1080)
 
     # Literal `+` chord and tuple + windows alias
-    assert validate_desktop_action("hotkey", {"keys": "ctrl++"}, rect).keys == ("ctrl", "+")
-    assert validate_desktop_action("hotkey", {"keys": "+"}, rect).keys == ("+",)
+    assert validate_desktop_action("hotkey", {"keys": "ctrl++"}, rect).keys == ("ctrl", "plus")
+    assert validate_desktop_action("hotkey", {"keys": "+"}, rect).keys == ("plus",)
     assert validate_desktop_action("hotkey", {"keys": ("windows", "l")}, rect).keys == ("win", "l")
 
     # Reject NaN/inf wait, NUL-byte text, non-str button/direction/name
