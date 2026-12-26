@@ -11,7 +11,8 @@ Supports:
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
+import logging
+import os
 import threading
 import time
 from typing import Any
@@ -19,16 +20,23 @@ from typing import Any
 from .desktop_session import attach_thread_to_input_desktop
 from .schemas import MonitorInfo
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-user32.FindWindowW.restype = wintypes.HWND
-user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
-user32.FindWindowExW.restype = wintypes.HWND
-WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
-user32.EnumChildWindows.restype = wintypes.BOOL
-user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetClassNameW.restype = ctypes.c_int
+logger = logging.getLogger(__name__)
+
+user32: Any = None
+WNDENUMPROC: Any = None
+if os.name == "nt":
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumChildWindows.restype = wintypes.BOOL
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
 
 INTERACTIVE_CONTROL_TYPES: dict[int, str] = {
     50000: "button",
@@ -73,7 +81,38 @@ class UIAutomationEngine:
     def __init__(self) -> None:
         self._local = threading.local()
         self._mod_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
         self._uia_mod: Any = None
+        self._stats: dict[str, int] = {
+            "inspect_calls": 0,
+            "cache_request_hits": 0,
+            "cache_request_fallbacks": 0,
+            "activate_calls": 0,
+            "set_value_calls": 0,
+            "password_scans": 0,
+            "private_window_checks": 0,
+            "com_errors": 0,
+        }
+
+    def debug_snapshot(self) -> dict[str, Any]:
+        """Return privacy-safe UIA COM usage counters for testing-mode diagnostics."""
+        with self._stats_lock:
+            return {"stats": dict(self._stats)}
+
+    def format_debug_report(self) -> str:
+        """Return a compact single-line testing-mode summary."""
+        s = self.debug_snapshot()["stats"]
+        return (
+            f"UIAutomationEngine inspect={s['inspect_calls']} "
+            f"cache_req={s['cache_request_hits']}h/{s['cache_request_fallbacks']}fb "
+            f"activate={s['activate_calls']} set_val={s['set_value_calls']} "
+            f"pw_scans={s['password_scans']} priv_checks={s['private_window_checks']} "
+            f"com_err={s['com_errors']}"
+        )
+
+    def _bump(self, key: str, delta: int = 1) -> None:
+        with self._stats_lock:
+            self._stats[key] = self._stats.get(key, 0) + delta
 
     def _get_uia(self) -> tuple[Any, Any]:
         import comtypes
@@ -96,18 +135,33 @@ class UIAutomationEngine:
             self._local.uia = uia
         return self._uia_mod, uia
 
+    def _get_cached_com_obj(self, uia: Any, slot: str, factory: Any) -> Any:
+        """Cache per-thread COM helper objects keyed by `id(uia)` to eliminate repeat allocations."""
+        cache = getattr(self._local, "com_cache", None)
+        if cache is None or cache.get("_uia_id") != id(uia):
+            cache = {"_uia_id": id(uia)}
+            self._local.com_cache = cache
+        obj = cache.get(slot)
+        if obj is None:
+            obj = factory()
+            cache[slot] = obj
+        return obj
+
     def _build_interactive_condition(self, uia: Any) -> Any:
-        type_conds = [
-            uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, ct_id)
-            for ct_id in INTERACTIVE_CONTROL_TYPES
-            if ct_id != 50025
-        ]
-        combined = type_conds[0]
-        for cond in type_conds[1:]:
-            combined = uia.CreateOrCondition(combined, cond)
-        onscreen = uia.CreatePropertyCondition(UIA_IS_OFFSCREEN_PROPERTY_ID, False)
-        enabled = uia.CreatePropertyCondition(UIA_IS_ENABLED_PROPERTY_ID, True)
-        return uia.CreateAndCondition(uia.CreateAndCondition(combined, onscreen), enabled)
+        def _create() -> Any:
+            type_conds = [
+                uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, ct_id)
+                for ct_id in INTERACTIVE_CONTROL_TYPES
+                if ct_id != 50025
+            ]
+            combined = type_conds[0]
+            for cond in type_conds[1:]:
+                combined = uia.CreateOrCondition(combined, cond)
+            onscreen = uia.CreatePropertyCondition(UIA_IS_OFFSCREEN_PROPERTY_ID, False)
+            enabled = uia.CreatePropertyCondition(UIA_IS_ENABLED_PROPERTY_ID, True)
+            return uia.CreateAndCondition(uia.CreateAndCondition(combined, onscreen), enabled)
+
+        return self._get_cached_com_obj(uia, "interactive_cond", _create)
 
     def _normalize_rect(
         self, rect: Any, monitor: MonitorInfo, allow_edge_margin: int = 12
@@ -131,14 +185,9 @@ class UIAutomationEngine:
         return cx, cy, nw, nh
 
     def get_taskbar_hwnds(self) -> list[int]:
-        """Return Win32 + Windows 11 XAML Island bridge handles for all taskbars.
-
-        Why:
-            On Windows 11, Start, Search, pinned/running app icons, and System Tray
-            buttons live inside `Windows.UI.Composition.DesktopWindowContentBridge`
-            child windows under `Shell_TrayWnd`. Including those child bridges exposes
-            every clickable taskbar item via UI Automation.
-        """
+        """Return Win32 + Windows 11 XAML Island bridge handles for all taskbars."""
+        if user32 is None or WNDENUMPROC is None:
+            return []
         attach_thread_to_input_desktop()
         roots: list[int] = []
         primary = user32.FindWindowW("Shell_TrayWnd", None)
@@ -171,6 +220,8 @@ class UIAutomationEngine:
 
     def get_desktop_hwnd(self) -> int | None:
         """Return the Windows desktop icon container HWND (`Progman` / `WorkerW`)."""
+        if user32 is None:
+            return None
         attach_thread_to_input_desktop()
         progman = user32.FindWindowW("Progman", None)
         if progman:
@@ -232,12 +283,18 @@ class UIAutomationEngine:
 
     def read_named_control(self, hwnd: int, automation_id: str) -> str | None:
         """Read the exact accessibility identifier in one specified window."""
+        aid = (automation_id or "").strip()
+        if not hwnd or not aid:
+            return None
         try:
             _mod, uia = self._get_uia()
             root = uia.ElementFromHandle(hwnd)
-            match = root.FindFirst(TREE_SCOPE_DESCENDANTS, uia.CreatePropertyCondition(30011, automation_id))
+            if not root:
+                return None
+            match = root.FindFirst(TREE_SCOPE_DESCENDANTS, uia.CreatePropertyCondition(UIA_AUTOMATION_ID_PROPERTY_ID, aid))
             return str(match.CurrentName or "") if match else None
         except Exception:
+            self._bump("com_errors")
             return None
 
     def focus_window_editor(self, hwnd: int, process_id: int) -> bool:
@@ -507,9 +564,12 @@ class UIAutomationEngine:
         transparently falling back to `FindAll` if the COM provider rejects caching.
         """
         started = time.perf_counter()
+        self._bump("inspect_calls")
         _mod, uia = self._get_uia()
         cond = self._build_interactive_condition(uia)
         needle = filter_query.strip().lower() if filter_query else None
+        cap_elements = max(1, int(max_elements))
+        safe_deadline_ms = max(25.0, float(deadline_ms))
         results: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str, int, int]] = set()
         pattern_specs = (
@@ -521,7 +581,7 @@ class UIAutomationEngine:
         )
 
         for source_label, hwnd in hwnds:
-            if not hwnd or (time.perf_counter() - started) * 1000.0 > deadline_ms:
+            if not hwnd or (time.perf_counter() - started) * 1000.0 > safe_deadline_ms:
                 break
             use_cache = False
             collection = None
@@ -533,17 +593,21 @@ class UIAutomationEngine:
                     cache_req = self._build_cache_request(uia, include_metadata=include_metadata)
                     collection = root.FindAllBuildCache(TREE_SCOPE_DESCENDANTS, cond, cache_req)
                     use_cache = collection is not None
+                    if use_cache:
+                        self._bump("cache_request_hits")
                 except Exception:
+                    self._bump("cache_request_fallbacks")
                     collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond)
                     use_cache = False
             except Exception:
+                self._bump("com_errors")
                 continue
             if not collection:
                 continue
 
             total = min(int(collection.Length), 350)
             for idx in range(total):
-                if (time.perf_counter() - started) * 1000.0 > deadline_ms:
+                if (time.perf_counter() - started) * 1000.0 > safe_deadline_ms:
                     break
                 try:
                     el = collection.GetElement(idx)
@@ -604,7 +668,7 @@ class UIAutomationEngine:
                         if pats:
                             entry["patterns"] = pats
                     results.append(entry)
-                    if len(results) >= max_elements:
+                    if len(results) >= cap_elements:
                         return results
                 except Exception:
                     continue
@@ -620,9 +684,12 @@ class UIAutomationEngine:
         prefer_direct_invoke: bool = True,
     ) -> dict[str, Any] | None:
         """Locate a control across one or more HWNDs (window, taskbar, desktop) and activate it."""
+        needle = (name_query or "").strip().lower()
+        if not needle:
+            return None
+        self._bump("activate_calls")
         mod, uia = self._get_uia()
         cond = self._build_interactive_condition(uia)
-        needle = name_query.strip().lower()
         ct_filter = control_type.strip().lower() if control_type else None
         exact_match: Any = None
         partial_match: Any = None
@@ -717,10 +784,17 @@ class UIAutomationEngine:
         monitor: MonitorInfo | None = None,
     ) -> dict[str, Any] | None:
         """Set text directly on an input/combobox via UIA `ValuePattern.SetValue` (<15ms, zero click race)."""
+        if "\x00" in value:
+            raise ValueError("Value must not contain NUL bytes.")
+        needle = (name_query or "").strip().lower()
+        aid_raw = (automation_id or "").strip()
+        aid_needle = aid_raw.lower()
+        if not needle and not aid_needle:
+            return None
+
+        self._bump("set_value_calls")
         mod, uia = self._get_uia()
         cond = self._build_interactive_condition(uia)
-        needle = name_query.strip().lower()
-        aid_needle = (automation_id or "").strip().lower()
         exact_match: Any = None
         partial_match: Any = None
 
@@ -729,8 +803,25 @@ class UIAutomationEngine:
                 continue
             try:
                 root = uia.ElementFromHandle(hwnd)
-                collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond) if root else None
+                if not root:
+                    continue
+                # Fast path: O(1) targeted lookup when caller provides exact AutomationId
+                if aid_raw:
+                    try:
+                        direct = root.FindFirst(
+                            TREE_SCOPE_DESCENDANTS,
+                            uia.CreatePropertyCondition(UIA_AUTOMATION_ID_PROPERTY_ID, aid_raw),
+                        )
+                        if direct and getattr(direct, "CurrentIsEnabled", True) and not getattr(direct, "CurrentIsOffscreen", False):
+                            d_name = (getattr(direct, "CurrentName", "") or "").strip()
+                            d_type = INTERACTIVE_CONTROL_TYPES.get(int(direct.CurrentControlType), "control")
+                            exact_match = (direct, d_name or aid_raw, d_type, source_label)
+                            break
+                    except Exception:
+                        pass
+                collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond)
             except Exception:
+                self._bump("com_errors")
                 continue
             if not collection:
                 continue
@@ -745,7 +836,7 @@ class UIAutomationEngine:
                     if aid_needle and el_aid.lower() == aid_needle:
                         exact_match = (el, raw_name or el_aid, el_type, source_label)
                         break
-                    if not raw_name:
+                    if not raw_name or not needle:
                         continue
                     low = raw_name.lower()
                     if low == needle:
@@ -768,19 +859,25 @@ class UIAutomationEngine:
         cy_px = int(round((int(rect.top) + int(rect.bottom)) / 2.0))
         set_ok = False
         readback = ""
+        is_pw = False
         try:
+            is_pw = bool(getattr(el, "CurrentIsPassword", False))
             raw_pat = el.GetCurrentPattern(UIA_VALUE_PATTERN_ID)
             iface = getattr(mod, "IUIAutomationValuePattern", None)
             if raw_pat and iface is not None:
                 pat = raw_pat.QueryInterface(iface)
-                try:
-                    el.SetFocus()
-                except Exception:
-                    pass
-                pat.SetValue(value)
-                readback = str(getattr(pat, "CurrentValue", "") or "")
-                set_ok = True
+                if getattr(pat, "CurrentIsReadOnly", False) is True:
+                    set_ok = False
+                else:
+                    try:
+                        el.SetFocus()
+                    except Exception:
+                        pass
+                    pat.SetValue(value)
+                    readback = str(getattr(pat, "CurrentValue", "") or "")
+                    set_ok = True
         except Exception:
+            self._bump("com_errors")
             set_ok = False
 
         norm_x = norm_y = None
@@ -788,10 +885,11 @@ class UIAutomationEngine:
             norm_x = max(0, min(1000, int(round(((cx_px - monitor.left) / max(1, monitor.width)) * 1000))))
             norm_y = max(0, min(1000, int(round(((cy_px - monitor.top) / max(1, monitor.height)) * 1000))))
 
+        verified = set_ok and (is_pw or value == "" or value in readback)
         return {
             "found": True,
             "value_set": set_ok,
-            "verified": set_ok and (not readback or value in readback),
+            "verified": verified,
             "name": el_name,
             "type": el_type,
             "source": source_label,
@@ -815,15 +913,35 @@ class UIAutomationEngine:
         """
         if not hwnd:
             return []
+        self._bump("password_scans")
         try:
             _mod, uia = self._get_uia()
             root = uia.ElementFromHandle(hwnd)
             if not root:
                 return []
-            is_pw = uia.CreatePropertyCondition(UIA_IS_PASSWORD_PROPERTY_ID, True)
-            onscreen = uia.CreatePropertyCondition(UIA_IS_OFFSCREEN_PROPERTY_ID, False)
-            cond = uia.CreateAndCondition(is_pw, onscreen)
-            collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond)
+            cond = self._get_cached_com_obj(
+                uia,
+                "pw_cond",
+                lambda: uia.CreateAndCondition(
+                    uia.CreatePropertyCondition(UIA_IS_PASSWORD_PROPERTY_ID, True),
+                    uia.CreatePropertyCondition(UIA_IS_OFFSCREEN_PROPERTY_ID, False),
+                ),
+            )
+            use_cache = False
+            collection = None
+            try:
+                rect_req = self._get_cached_com_obj(
+                    uia,
+                    "pw_rect_req",
+                    lambda: (lambda r: (r.AddProperty(UIA_BOUNDING_RECTANGLE_PROPERTY_ID), r)[1])(
+                        uia.CreateCacheRequest()
+                    ),
+                )
+                collection = root.FindAllBuildCache(TREE_SCOPE_DESCENDANTS, cond, rect_req)
+                use_cache = collection is not None
+            except Exception:
+                collection = root.FindAll(TREE_SCOPE_DESCENDANTS, cond)
+                use_cache = False
             if not collection:
                 return []
             mon_r = monitor.left + monitor.width
@@ -833,7 +951,7 @@ class UIAutomationEngine:
             for idx in range(total):
                 try:
                     el = collection.GetElement(idx)
-                    r = el.CurrentBoundingRectangle
+                    r = el.CachedBoundingRectangle if use_cache else el.CurrentBoundingRectangle
                     left = max(monitor.left, int(r.left) - 4)
                     top = max(monitor.top, int(r.top) - 4)
                     right = min(mon_r, int(r.right) + 4)
@@ -844,12 +962,14 @@ class UIAutomationEngine:
                     continue
             return rects
         except Exception:
+            self._bump("com_errors")
             return []
 
     def is_private_browser_window(self, hwnd: int) -> bool:
-        """Detect Incognito/InPrivate browser windows via UIA even when Win32 titles omit the badge."""
+        """Detect Incognito/InPrivate browser windows via a single combined UIA COM query."""
         if not hwnd:
             return False
+        self._bump("private_window_checks")
         try:
             _mod, uia = self._get_uia()
             root = uia.ElementFromHandle(hwnd)
@@ -858,12 +978,18 @@ class UIAutomationEngine:
             root_name = str(getattr(root, "CurrentName", "") or "").lower()
             if any(tok in root_name for tok in ("incognito", "inprivate", "private browsing")):
                 return True
-            onscreen = uia.CreatePropertyCondition(UIA_IS_OFFSCREEN_PROPERTY_ID, False)
-            for badge_name in ("Incognito", "InPrivate"):
-                name_cond = uia.CreatePropertyCondition(UIA_NAME_PROPERTY_ID, badge_name)
-                cond = uia.CreateAndCondition(name_cond, onscreen)
-                if root.FindFirst(TREE_SCOPE_DESCENDANTS, cond):
-                    return True
-            return False
+            cond = self._get_cached_com_obj(
+                uia,
+                "private_badge_cond",
+                lambda: uia.CreateAndCondition(
+                    uia.CreateOrCondition(
+                        uia.CreatePropertyCondition(UIA_NAME_PROPERTY_ID, "Incognito"),
+                        uia.CreatePropertyCondition(UIA_NAME_PROPERTY_ID, "InPrivate"),
+                    ),
+                    uia.CreatePropertyCondition(UIA_IS_OFFSCREEN_PROPERTY_ID, False),
+                ),
+            )
+            return bool(root.FindFirst(TREE_SCOPE_DESCENDANTS, cond))
         except Exception:
+            self._bump("com_errors")
             return False
