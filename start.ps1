@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    Launches (or cleanly restarts) the Gemini Live floating Pill desktop app.
+    Launches (or cleanly restarts) Voice-Controlled AI Assistant for Windows.
 .DESCRIPTION
-    Stops any older Gemini Live Pill / bridge instances from this project folder
+    Stops any older assistant or bridge instances from this project folder
     so GPUCache and port handles never collide, ensures dependencies and the UI
     bundle exist, and launches the Electron Pill cleanly with zero console noise.
 #>
@@ -74,8 +74,8 @@ if (-not (Test-Path $DistIndex) -or ($CurrentHash -ne $SavedHash)) {
 }
 
 # 3. Launch Electron Pill detached cleanly (suppresses noisy Chromium GPU stderr in terminal)
-$NullOut = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "gemini-live-pill.out.log")
-$NullErr = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "gemini-live-pill.err.log")
+$NullOut = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "voice-controlled-ai-assistant-for-windows.out.log")
+$NullErr = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "voice-controlled-ai-assistant-for-windows.err.log")
 Start-Process -FilePath $ElectronExe `
     -ArgumentList "." `
     -WorkingDirectory $FrontendDir `
@@ -83,5 +83,5 @@ Start-Process -FilePath $ElectronExe `
     -RedirectStandardError $NullErr `
     -WindowStyle Hidden
 
-Write-Host "Gemini Live Pill launched (v1.14.0 · Deep Think Worker & Redesigned Dashboard)." -ForegroundColor Green
+Write-Host "Voice-Controlled AI Assistant for Windows launched (v1.14.0 · Deep Think Worker & Redesigned Dashboard)." -ForegroundColor Green
 Write-Host "Hotkeys: Right Alt + , (PTT Hold) | Right Alt + . (Session) | Ctrl+Shift+Space (Mic) | Ctrl+Shift+L (Panel) | Ctrl+D (Voice/Text) | Esc x2 (Stop Task) | Ctrl+Alt+Bksp (Kill)" -ForegroundColor DarkGray

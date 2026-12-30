@@ -1,8 +1,8 @@
 ---
-description: Core repository rules for Gemini Live Windows Pill — mandatory Git version control, semantic tagging, pure-Gemini invariants, and verification gates.
+description: Core repository rules for Voice-Controlled AI Assistant for Windows — mandatory Git version control, semantic tagging, pure-Gemini invariants, and verification gates.
 ---
 
-# Gemini Live Windows Pill — Core Project Rules
+# Voice-Controlled AI Assistant for Windows — Core Project Rules
 
 ## 1. Mandatory Git Version Control & Semantic Tagging (NON-NEGOTIABLE)
 - **Branch Lifecycle Rule:** Always create a new branch for every task, complete and verify all work there, merge into `main`, then delete the merged branch (`git branch -d <branch>`). Never commit directly on `main`.

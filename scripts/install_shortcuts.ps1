@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Installs console-free Start Menu and Desktop shortcuts for Gemini Live Pill (v1.2.0).
+    Installs console-free Start Menu and Desktop shortcuts for Voice-Controlled AI Assistant for Windows (v1.2.0).
 .DESCRIPTION
-    Generates a crisp Pill `.ico` icon under `%LOCALAPPDATA%\GeminiLiveWindows\gemini-live-pill.ico`,
+    Generates a crisp Pill `.ico` icon under `%LOCALAPPDATA%\voice-controlled-ai-assistant-for-windows\assistant.ico`,
     ensures the frontend production bundle exists, and creates Windows `.lnk` shortcuts
     pointing directly to `electron.exe .` (zero PowerShell window flash).
 #>
@@ -17,8 +17,13 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $FrontendDir = Join-Path $Root "frontend"
 $ElectronExe = Join-Path $FrontendDir "node_modules\electron\dist\electron.exe"
-$AppDataDir = Join-Path $env:LOCALAPPDATA "GeminiLiveWindows"
-$IconPath = Join-Path $AppDataDir "gemini-live-pill.ico"
+$AppDataDir = Join-Path $env:LOCALAPPDATA "voice-controlled-ai-assistant-for-windows"
+# Match the bridge's profile choice so installing the icon cannot hide existing data.
+$LegacyDir = Join-Path $env:LOCALAPPDATA "GeminiLiveWindows"
+if (-not (Test-Path -LiteralPath $AppDataDir) -and (Test-Path -LiteralPath $LegacyDir -PathType Container)) {
+    $AppDataDir = $LegacyDir
+}
+$IconPath = Join-Path $AppDataDir "assistant.ico"
 
 if (-not (Test-Path $ElectronExe)) {
     throw "Electron runtime not found at $ElectronExe. Run .\start.ps1 once first to install dependencies."
@@ -70,26 +75,26 @@ $ShortcutArgs = if ($StartHidden) { ". --start-hidden" } else { "." }
 $WshShell = New-Object -ComObject WScript.Shell
 
 $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
-$StartMenuLnk = Join-Path $StartMenuDir "Gemini Live Pill.lnk"
+$StartMenuLnk = Join-Path $StartMenuDir "Voice-Controlled AI Assistant for Windows.lnk"
 $sc1 = $WshShell.CreateShortcut($StartMenuLnk)
 $sc1.TargetPath = $ElectronExe
 $sc1.Arguments = $ShortcutArgs
 $sc1.WorkingDirectory = $FrontendDir
 $sc1.IconLocation = "$IconPath,0"
-$sc1.Description = "Gemini Live Windows Pill (Voice + Computer Use)"
+$sc1.Description = "Voice-Controlled AI Assistant for Windows (Voice + Computer Use)"
 $sc1.Save()
 
 Write-Host "Installed Start Menu shortcut: $StartMenuLnk" -ForegroundColor Green
 
 if (-not $NoDesktop) {
     $DesktopDir = [Environment]::GetFolderPath("Desktop")
-    $DesktopLnk = Join-Path $DesktopDir "Gemini Live Pill.lnk"
+    $DesktopLnk = Join-Path $DesktopDir "Voice-Controlled AI Assistant for Windows.lnk"
     $sc2 = $WshShell.CreateShortcut($DesktopLnk)
     $sc2.TargetPath = $ElectronExe
     $sc2.Arguments = $ShortcutArgs
     $sc2.WorkingDirectory = $FrontendDir
     $sc2.IconLocation = "$IconPath,0"
-    $sc2.Description = "Gemini Live Windows Pill (Voice + Computer Use)"
+    $sc2.Description = "Voice-Controlled AI Assistant for Windows (Voice + Computer Use)"
     $sc2.Save()
     Write-Host "Installed Desktop shortcut:    $DesktopLnk" -ForegroundColor Green
 }

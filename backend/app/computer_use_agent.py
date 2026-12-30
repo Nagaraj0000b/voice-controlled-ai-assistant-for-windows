@@ -209,7 +209,7 @@ COMPUTER_USE_SYSTEM_INSTRUCTION = (
     "2. Inspect the screenshot and visible UIA controls carefully before acting — target the interior center of buttons, links, inputs, or menus.\n"
     "3. MEMORY, ERROR AVOIDANCE & SHORTCUTS: If <memory> includes [AVOID — LEARNED ERRORS], strictly obey them and never repeat listed dead-ends. If [VERIFIED PROCESS / PLAYBOOK] or App Card shortcuts match the goal, prefer those verified steps and shortcuts instead of blind clicking.\n"
     "4. SPEED: On stable screens/forms/dialogs, batch 1 to 4 sequential dependent actions in a single turn (e.g., click input + type text + press Enter) instead of spending one turn per micro-click.\n"
-    "5. Never click the small floating 'Gemini Live' pill bar at the top edge of the screen.\n"
+    "5. Never click the assistant's floating pill bar at the edge of the screen.\n"
     "6. If a choice is ambiguous, or login/CAPTCHA/payment/permission is required, stop and ask ONLY for the missing choice.\n"
     "7. Report only confirmed effects visible in the latest screenshot. Never claim success without visible confirmation."
 )
@@ -2047,7 +2047,7 @@ class ComputerUseAgent:
         --------
         - Prevents Computer Use from capturing an obscured desktop or unrelated app when
           the user asks to act on an app/browser that is currently minimized.
-        - Matches open windows (skipping the Gemini Live pill itself) when `goal` names an
+        - Matches open windows (skipping the assistant's own windows) when `goal` names an
           installed app alias, an open window's process stem, or a web/site target while a
           browser window is minimized.
         - Uses `_present_browser_window` for browser processes and `_force_foreground` for
@@ -2074,7 +2074,7 @@ class ComputerUseAgent:
                 return None
             valid_wins = [
                 w for w in wins
-                if isinstance(w, WindowInfo) and "gemini live" not in w.title.lower()
+                if isinstance(w, WindowInfo) and not Win32Controller._is_own_overlay_window(w.title)
             ]
             if not valid_wins:
                 return None

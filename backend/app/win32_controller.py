@@ -31,6 +31,7 @@ import winreg
 
 import psutil
 
+from . import OWN_WINDOW_TITLES
 from .app_catalog import (
     DiscoveredApp,
     detect_ambiguous_candidates,
@@ -1873,12 +1874,8 @@ class Win32Controller:
 
     @staticmethod
     def _is_own_overlay_window(title: str) -> bool:
-        """Return True for Gemini Live's own Electron Pill/Dashboard windows."""
-        return title.strip().lower() in {
-            "gemini live",
-            "gemini live pill",
-            "gemini live dashboard",
-        }
+        """Exclude the assistant's own windows from desktop automation."""
+        return title.strip().lower() in OWN_WINDOW_TITLES
 
     def _wait_for_browser_window(
         self,

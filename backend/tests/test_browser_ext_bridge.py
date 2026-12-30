@@ -966,11 +966,17 @@ def test_ensure_extension_tab_visible_retries_while_minimized_window_restores() 
 
 
 def test_launch_window_matches_ignores_own_overlay_windows() -> None:
-    """Gemini Live's own Pill/Dashboard windows must never be matched as the launched 'Gemini' app."""
+    """The assistant's windows must never match a request to launch an app."""
     from app.schemas import WindowInfo
     from app.win32_controller import Win32Controller
 
-    for title in ("Gemini Live", "Gemini Live Pill", "Gemini Live Dashboard"):
+    for title in (
+        "Voice-Controlled AI Assistant for Windows",
+        "Voice-Controlled AI Assistant for Windows Pill",
+        "Voice-Controlled AI Assistant for Windows Dashboard",
+        "Voice-Controlled AI Assistant for Windows Overlay",
+        "Gemini Live", "Gemini Live Pill", "Gemini Live Dashboard",
+    ):
         own_win = WindowInfo(
             hwnd=198492,
             title=title,
@@ -985,7 +991,7 @@ def test_launch_window_matches_ignores_own_overlay_windows() -> None:
             height=80,
         )
         assert Win32Controller._is_own_overlay_window(title) is True
-        assert Win32Controller._launch_window_matches(own_win, "Gemini", "Gemini") is False
+        assert Win32Controller._launch_window_matches(own_win, title, title) is False
 
 
 def test_resolve_app_executable_skips_cli_shims_for_bare_app_names() -> None:

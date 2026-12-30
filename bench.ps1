@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Runs the Gemini Live Windows Pill 10-task real benchmark suite (real10).
+    Runs the Voice-Controlled AI Assistant for Windows 10-task real benchmark suite (real10).
 .EXAMPLE
     .\bench.ps1
     .\bench.ps1 -Desktop

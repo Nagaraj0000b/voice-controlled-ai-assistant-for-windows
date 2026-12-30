@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -130,10 +131,11 @@ def test_privacy_domain_blocking_and_rest_round_trip() -> None:
             runtime.apply_preferences(runtime.memory.get_preferences())
 
 
-def test_dashboard_always_masked_from_agent_without_triggering_pause_or_badge() -> None:
-    """Gemini Live Dashboard stays capturable by OS tools but is always masked in agent frames."""
+@pytest.mark.parametrize("title", ["Voice-Controlled AI Assistant for Windows Dashboard", "Gemini Live Dashboard"])
+def test_dashboard_always_masked_from_agent_without_triggering_pause_or_badge(title: str) -> None:
+    """The dashboard stays capturable by OS tools but is always masked in agent frames."""
     fake_windows = [
-        (401, "electron.exe", "Gemini Live Dashboard", (540, 20, 990, 580), True),
+        (401, "electron.exe", title, (540, 20, 990, 580), True),
         (402, "notepad.exe", "notes.txt - Notepad", (0, 0, 500, 600), False),
     ]
 
@@ -165,7 +167,7 @@ def test_dashboard_always_masked_from_agent_without_triggering_pause_or_badge() 
         config=PrivacyShieldConfig(enabled=True, mask_password_fields=False),
         window_enumerator=lambda: [
             (403, "code.exe", "main.py - Visual Studio Code", (0, 0, 1000, 600), True),
-            (401, "electron.exe", "Gemini Live Dashboard", (540, 20, 990, 580), False),
+            (401, "electron.exe", title, (540, 20, 990, 580), False),
         ],
     )
     img3 = Image.new("RGB", (1000, 600), (180, 190, 200))

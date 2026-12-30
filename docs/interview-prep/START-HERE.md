@@ -1,4 +1,4 @@
-# Gemini Live Windows Pill · Interview tutor
+# Voice-Controlled AI Assistant for Windows · Interview tutor
 
 Open a new chat in this project and paste this one line.
 

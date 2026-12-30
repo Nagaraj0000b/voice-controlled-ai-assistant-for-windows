@@ -1,5 +1,5 @@
 /**
- * Electron main process for the Gemini Live floating Pill desktop app.
+ * Electron main process for Voice-Controlled AI Assistant for Windows.
  *
  * Architecture:
  * - Single-origin serving: spawns the local Python FastAPI/Win32 bridge hidden
@@ -20,6 +20,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const zlib = require('node:zlib');
 const { z } = require('zod');
+const { name: APP_SLUG, productName: APP_NAME } = require('../package.json');
 
 const net = require('node:net');
 const crypto = require('node:crypto');
@@ -31,9 +32,14 @@ try {
   liquidGlass = null;
 }
 
-// Dedicated userData path (keeps GPU shader disk cache enabled so Chromium avoids
-// recompiling shaders from scratch on every cold launch).
-app.setPath('userData', path.join(app.getPath('appData'), 'gemini-live-pill'));
+// Keep existing profiles in place so the rename preserves settings and saved credentials.
+function profileDir(base, legacyName) {
+  const current = path.join(base, APP_SLUG);
+  const legacy = path.join(base, legacyName);
+  return !fs.existsSync(current) && fs.statSync(legacy, { throwIfNoEntry: false })?.isDirectory()
+    ? legacy : current;
+}
+app.setPath('userData', profileDir(app.getPath('appData'), 'gemini-live-pill'));
 // Prevent Chromium from hijacking Windows SMTC / hardware media keys (play/pause/next/prev)
 app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling');
 // Prevent Chromium from throttling AudioWorklets when the Pill loses focus
@@ -44,12 +50,16 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 const MIN_BRIDGE_MAJOR = 1;
 const MIN_BRIDGE_MINOR = 9;
 
-/**
- * Return true when the running backend bridge reports a compatible 1.x version
- * (`>= 1.9.0`), preventing the dashboard from loading an older UI bundle.
- */
-function isCompatibleBridgeVersion(version) {
-  if (typeof version !== 'string') return false;
+// Older bridges do not mask the renamed dashboard during screen capture.
+const bridgeHealth = z.object({
+  service: z.literal(`${APP_SLUG}-bridge`),
+  version: z.string(),
+});
+
+function isCompatibleBridge(health) {
+  const result = bridgeHealth.safeParse(health);
+  if (!result.success) return false;
+  const { version } = result.data;
   const parts = version.trim().split('.').map((p) => Number.parseInt(p, 10));
   if (parts.length < 2 || parts.some((n) => Number.isNaN(n))) return false;
   return parts[0] === MIN_BRIDGE_MAJOR && parts[1] >= MIN_BRIDGE_MINOR;
@@ -62,7 +72,8 @@ const IS_DEV = process.env.NODE_ENV === 'development';
 const START_HIDDEN = process.argv.includes('--start-hidden');
 const FRONTEND_DIR = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const BACKEND_LOG_DIR = path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'GeminiLiveWindows', 'logs');
+const localData = process.env.LOCALAPPDATA || path.join(app.getPath('home'), 'AppData', 'Local');
+const BACKEND_LOG_DIR = path.join(profileDir(localData, 'GeminiLiveWindows'), 'logs');
 const BACKEND_LOG_PATH = path.join(BACKEND_LOG_DIR, 'backend.log');
 const LAST_CRASH_PATH = path.join(BACKEND_LOG_DIR, 'last_crash.md');
 const MAX_BACKEND_LOG_BYTES = 2 * 1024 * 1024;
@@ -154,7 +165,7 @@ function readBackendLogTail(maxLines = 80) {
 function buildElectronFallbackDebugMarkdown(headerNote = 'Local Python bridge unreachable — offline Electron fallback bundle.') {
   const tail = readBackendLogTail(80);
   const lines = [
-    '# Gemini Live Windows Pill — Offline Crash / Debug Log',
+    `# ${APP_NAME} — Offline Crash / Debug Log`,
     '',
     `> ${scrubElectronText(headerNote, 240)}`,
     '',
@@ -180,7 +191,7 @@ function buildElectronFallbackDebugMarkdown(headerNote = 'Local Python bridge un
 }
 
 /**
- * Persist a scrubbed crash snapshot to `%LOCALAPPDATA%\GeminiLiveWindows\logs\last_crash.md`.
+ * Persist a scrubbed crash snapshot to `%LOCALAPPDATA%\voice-controlled-ai-assistant-for-windows\logs\last_crash.md`.
  * @param {string} content Markdown debug report (scrubbed before write).
  * @returns {boolean} True if persisted cleanly.
  */
@@ -222,7 +233,7 @@ async function copyDebugLogFromTray() {
   try {
     if (tray && typeof tray.displayBalloon === 'function') {
       tray.displayBalloon({
-        title: 'Gemini Live Debug Log Copied',
+        title: `${APP_NAME} — Debug Log Copied`,
         content: `Copied ${modeLabel} debug log (${Math.max(1, Math.round(Buffer.byteLength(content, 'utf8') / 1024))} KB) — paste straight into your debugging agent.`,
       });
     }
@@ -473,9 +484,9 @@ function isPortFree(port) {
 }
 
 async function resolvePortAndBridge() {
-  // Reuse an already-running v0.2.0 bridge on 8765 if present
+  // Reuse a compatible bridge on the default port.
   const existing = await httpCheckJson(8765, '/api/health');
-  if (existing && isCompatibleBridgeVersion(existing.version)) {
+  if (isCompatibleBridge(existing)) {
     bridgePort = 8765;
     bridgeUrl = `http://127.0.0.1:${bridgePort}`;
     return true;
@@ -495,7 +506,7 @@ async function waitForBackend(timeoutMs = 15000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const h = await httpCheckJson(bridgePort, '/api/health');
-    if (h && isCompatibleBridgeVersion(h.version)) return true;
+    if (isCompatibleBridge(h)) return true;
     await new Promise((r) => setTimeout(r, 150));
   }
   return false;
@@ -977,10 +988,10 @@ function createWindow() {
     skipTaskbar: true,
     hasShadow: false,
     show: false,
-    title: 'Gemini Live Pill',
+    title: `${APP_NAME} Pill`,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
-      additionalArguments: ['--gemini-pill'],
+      additionalArguments: ['--assistant-pill'],
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: true,
@@ -1122,10 +1133,10 @@ function createDashboardWindow() {
     ...DASHBOARD_SIZE,
     frame: false, show: false, skipTaskbar: false,
     movable: false, resizable: false, minimizable: false, maximizable: false, fullscreenable: false,
-    backgroundColor: '#182126', title: 'Gemini Live Dashboard',
+    backgroundColor: '#182126', title: `${APP_NAME} Dashboard`,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
-      additionalArguments: ['--gemini-dashboard'],
+      additionalArguments: ['--assistant-dashboard'],
       contextIsolation: true, nodeIntegration: false, sandbox: true,
       backgroundThrottling: false, spellcheck: false,
     },
@@ -1133,7 +1144,7 @@ function createDashboardWindow() {
   dashboardWindow = child;
   child.on('page-title-updated', (event) => event.preventDefault());
   // Keep the Dashboard capturable by OS screenshot tools for debugging;
-  // backend PrivacyShield masks "Gemini Live Dashboard" out of agent frames.
+  // backend PrivacyShield masks the dashboard out of agent frames.
   const origin = new URL(IS_DEV ? DEV_URL : bridgeUrl).origin;
   child.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   child.webContents.on('will-navigate', (event, url) => {
@@ -1213,7 +1224,7 @@ function refreshTrayMenu() {
 
 function createTray() {
   tray = new Tray(buildTrayIcon());
-  tray.setToolTip('Gemini Live — Windows Control Pill');
+  tray.setToolTip(APP_NAME);
   refreshTrayMenu();
   tray.on('click', () => toggleDashboard());
 }

@@ -2,7 +2,7 @@
 
 Safety & Separation:
 - Launches a visible persistent context using a dedicated user-selected automation profile
-  (`%LOCALAPPDATA%\\GeminiLiveWindows\\browser_profile`) with installed Edge or Chrome channel.
+  (`%LOCALAPPDATA%\\voice-controlled-ai-assistant-for-windows\\browser_profile`) with installed Edge or Chrome channel.
 - NEVER silently attaches to the user's personal browser profile or executes arbitrary JS `eval`,
   raw CDP commands, or model-generated CSS selectors.
 - Enumerates at most 40 visible actionable nodes with short server-issued IDs, re-resolves via

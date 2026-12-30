@@ -12,6 +12,7 @@
  */
 
 import { z } from 'zod';
+import { productName as APP_NAME } from '../../package.json';
 import type { FeedItem, LatencyMetrics, SessionTelemetry, UserPreemptState } from '../types/app';
 
 export const DebugEventSourceSchema = z.enum([
@@ -331,7 +332,7 @@ export async function copyTextWithFallback(text: string): Promise<boolean> {
 /**
  * Trigger a browser/Electron download of the sanitized debug report file.
  * @param content Serialized report text.
- * @param filename Suggested filename (e.g. `gemini-live-debug-abc123.md`).
+ * @param filename Suggested filename (e.g. `voice-controlled-ai-assistant-for-windows-debug-abc123.md`).
  * @param mimeType MIME type (`text/markdown` or `application/json`).
  */
 export function downloadDebugReport(
@@ -625,7 +626,7 @@ export class SessionDebugLog {
     };
 
     const parts: string[] = [
-      '# Gemini Live Windows Pill — Session Debug Log (Offline Fallback)',
+      `# ${APP_NAME} — Session Debug Log (Offline Fallback)`,
       '',
       `> ${scrubDebugText(snapshot.reason, 200)} All secrets, tokens, PANs, URL queries, and raw images have been redacted.`,
       '',

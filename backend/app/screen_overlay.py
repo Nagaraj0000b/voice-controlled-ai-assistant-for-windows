@@ -33,6 +33,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from . import APP_NAME
 from .desktop_session import attach_thread_to_input_desktop, ensure_dpi_awareness
 from .schemas import MonitorInfo
 
@@ -1078,7 +1079,7 @@ class ScreenOverlayService:
         ensure_dpi_awareness()
         attach_thread_to_input_desktop()
         hinst = kernel32.GetModuleHandleW(None)
-        class_name = "GeminiLiveScreenOverlayV4"
+        class_name = "VoiceControlledAIAssistantScreenOverlayV4"
 
         def _proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if msg == WM_APP_REDRAW:
@@ -1149,7 +1150,7 @@ class ScreenOverlayService:
         hwnd = user32.CreateWindowExW(
             ex_style,
             class_name,
-            "Gemini Live Overlay",
+            f"{APP_NAME} Overlay",
             WS_POPUP,
             self._monitor.left,
             self._monitor.top,

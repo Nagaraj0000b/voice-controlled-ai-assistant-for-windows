@@ -166,7 +166,7 @@ export function PillBar({
     }
     if (!hasApiKey) return compactOnly ? 'Set up via tray' : 'Add API key';
     if (!bridgeConnected) return 'Bridge offline';
-    return 'Gemini Live';
+    return 'Ready';
   })();
 
   /**

@@ -40,7 +40,8 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .bridge_auth import default_appdata_dir
+from . import APP_NAME
+from .bridge_auth import default_appdata_dir, local_profile_dir
 from .memory_store import detect_secret_reason
 from .outcomes import scrub_sensitive_text
 from .trace import BUILD_ID, LOG_DIR, LOG_FILE as CU_LOG_FILE
@@ -439,9 +440,7 @@ class _SessionJsonlSink:
 
 def _default_backend_log_path() -> Path:
     """Return the Electron-managed rotating `backend.log` path for the current Windows user."""
-    local = os.environ.get("LOCALAPPDATA")
-    base = Path(local) if local else (Path.home() / "AppData" / "Local")
-    return base / "GeminiLiveWindows" / "logs" / "backend.log"
+    return local_profile_dir() / "logs" / "backend.log"
 
 
 def _read_tail_lines(path: Path, *, max_bytes: int, max_lines: int) -> list[str]:
@@ -1121,7 +1120,7 @@ class SessionDebugRecorder:
     ) -> str:
         """Format all collected session sections into a clean, agent-optimized Markdown report."""
         lines: list[str] = [
-            "# Gemini Live Windows Pill — Session Debug Log",
+            f"# {APP_NAME} — Session Debug Log",
             "",
             "> Sanitized automatically for AI debugging agents (secrets, API keys, tokens, PANs, URL queries, and raw screenshots redacted).",
             "",

@@ -1,5 +1,5 @@
 [project]
-name = "gemini-live-windows-bridge"
+name = "voice-controlled-ai-assistant-for-windows-bridge"
 version = "0.1.0"
 description = "Ultra-low-latency local Windows control bridge and ephemeral token minter for Gemini 4 Live."
 readme = "../README.md"

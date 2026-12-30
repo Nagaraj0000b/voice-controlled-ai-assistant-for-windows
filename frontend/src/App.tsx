@@ -5,6 +5,7 @@
  */
 
 import { Activity, startTransition, useCallback, useEffect, useRef, useState } from 'react';
+import { name as APP_SLUG, productName as APP_NAME } from '../package.json';
 import type { PillAction, PillMeter, WindowVisibility } from './types/electron';
 import { ApprovalStrip } from './components/ApprovalStrip';
 import { CommandSheet, type SheetTab } from './components/CommandSheet';
@@ -2647,7 +2648,7 @@ export function App() {
           const bundle = await bridgeRef.current!.getSessionDebugLog(opts);
           downloadDebugReport(
             bundle.content,
-            `gemini-live-debug-${bundle.session_id}.${format === 'json' ? 'json' : 'md'}`,
+            `${APP_SLUG}-debug-${bundle.session_id}.${format === 'json' ? 'json' : 'md'}`,
             format === 'json' ? 'application/json' : 'text/markdown'
           );
         } catch {
@@ -2676,7 +2677,7 @@ export function App() {
             backendLogLines: backendTail?.lines ?? [],
             electronEvents: electronEvs ?? [],
           });
-          downloadDebugReport(content, `gemini-live-debug-offline.md`, 'text/markdown');
+          downloadDebugReport(content, `${APP_SLUG}-debug-offline.md`, 'text/markdown');
         }
       }}
       onFetchDebugLogPreview={async (opts: DebugBundleOptions) => {
@@ -2752,7 +2753,7 @@ export function App() {
       <Activity mode={visibility.dashboard ? 'visible' : 'hidden'}>
       <main className="dash-app">
         <header className="dash-header">
-          <strong className="dash-brand"><span aria-hidden="true" className="dash-spark">✦</span> Gemini Live</strong>
+          <strong className="dash-brand"><span aria-hidden="true" className="dash-spark">✦</span> {APP_NAME}</strong>
           <button type="button" className="dash-header-button" disabled={reportBusy} onClick={() => void copySession()} title="Copy complete session report"><Copy size={14}/> Copy session</button>
           <button type="button" className={'dash-header-button ' + (visibility.pill ? 'text-emerald-300' : '')} onClick={async () => {
             try { if (!(await window.pillBridge?.showPill())?.ok) setReportNotice('Pill unavailable. Try again.'); }

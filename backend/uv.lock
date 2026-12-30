@@ -421,7 +421,7 @@ wheels = [
 ]
 
 [[package]]
-name = "gemini-live-windows-bridge"
+name = "voice-controlled-ai-assistant-for-windows-bridge"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

@@ -1,7 +1,7 @@
 """Persistent local SQLite WAL + FTS5 Memory, Preferences & Procedural Experience store (v1.0.0).
 
 Design & Security:
-- Single local SQLite database (`%LOCALAPPDATA%\\GeminiLiveWindows\\memory.sqlite3`, WAL mode)
+- Single local SQLite database (`%LOCALAPPDATA%\\voice-controlled-ai-assistant-for-windows\\memory.sqlite3`, WAL mode)
   holding user preferences (language preference, custom instructions, decoupled action speed,
   keep-focus policy, overlay theme, preferred browser, soft session budget) and structured
   memory items (`user_preference`, `workspace_fact`, `app_card`, `procedure`, `failure_note`).

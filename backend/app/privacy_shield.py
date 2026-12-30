@@ -30,6 +30,7 @@ from urllib.parse import urlparse
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import DASHBOARD_TITLES
 from .desktop_session import attach_thread_to_input_desktop
 from .schemas import MonitorInfo
 
@@ -82,10 +83,6 @@ _INTERNAL_BROWSER_SCHEMES: tuple[str, ...] = (
     "moz-extension://",
     "about:",
 )
-
-# Always masked from agent capture (even when PrivacyShield is disabled or in pause_frame mode)
-# so the Dashboard can stay visible in OS screenshots for debugging without leaking to the agent.
-_SELF_APP_EXACT_TITLES: tuple[str, ...] = ("gemini live dashboard",)
 
 RedactionMode = Literal["mask_rects", "pause_frame"]
 
@@ -624,7 +621,8 @@ class PrivacyShield:
             title_low = (title or "").lower()
 
             matched_reason: str | None = None
-            if title_low in _SELF_APP_EXACT_TITLES:
+            # Always mask the dashboard, even when PrivacyShield is disabled.
+            if title_low in DASHBOARD_TITLES:
                 matched_reason = "self_app:dashboard"
             elif proc_low and proc_low in blocked_procs:
                 matched_reason = f"blocked_process:{proc_low}"

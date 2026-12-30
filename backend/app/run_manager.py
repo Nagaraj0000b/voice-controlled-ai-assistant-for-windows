@@ -6,7 +6,7 @@ Eliminates every concurrency & authorization race:
 - Every accepted run has `(owner_id, request_id, run_id, revision, generation, deadline,
   cancel_event, finalization_lock)` so timeouts, disconnect, and stop signals never leave
   ghost background workers clicking behind the user's back.
-- Persists every action transactionally in `%LOCALAPPDATA%\\GeminiLiveWindows\\runs.sqlite3`
+- Persists every action transactionally in `%LOCALAPPDATA%\\voice-controlled-ai-assistant-for-windows\\runs.sqlite3`
   BEFORE injection (`prepared`) and AFTER verification (`possibly_issued -> verified|failed|unknown`).
   Rejects request_id reuse with a different payload digest and reconciles interrupted runs read-only.
 - Single-use, strict-boolean confirmations bound to `(owner_id, run_id, revision, action_digest, expiry)`.

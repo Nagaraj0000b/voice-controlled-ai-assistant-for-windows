@@ -1,4 +1,4 @@
-"""Automated unit and integration tests for Gemini Live Windows Pill Bridge v0.3."""
+"""Automated unit and integration tests for Voice-Controlled AI Assistant for Windows Bridge v0.3."""
 
 from __future__ import annotations
 
@@ -47,6 +47,23 @@ from app.win32_controller import (
     pixel_to_virtual_absolute,
     resolve_app_executable,
 )
+
+
+def test_profile_directory_after_rename(tmp_path, monkeypatch) -> None:
+    from app.bridge_auth import default_appdata_dir
+    from app.session_logger import _default_backend_log_path
+
+    monkeypatch.delenv("PILL_DATA_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    legacy = tmp_path / "GeminiLiveWindows"
+    legacy.mkdir()
+    assert default_appdata_dir() == legacy
+    assert _default_backend_log_path() == legacy / "logs" / "backend.log"
+
+    fresh = tmp_path / "fresh"
+    monkeypatch.setenv("LOCALAPPDATA", str(fresh))
+    assert default_appdata_dir() == fresh / "voice-controlled-ai-assistant-for-windows"
+    assert _default_backend_log_path().parent.parent == default_appdata_dir()
 
 
 def test_win32_input_struct_size_on_64bit() -> None:
@@ -403,6 +420,7 @@ def test_fastapi_v3_endpoints_and_ws_tools() -> None:
         resp = client.get("/api/health")
         assert resp.status_code == 200
         assert resp.json()["version"] == BRIDGE_VERSION
+        assert resp.json()["service"] == "voice-controlled-ai-assistant-for-windows-bridge"
 
         with pytest.raises(Exception):
             with client.websocket_connect(

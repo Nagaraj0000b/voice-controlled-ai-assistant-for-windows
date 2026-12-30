@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { name as APP_SLUG, productName as APP_NAME } from '../../package.json';
 import {
   copyTextWithFallback, downloadDebugReport, sanitizeDebugData, scrubDebugText,
   type DebugLogEvent, type LiveSessionSnapshot,
@@ -35,7 +36,7 @@ export function stepLabel(event: DebugLogEvent): string {
 export function buildLiveReport(session: LiveSessionSnapshot, backend: LiveBackendReport | null, cutoff: string, extraGap = false): { content: string; partial: boolean } {
   const partial = session.omitted > 0 || !backend || backend.incomplete || extraGap;
   const lines = [
-    '# Gemini Live session report',
+    `# ${APP_NAME} — Session Report`,
     '',
     `Session: ${session.id}`,
     `Started: ${session.startedAt}`,
@@ -71,5 +72,5 @@ export async function copyLiveReport(content: string): Promise<'copied' | 'overs
 }
 
 export function saveLiveReport(content: string, id: string): void {
-  downloadDebugReport(content, `gemini-live-session-${id}.md`, 'text/markdown');
+  downloadDebugReport(content, `${APP_SLUG}-session-${id}.md`, 'text/markdown');
 }

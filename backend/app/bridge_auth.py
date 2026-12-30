@@ -8,7 +8,7 @@ Security Architecture:
 - Long-lived Gemini AI Studio keys are stored strictly in backend RAM behind opaque
   `credential_id` handles (`cred_...`), with atomic opt-in Windows DPAPI
   (`CryptProtectData`, current-user scope) encrypted persistence in
-  `%LOCALAPPDATA%\\GeminiLiveWindows\\cred.dpapi`.
+  `%LOCALAPPDATA%\\voice-controlled-ai-assistant-for-windows\\cred.dpapi`.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
+
+from . import APP_NAME, APP_SLUG
 
 logger = logging.getLogger(__name__)
 
@@ -48,15 +50,22 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
+def local_profile_dir() -> Path:
+    """Share the existing Windows profile with Electron without moving saved data."""
+    local = os.environ.get("LOCALAPPDATA")
+    base = Path(local) if local else Path.home() / "AppData" / "Local"
+    current, legacy = base / APP_SLUG, base / "GeminiLiveWindows"
+    return legacy if legacy.is_dir() and not current.exists() else current
+
+
 def default_appdata_dir() -> Path:
-    """Return `%LOCALAPPDATA%\\GeminiLiveWindows` (or `PILL_DATA_DIR` / writable local fallback)."""
+    """Return `%LOCALAPPDATA%\\voice-controlled-ai-assistant-for-windows` (or `PILL_DATA_DIR` / writable local fallback)."""
     override = os.environ.get("PILL_DATA_DIR", "").strip()
     if override:
         p = Path(override)
         p.mkdir(parents=True, exist_ok=True)
         return p
-    local = os.environ.get("LOCALAPPDATA")
-    primary = (Path(local) if local else (Path.home() / "AppData" / "Local")) / "GeminiLiveWindows"
+    primary = local_profile_dir()
     try:
         primary.mkdir(parents=True, exist_ok=True)
         probe = primary / ".write_probe"
@@ -101,7 +110,7 @@ def dpapi_protect(plaintext: bytes) -> bytes:
     out_blob = _DATA_BLOB()
     # CRYPTPROTECT_UI_FORBIDDEN = 0x1
     if not crypt32.CryptProtectData(
-        ctypes.byref(in_blob), "GeminiLiveWindowsKey", None, None, None, 0x1, ctypes.byref(out_blob)
+        ctypes.byref(in_blob), f"{APP_NAME} Key", None, None, None, 0x1, ctypes.byref(out_blob)
     ):
         raise RuntimeError(f"DPAPI CryptProtectData failed (Win32 error {ctypes.get_last_error()}).")
     try:

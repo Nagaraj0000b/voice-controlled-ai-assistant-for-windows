@@ -2,6 +2,7 @@
  * Crisp opaque Command Sheet anchored to the Floating Pill (v0.3).
  */
 
+import { productName as APP_NAME } from '../../package.json';
 import {
   Activity,
   BookOpen,
@@ -436,7 +437,7 @@ export function CommandSheet(props: CommandSheetProps) {
             type="button"
             className="dash-rail-quit"
             onClick={props.onQuit}
-            title="Quit Gemini Live"
+            title={`Quit ${APP_NAME}`}
           >
             <Power size={18} /><span>Quit</span>
           </button>

@@ -226,8 +226,8 @@ def _save_baseline(path: Path, rows: list[dict[str, object]], *, suite: str, mod
 
 
 def main() -> int:
-    """CLI entry point for Gemini Live Windows Pill benchmark suites."""
-    parser = argparse.ArgumentParser(description="Gemini Live Windows Pill Benchmark Runner")
+    """CLI entry point for Voice-Controlled AI Assistant for Windows benchmark suites."""
+    parser = argparse.ArgumentParser(description="Voice-Controlled AI Assistant for Windows Benchmark Runner")
     parser.add_argument("--suite", choices=["replay", "browser", "paint", "real10"], default="replay")
     parser.add_argument("--route", choices=["managed", "visual"], default="managed")
     parser.add_argument("--seed", type=int, default=41)

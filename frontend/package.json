@@ -1,5 +1,6 @@
 {
-  "name": "gemini-live-windows-ui",
+  "name": "voice-controlled-ai-assistant-for-windows",
+  "productName": "Voice-Controlled AI Assistant for Windows",
   "version": "0.2.0",
   "private": true,
   "type": "module",

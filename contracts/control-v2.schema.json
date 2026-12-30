@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://localhost/contracts/control-v2.schema.json",
-  "title": "Gemini Live Windows Control Protocol v2",
+  "title": "Voice-Controlled AI Assistant for Windows — Control Protocol v2",
   "type": "object",
   "oneOf": [
     {

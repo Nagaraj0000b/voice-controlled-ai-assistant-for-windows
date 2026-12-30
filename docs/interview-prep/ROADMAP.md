@@ -1,4 +1,4 @@
-# Gemini Live Windows Pill · Technical interview roadmap
+# Voice-Controlled AI Assistant for Windows · Technical interview roadmap
 
 **13 phases · 90 learning modules · interview simulations**
 

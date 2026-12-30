@@ -355,7 +355,9 @@
   font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.01em;
-  white-space: nowrap;
+  flex: 1 1 155px;
+  line-height: 1.25;
+  text-wrap: balance;
 }
 .dash-spark { color: var(--dash-blue); font-size: 20px; line-height: 1; }
 .dash-header button, .dash-status button {

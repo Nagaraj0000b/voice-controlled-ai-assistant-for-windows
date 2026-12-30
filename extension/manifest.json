@@ -1,15 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Gemini Live Pill — Browser Companion",
+  "name": "Voice-Controlled AI Assistant for Windows — Browser Companion",
   "version": "1.1.1",
-  "description": "Local-only companion enabling instant (<100 ms) tab switching, DOM reading, and same-tab actions for your Gemini Live Windows Pill.",
+  "description": "Local tab switching, page reading, and browser actions for Voice-Controlled AI Assistant for Windows.",
   "permissions": ["tabs", "scripting", "activeTab", "storage", "alarms"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Gemini Live Pill Companion",
+    "default_title": "Voice-Controlled AI Assistant for Windows — Browser Companion",
     "default_popup": "popup.html"
   },
   "content_scripts": [

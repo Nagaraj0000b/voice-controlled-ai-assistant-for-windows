@@ -1,4 +1,4 @@
-# Gemini Live — Floating Pill (Windows) `v1.4.0`
+# Voice-Controlled AI Assistant for Windows
 
 Native always-on-top **floating Pill desktop app** for Windows (Electron + Chromium hardware echo cancellation) powered by **pure Google Gemini Live (`v1beta`)**, a strictly pinned **`gemini-3.5-flash-lite`** Computer Use & planning engine, and a local **Python Win32 + UI Automation bridge** (`127.0.0.1:8765`).
 
@@ -31,7 +31,7 @@ Native always-on-top **floating Pill desktop app** for Windows (Electron + Chrom
   - Captures short live-mic utterances directly while gating audio away from Gemini Live (preventing `toolCallCancellation`), classifies via `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`, `temperature=0.0`), and applies a deterministic fail-closed negation guard (`don't`, `no`, `wait`, `never`, `cancel`, `stop`, `maybe`, etc. strictly forbid approval).
   - Includes a Windows Speech fallback (`frontend/electron/voice-approval.ps1`).
 - **Persistent Memory, One-Voice Routines & Experiential Playbooks (`v1.2.0`–`v1.3.0`)**
-  - Single local SQLite WAL + **FTS5** (`bm25()`) store (`%LOCALAPPDATA%\GeminiLiveWindows\memory.sqlite3`) for preferences, workspace facts, app cards, verified procedures, error lessons, playbooks, and routines.
+  - Single local SQLite WAL + **FTS5** (`bm25()`) store (`%LOCALAPPDATA%\voice-controlled-ai-assistant-for-windows\memory.sqlite3`) for preferences, workspace facts, app cards, verified procedures, error lessons, playbooks, and routines.
   - **One-Voice Routines** (`routine_runner.py`) replay multi-step Win32/UIA/DOM workflows deterministically in `<1 s`, invoking `gemini-3.5-flash-lite` only when a step defines a `fallback_goal` and misses.
   - **Experiential Learning** (`experience_learner.py`) records verified runs (`state == "succeeded"` and `verified_actions >= 1`) into replayable playbooks while filtering out transient errors and scrubbing secrets.
 - **41 Declared Live Tools (`frontend/src/lib/toolSchemas.ts`)**
@@ -63,8 +63,10 @@ Native always-on-top **floating Pill desktop app** for Windows (Electron + Chrom
 Double-click **`start.bat`** from File Explorer (hides the PowerShell window).
 
 ### Option 2: PowerShell
+From the parent directory of the cloned repository, run the following commands.
+
 ```powershell
-cd "c:\Users\nagga\Desktop\ai agent\test\gemini-live-windows"
+cd ".\voice-controlled-ai-assistant-for-windows"
 .\start.ps1
 ```
 
@@ -72,9 +74,11 @@ On first run, `start.ps1` automatically:
 1. Stops any older Pill/bridge processes originating from this project directory so ports and GPU caches never collide.
 2. Installs Python dependencies (`uv sync --frozen`) and Electron/frontend dependencies (`pnpm install --frozen-lockfile`) if missing.
 3. Rebuilds `frontend/dist` whenever `frontend/src` or `frontend/public` content hashes change.
-4. Launches Electron detached with stdout/stderr redirected to `%TEMP%\gemini-live-pill.*.log`.
+4. Launches Electron detached with stdout/stderr redirected to `%TEMP%\voice-controlled-ai-assistant-for-windows.*.log`.
 
 > **Tip:** Never run `.\start.ps1` in parallel with `pytest`, because it stops project-local `python.exe` processes.
+
+Existing installations keep their original data and Electron profiles, including saved settings and credentials. The paths below apply to new installations.
 
 ### First-Run Setup
 1. Click **`Add API key`** (or expand the Pill) → **Setup** → paste your Google AI Studio API key → **Verify**.
@@ -83,7 +87,7 @@ On first run, `start.ps1` automatically:
 4. Right-click the **System Tray icon** to show/hide the Pill, reset position, toggle **Start with Windows (Tray)**, install shortcuts, restart the local bridge, trigger Emergency Stop, or Quit.
 
 ### Start Menu & Desktop Shortcuts (Console-Free)
-Install `.lnk` shortcuts pointing directly to `electron.exe .` (with a generated Pill `.ico` icon under `%LOCALAPPDATA%\GeminiLiveWindows\gemini-live-pill.ico`):
+Install `.lnk` shortcuts pointing directly to `electron.exe .` (with a generated Pill `.ico` icon under `%LOCALAPPDATA%\voice-controlled-ai-assistant-for-windows\assistant.ico`):
 
 ```powershell
 # Install Start Menu + Desktop shortcuts
@@ -165,7 +169,7 @@ flowchart LR
 | `CU_BROWSER` | `managed` | Set to `managed` to enable the optional Playwright managed browser driver; clear to disable. |
 | `CU_STROKES` | `1` | Set to `1` to enable vector multi-stroke Bezier canvas drawing (`mouse_draw_strokes`); `0` to disable. |
 | `PILL_BRIDGE_CAPABILITY` | *(set by Electron)* | Per-launch 256-bit loopback auth secret passed over env to the Python bridge. |
-| `PILL_DATA_DIR` | `%LOCALAPPDATA%\GeminiLiveWindows` | Override directory for `memory.sqlite3`, `cred.dpapi`, and `ext_token.dpapi`. |
+| `PILL_DATA_DIR` | `%LOCALAPPDATA%\voice-controlled-ai-assistant-for-windows` | Override directory for `memory.sqlite3`, `cred.dpapi`, and `ext_token.dpapi`. |
 | `PILL_DESKTOP_MODE` | *(unset)* | When `1`, leaves `Ctrl+Shift+Space` unregistered in `GlobalHotkeyManager` so Electron owns it exclusively. |
 | `PILL_GUEST_WORKER_ID` | *(unset)* | Identifier required to start the optional guest worker (`worker/main.py`). |
 | `PILL_GUEST_SHARED_SECRET` | *(unset)* | 32+ character shared secret required to start the optional guest worker. |
@@ -177,7 +181,7 @@ See [docs/acceptance.md](docs/acceptance.md) for rollout gates and rollback comm
 ## Project Structure
 
 ```text
-gemini-live-windows/
+voice-controlled-ai-assistant-for-windows/
 ├── AGENTS.md                  # Mandatory git workflow, pure-Gemini invariants, verification gates
 ├── start.bat / start.ps1      # Console-free launcher & content-hash rebuild script
 ├── backend/

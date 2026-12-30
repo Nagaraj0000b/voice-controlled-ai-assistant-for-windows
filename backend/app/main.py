@@ -47,6 +47,7 @@ from .ai_drawing_engine import (
 )
 from .app_inspector import AppIntrospector
 from .bridge_auth import BridgeAuthorizer, CredentialVault, default_appdata_dir
+from . import APP_NAME, APP_SLUG
 from .browser_agent import AgentBrowserController
 from .browser_worker import probe_playwright_available
 from .router import select_execution_route
@@ -506,7 +507,7 @@ class BridgeRuntime:
                     px, py = int(cur.get("pixel_x", 0)), int(cur.get("pixel_y", 0))
                     for w in all_wins:
                         if not w.is_minimized and w.left <= px < (w.left + w.width) and w.top <= py < (w.top + w.height):
-                            if "gemini live" not in w.title.lower():
+                            if not Win32Controller._is_own_overlay_window(w.title):
                                 target_win = w
                                 break
                 except Exception:
@@ -536,9 +537,9 @@ class BridgeRuntime:
             if target_win is None:
                 active_hwnd = self.controller._get_active_hwnd()
                 target_win = next(
-                    (w for w in all_wins if w.hwnd == active_hwnd and "gemini live" not in w.title.lower()),
+                    (w for w in all_wins if w.hwnd == active_hwnd and not Win32Controller._is_own_overlay_window(w.title)),
                     None,
-                ) or next((w for w in all_wins if "gemini live" not in w.title.lower()), None)
+                ) or next((w for w in all_wins if not Win32Controller._is_own_overlay_window(w.title)), None)
             if target_win is None:
                 raise ValueError("No open target window found on the desktop to bind.")
 
@@ -3236,7 +3237,7 @@ async def lifespan(_app: FastAPI):
         runtime.overlay.stop()
 
 
-app = FastAPI(title="Gemini Live — Windows Pill Bridge", version=BRIDGE_VERSION, lifespan=lifespan)
+app = FastAPI(title=f"{APP_NAME} — Bridge", version=BRIDGE_VERSION, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -3260,7 +3261,7 @@ async def health(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=403, detail="Disallowed Host header.")
     base_payload: dict[str, Any] = {
         "status": "ok",
-        "service": "gemini-live-windows-bridge",
+        "service": f"{APP_SLUG}-bridge",
         "version": BRIDGE_VERSION,
         "protocol_version": 2,
     }

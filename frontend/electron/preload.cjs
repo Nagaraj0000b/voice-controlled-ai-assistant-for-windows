@@ -6,7 +6,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('pillBridge', {
   isElectron: true,
-  role: process.argv.includes('--gemini-dashboard') ? 'dashboard' : 'pill',
+  role: process.argv.includes('--assistant-dashboard') ? 'dashboard' : 'pill',
   openDashboard: () => ipcRenderer.invoke('dashboard:open'),
   showPill: () => ipcRenderer.invoke('pill:show'),
   minimizeDashboard: () => ipcRenderer.invoke('dashboard:minimize'),

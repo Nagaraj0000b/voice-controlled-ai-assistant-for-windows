@@ -48,7 +48,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         noteEl.textContent = 'Could not read logs.';
         return;
       }
-      const header = `# Gemini Live Companion v${res.ext_version} (${res.browser}) — ${res.logs.length} log entries`;
+      const header = `# Voice-Controlled AI Assistant for Windows — Browser Companion v${res.ext_version} (${res.browser}) — ${res.logs.length} log entries`;
       const lines = (res.logs || []).map(
         (e) => `[${e.ts}] [${String(e.level || 'info').toUpperCase()}] ${e.event} ${JSON.stringify(e.data || {})}`
       );

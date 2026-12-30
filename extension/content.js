@@ -1,5 +1,5 @@
 /**
- * Gemini Live Pill — MV3 Content Script (v1.1.0)
+ * Voice-Controlled AI Assistant for Windows — MV3 Content Script (v1.1.0)
  *
  * Provides fast, read-safe DOM inspection (`read_dom`), clicking (`dom_click`),
  * and typing (`dom_type`) inside normal HTTP/HTTPS tabs without screenshots.
@@ -7,8 +7,8 @@
  */
 
 (() => {
-  if (globalThis.__geminiLivePillContentLoaded) return;
-  globalThis.__geminiLivePillContentLoaded = true;
+  if (globalThis.__voiceControlledAIAssistantContentLoaded) return;
+  globalThis.__voiceControlledAIAssistantContentLoaded = true;
 
   /** @type {Map<string, Element>} */
   const refMap = new Map();

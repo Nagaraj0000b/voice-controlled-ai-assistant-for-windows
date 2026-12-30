@@ -1,5 +1,5 @@
 /**
- * Gemini Live Pill — MV3 Service Worker (v1.1.1)
+ * Voice-Controlled AI Assistant for Windows — MV3 Service Worker (v1.1.1)
  *
  * Maintains an authenticated loopback WebSocket (`ws://127.0.0.1:<port>/ws/browser-ext`)
  * to the local Python bridge so the agent can list/switch tabs, navigate in-place,
